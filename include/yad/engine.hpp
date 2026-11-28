@@ -195,6 +195,7 @@ private:
         Image565 shown;
         Image565 pending;
         bool hasPending = false;
+        bool decodeQueued = false;            // downloaded JPEG in `body`, decoded at the next frame start
         std::vector<std::string> candidates;  // asset ids from the last random search, already filtered
         int consecutiveFails = 0;
         PhotoDiag diag;
@@ -206,6 +207,8 @@ private:
     void startPhotoRequest(uint64_t nowMs, bool search, const std::string &assetId = {});
     void photoFailed(uint64_t nowMs, const std::string &err);
     void onPhotoResponse(uint64_t nowMs);
+    void decodeQueuedPhoto();
+    void beginPhotoFrame(uint64_t nowMs);
     void setupExporters();
     void updateExporterUsageForCurrentPage(uint64_t nowMs);
     void setupHa();
