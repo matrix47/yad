@@ -110,7 +110,7 @@ static esp_lcd_panel_handle_t initDisplayPanel() {
     ioCfg.spi_mode = 0;
     ioCfg.trans_queue_depth = 4;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(
-        reinterpret_cast<esp_lcd_spi_bus_handle_t>(kSpiHost), &ioCfg, &ioHandle));
+        static_cast<esp_lcd_spi_bus_handle_t>(kSpiHost), &ioCfg, &ioHandle));
 
     esp_lcd_panel_handle_t panel = nullptr;
     esp_lcd_panel_dev_config_t panelCfg = {};
