@@ -126,6 +126,11 @@ static bool jsonBool(const cJSON *obj, const char *key, bool fallback = false) {
 static ParamMap parseParamMap(const cJSON *obj) {
     ParamMap pm;
     if (!obj || !cJSON_IsObject(obj)) return pm;
+    int count = 0;
+    for (const cJSON *c = obj->child; c != nullptr; c = c->next) {
+        if (c->string) ++count;
+    }
+    pm.reserve(static_cast<size_t>(count));
     for (const cJSON *child = obj->child; child != nullptr; child = child->next) {
         if (!child->string) continue;
         ParamValue pv;
@@ -247,8 +252,8 @@ static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> 
     }
 }
 
-bool DashboardConfig::loadFromJson(const std::string &jsonText, DashboardConfig &out, std::string *error) {
-    cJSON *root = cJSON_Parse(jsonText.c_str());
+bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, DashboardConfig &out, std::string *error) {
+    cJSON *root = (jsonData && jsonLen > 0) ? cJSON_ParseWithLength(jsonData, jsonLen) : nullptr;
     if (!root || !cJSON_IsObject(root)) {
         if (error) {
             const char *errPtr = cJSON_GetErrorPtr();
@@ -319,6 +324,10 @@ bool DashboardConfig::loadFromJson(const std::string &jsonText, DashboardConfig 
     cJSON_Delete(root);
     out = std::move(cfg);
     return true;
+}
+
+bool DashboardConfig::loadFromJson(const std::string &jsonText, DashboardConfig &out, std::string *error) {
+    return loadFromJson(jsonText.data(), jsonText.size(), out, error);
 }
 
 bool DashboardConfig::loadFromFile(const std::string &path, DashboardConfig &out, std::string *error) {

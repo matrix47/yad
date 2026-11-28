@@ -1,0 +1,73 @@
+menu "YAD NM-TV 1.54\" 240x240 Configuration"
+
+    config YAD_HOSTNAME
+        string "Device Hostname"
+        default "esp3"
+        help
+            DHCP / network hostname fallback when dashboard.json omits "hostname".
+
+    config YAD_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "my-ssid"
+        help
+            2.4 GHz Wi-Fi network SSID for node_exporter / Home Assistant / NTP.
+
+    config YAD_WIFI_PASSWORD
+        string "Wi-Fi Password"
+        default "my-password"
+        help
+            Wi-Fi WPA2/WPA3 password (leave empty for open networks).
+
+    config YAD_HA_TOKEN
+        string "Home Assistant Long-Lived Token"
+        default ""
+        help
+            Optional Home Assistant long-lived access token (exposed to yad as HA_TOKEN).
+
+    config YAD_NTP_SERVER
+        string "NTP Server"
+        default "pool.ntp.org"
+        help
+            SNTP server hostname used to keep wall-clock time accurate.
+
+    config YAD_TZ_STRING
+        string "POSIX Timezone String"
+        default "CET-1CEST,M3.5.0,M10.5.0/3"
+        help
+            POSIX TZ rule passed to setenv("TZ", ..., 1).
+
+    config YAD_STRIP_LINES
+        int "Scanline / Strip Buffer Height (lines)"
+        range 1 40
+        default 8
+        help
+            Number of scanlines rendered per pass in internal SRAM (1 = 480 B single-line mode;
+            8 = 3.8 KB strip mode for fast 40 MHz SPI DMA without needing PSRAM).
+
+    config YAD_SPI_PCLK_MHZ
+        int "ST7789 SPI Pixel Clock (MHz)"
+        range 10 80
+        default 40
+        help
+            SPI clock frequency for ST7789 (40 MHz default).
+
+    config YAD_BACKLIGHT_PCT
+        int "Backlight Brightness (%)"
+        range 5 100
+        default 85
+        help
+            PWM backlight duty cycle on GPIO 19 (5-100%).
+
+    config YAD_BL_ACTIVE_LOW
+        bool "Backlight Active Low (NM-TV-154 default)"
+        default y
+        help
+            NM-TV-154 drives backlight ON when GPIO 19 is LOW. Disable if your clone uses active-high BL.
+
+    config YAD_FLIP_180
+        bool "Flip Display 180 Degrees"
+        default n
+        help
+            Rotate the 240x240 ST7789 output by 180 degrees (including 80px GRAM row offset).
+
+endmenu

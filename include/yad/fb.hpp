@@ -15,22 +15,39 @@ enum class PixelFormat {
 
 class Framebuffer {
 public:
-    Framebuffer(int width = 320, int height = 240, PixelFormat format = PixelFormat::RGB32);
+    // stripHeight == 0 allocates the full width*height framebuffer.
+    // stripHeight > 0 allocates only width*min(height, stripHeight) rows in RAM for
+    // scanline / strip-by-strip rendering on memory-constrained MCUs.
+    Framebuffer(int width = 320,
+                int height = 240,
+                PixelFormat format = PixelFormat::RGB32,
+                int stripHeight = 0);
+    ~Framebuffer();
+    Framebuffer(const Framebuffer &) = delete;
+    Framebuffer &operator=(const Framebuffer &) = delete;
+    Framebuffer(Framebuffer &&other) noexcept;
+    Framebuffer &operator=(Framebuffer &&other) noexcept;
 
-    void resize(int width, int height);
+    void resize(int width, int height, int stripHeight = -1);
+    void setStripCapacity(int stripHeight);
+    void setStripWindow(int y0, int lineCount);
     void setFormat(PixelFormat format);
     PixelFormat format() const { return format_; }
 
     int width() const { return width_; }
     int height() const { return height_; }
+    int bufferHeight() const { return bufHeight_; }
+    int stripY() const { return stripY_; }
+    int stripHeight() const { return stripH_; }
+    bool isStripMode() const { return bufHeight_ < height_; }
 
-    const uint16_t *data565() const { return pixels565_.data(); }
-    uint16_t *data565() { return pixels565_.data(); }
-    const uint32_t *data32() const { return pixels32_.data(); }
-    uint32_t *data32() { return pixels32_.data(); }
+    const uint16_t *data565() const { return pixels565_; }
+    uint16_t *data565() { return pixels565_; }
+    const uint32_t *data32() const { return pixels32_; }
+    uint32_t *data32() { return pixels32_; }
     const void *rawData() const {
-        return (format_ == PixelFormat::RGB32) ? static_cast<const void *>(pixels32_.data())
-                                               : static_cast<const void *>(pixels565_.data());
+        return (format_ == PixelFormat::RGB32) ? static_cast<const void *>(pixels32_)
+                                               : static_cast<const void *>(pixels565_);
     }
     int strideBytes() const {
         return width_ * static_cast<int>(format_ == PixelFormat::RGB32 ? sizeof(uint32_t) : sizeof(uint16_t));
@@ -58,13 +75,20 @@ public:
 
 private:
     void blendUnchecked(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    void freeBuffers();
 
     int width_ = 0;
     int height_ = 0;
+    int configuredStripH_ = 0;
+    int bufHeight_ = 0;
+    int stripY_ = 0;
+    int stripH_ = 0;
     PixelFormat format_ = PixelFormat::RGB32;
     Rect clip_;
-    std::vector<uint16_t> pixels565_;
-    std::vector<uint32_t> pixels32_;
+    uint16_t *pixels565_ = nullptr;
+    uint32_t *pixels32_ = nullptr;
+    size_t cap565_ = 0;
+    size_t cap32_ = 0;
 };
 
 }  // namespace yad

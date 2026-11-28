@@ -4,11 +4,293 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #ifdef YAD_HAS_ZLIB
 #include <zlib.h>
 #endif
 
 namespace yad {
+
+#ifndef YAD_HAS_ZLIB
+namespace {
+
+// Self-contained RFC 1952 (GZIP) + RFC 1951 (DEFLATE) inflator with 9-bit primary lookup table.
+struct HuffTable {
+    uint16_t fast[512] = {};   // (bitLen << 9) | sym for bitLen <= 9; 0 otherwise
+    uint16_t counts[16] = {};
+    uint16_t symbols[288] = {};
+};
+
+static bool buildHuff(HuffTable &ht, const uint8_t *lens, int numSyms) {
+    std::memset(ht.fast, 0, sizeof(ht.fast));
+    std::memset(ht.counts, 0, sizeof(ht.counts));
+    for (int i = 0; i < numSyms; ++i) {
+        if (lens[i] > 15) return false;
+        if (lens[i] > 0) ++ht.counts[lens[i]];
+    }
+    uint16_t offsets[16] = {};
+    int nextCode[16] = {};
+    int code = 0;
+    for (int b = 1; b <= 15; ++b) {
+        code = (code + ht.counts[b - 1]) << 1;
+        nextCode[b] = code;
+        if (b < 15) {
+            offsets[b + 1] = static_cast<uint16_t>(offsets[b] + ht.counts[b]);
+        }
+    }
+    for (int i = 0; i < numSyms; ++i) {
+        const int len = lens[i];
+        if (len == 0) continue;
+        ht.symbols[offsets[len]++] = static_cast<uint16_t>(i);
+        const int c = nextCode[len]++;
+        if (len <= 9) {
+            uint32_t rev = 0;
+            for (int k = 0; k < len; ++k) {
+                rev = (rev << 1) | static_cast<uint32_t>((c >> k) & 1);
+            }
+            const uint16_t entry = static_cast<uint16_t>((len << 9) | i);
+            const uint32_t step = 1u << len;
+            for (uint32_t idx = rev; idx < 512u; idx += step) {
+                ht.fast[idx] = entry;
+            }
+        }
+    }
+    return true;
+}
+
+static bool inflateGzipBuffer(const uint8_t *src,
+                              size_t len,
+                              const std::function<void(const char *, size_t)> &onChunk) {
+    if (!src || len < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8) return false;
+    const uint8_t flg = src[3];
+    size_t pos = 10;
+    if (flg & 0x04) {
+        if (pos + 2 > len) return false;
+        const size_t xlen = static_cast<size_t>(src[pos]) | (static_cast<size_t>(src[pos + 1]) << 8);
+        pos += 2 + xlen;
+    }
+    if (flg & 0x08) {
+        while (pos < len && src[pos] != 0) ++pos;
+        ++pos;
+    }
+    if (flg & 0x10) {
+        while (pos < len && src[pos] != 0) ++pos;
+        ++pos;
+    }
+    if (flg & 0x02) pos += 2;
+    if (pos > len) return false;
+
+    uint32_t bitBuf = 0;
+    int bitCnt = 0;
+    auto refillBits = [&]() {
+        while (bitCnt <= 24 && pos < len) {
+            bitBuf |= static_cast<uint32_t>(src[pos++]) << bitCnt;
+            bitCnt += 8;
+        }
+    };
+    auto readBits = [&](int n, uint32_t &out) -> bool {
+        if (bitCnt < n) refillBits();
+        if (bitCnt < n) return false;
+        out = bitBuf & ((1u << n) - 1u);
+        bitBuf >>= n;
+        bitCnt -= n;
+        return true;
+    };
+    auto decodeSym = [&](const HuffTable &ht, int &sym) -> bool {
+        if (bitCnt < 15) refillBits();
+        const uint16_t f = ht.fast[bitBuf & 511u];
+        if (f != 0) {
+            const int nb = static_cast<int>(f >> 9);
+            if (bitCnt >= nb) {
+                bitBuf >>= nb;
+                bitCnt -= nb;
+                sym = static_cast<int>(f & 511u);
+                return true;
+            }
+        }
+        int code = 0, first = 0, index = 0;
+        for (int b = 1; b <= 15; ++b) {
+            if (bitCnt == 0) {
+                if (pos >= len) return false;
+                bitBuf = src[pos++];
+                bitCnt = 8;
+            }
+            code |= static_cast<int>(bitBuf & 1u);
+            bitBuf >>= 1;
+            --bitCnt;
+            const int cnt = ht.counts[b];
+            if (code - cnt < first) {
+                sym = ht.symbols[index + (code - first)];
+                return true;
+            }
+            index += cnt;
+            first = (first + cnt) << 1;
+            code <<= 1;
+        }
+        return false;
+    };
+
+#ifdef ESP_PLATFORM
+    static std::vector<uint8_t> s_win;
+#else
+    thread_local std::vector<uint8_t> s_win;
+#endif
+    if (s_win.size() != 32768u) {
+        s_win.resize(32768u, 0);
+    }
+    uint8_t *const win = s_win.data();
+    size_t wpos = 0;
+    char outBuf[4096];
+    size_t outPos = 0;
+    auto flushOut = [&]() {
+        if (outPos > 0) {
+            if (onChunk) onChunk(outBuf, outPos);
+            outPos = 0;
+        }
+    };
+    auto emitByte = [&](uint8_t b) {
+        win[wpos] = b;
+        wpos = (wpos + 1) & 32767u;
+        outBuf[outPos++] = static_cast<char>(b);
+        if (outPos == sizeof(outBuf)) flushOut();
+    };
+
+    static const uint16_t kLenBase[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static const uint8_t kLenExtra[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    static const uint16_t kDistBase[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+    static const uint8_t kDistExtra[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+    static const uint8_t kCodeOrder[19] = {
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+
+    uint32_t bfinal = 0;
+    do {
+        uint32_t btype = 0;
+        if (!readBits(1, bfinal) || !readBits(2, btype)) return false;
+        if (btype == 0) {
+            const int drop = bitCnt & 7;
+            bitBuf >>= drop;
+            bitCnt -= drop;
+            uint32_t blen = 0, bnlen = 0;
+            if (!readBits(16, blen) || !readBits(16, bnlen)) return false;
+            if ((blen ^ 0xFFFFu) != bnlen) return false;
+            for (uint32_t i = 0; i < blen; ++i) {
+                uint32_t b = 0;
+                if (!readBits(8, b)) return false;
+                emitByte(static_cast<uint8_t>(b));
+            }
+        } else if (btype == 1 || btype == 2) {
+            HuffTable litHuff, distHuff;
+            if (btype == 1) {
+                uint8_t lens[288];
+                for (int i = 0; i <= 143; ++i) lens[i] = 8;
+                for (int i = 144; i <= 255; ++i) lens[i] = 9;
+                for (int i = 256; i <= 279; ++i) lens[i] = 7;
+                for (int i = 280; i <= 287; ++i) lens[i] = 8;
+                uint8_t dlens[32];
+                std::fill_n(dlens, 32, uint8_t{5});
+                buildHuff(litHuff, lens, 288);
+                buildHuff(distHuff, dlens, 32);
+            } else {
+                uint32_t hlit = 0, hdist = 0, hclen = 0;
+                if (!readBits(5, hlit) || !readBits(5, hdist) || !readBits(4, hclen)) return false;
+                hlit += 257;
+                hdist += 1;
+                hclen += 4;
+                uint8_t clens[19] = {};
+                for (uint32_t i = 0; i < hclen; ++i) {
+                    uint32_t v = 0;
+                    if (!readBits(3, v)) return false;
+                    clens[kCodeOrder[i]] = static_cast<uint8_t>(v);
+                }
+                HuffTable codeHuff;
+                if (!buildHuff(codeHuff, clens, 19)) return false;
+                uint8_t lens[320] = {};
+                uint32_t idx = 0;
+                const uint32_t total = hlit + hdist;
+                while (idx < total) {
+                    int sym = 0;
+                    if (!decodeSym(codeHuff, sym)) return false;
+                    if (sym < 16) {
+                        lens[idx++] = static_cast<uint8_t>(sym);
+                    } else {
+                        uint32_t rep = 0;
+                        uint8_t fill = 0;
+                        if (sym == 16) {
+                            if (idx == 0 || !readBits(2, rep)) return false;
+                            rep += 3;
+                            fill = lens[idx - 1];
+                        } else if (sym == 17) {
+                            if (!readBits(3, rep)) return false;
+                            rep += 3;
+                        } else if (sym == 18) {
+                            if (!readBits(7, rep)) return false;
+                            rep += 11;
+                        } else {
+                            return false;
+                        }
+                        if (idx + rep > total) return false;
+                        for (uint32_t r = 0; r < rep; ++r) lens[idx++] = fill;
+                    }
+                }
+                if (!buildHuff(litHuff, lens, static_cast<int>(hlit)) ||
+                    !buildHuff(distHuff, lens + hlit, static_cast<int>(hdist))) {
+                    return false;
+                }
+            }
+
+            while (true) {
+                int sym = 0;
+                if (!decodeSym(litHuff, sym)) return false;
+                if (sym < 256) {
+                    emitByte(static_cast<uint8_t>(sym));
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    const int li = sym - 257;
+                    if (li < 0 || li >= 29) return false;
+                    uint32_t lextra = 0;
+                    if (kLenExtra[li] > 0 && !readBits(kLenExtra[li], lextra)) return false;
+                    const uint32_t matchLen = kLenBase[li] + lextra;
+
+                    int dsym = 0;
+                    if (!decodeSym(distHuff, dsym) || dsym < 0 || dsym >= 30) return false;
+                    uint32_t dextra = 0;
+                    if (kDistExtra[dsym] > 0 && !readBits(kDistExtra[dsym], dextra)) return false;
+                    const uint32_t dist = kDistBase[dsym] + dextra;
+
+                    const size_t srcPos = (wpos - dist) & 32767u;
+                    if (dist >= matchLen && wpos + matchLen <= 32768u && srcPos + matchLen <= 32768u &&
+                        outPos + matchLen < sizeof(outBuf)) {
+                        std::memcpy(win + wpos, win + srcPos, matchLen);
+                        std::memcpy(outBuf + outPos, win + srcPos, matchLen);
+                        wpos = (wpos + matchLen) & 32767u;
+                        outPos += matchLen;
+                    } else {
+                        for (uint32_t m = 0; m < matchLen; ++m) {
+                            emitByte(win[(wpos - dist) & 32767u]);
+                        }
+                    }
+                }
+            }
+        } else {
+            return false;
+        }
+    } while (!bfinal);
+
+    flushOut();
+    return true;
+}
+
+}  // namespace
+#endif
 
 static std::string lowerAscii(std::string s) {
     for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -74,7 +356,7 @@ ParsedUrl ParsedUrl::parse(const std::string &raw, bool forWebSocket) {
     return out;
 }
 
-std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip) {
+std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip, bool keepAlive) {
     std::string req = "GET " + url.path + " HTTP/1.1\r\n";
     req += "Host: " + url.host;
     if ((url.isTls && url.port != 443) || (!url.isTls && url.port != 80)) {
@@ -83,7 +365,8 @@ std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip) {
     if (acceptGzip) {
         req += "\r\nAccept-Encoding: gzip";
     }
-    req += "\r\nConnection: close\r\nUser-Agent: yad/1.0\r\n\r\n";
+    req += keepAlive ? "\r\nConnection: keep-alive" : "\r\nConnection: close";
+    req += "\r\nUser-Agent: yad/1.0\r\n\r\n";
     return req;
 }
 
@@ -108,14 +391,21 @@ void HttpResponseParser::reset() {
     statusCode_ = 0;
     contentLength_ = 0;
     bodyReceived_ = 0;
+    wireBytes_ = 0;
     gzipEncoded_ = false;
+    connectionClose_ = false;
 #ifdef YAD_HAS_ZLIB
     if (gzipCtx_ && gzipCtx_->active) {
         ::inflateEnd(&gzipCtx_->zs);
         gzipCtx_->active = false;
     }
 #endif
-    buf_.clear();
+    if (buf_.capacity() > 4096) {
+        std::string().swap(buf_);
+    } else {
+        buf_.clear();
+    }
+    std::string().swap(gzRawBuf_);
     chunkState_ = ChunkState::SizeLine;
     chunkRemaining_ = 0;
 }
@@ -124,6 +414,7 @@ void HttpResponseParser::emitBody(const char *data,
                                   size_t len,
                                   const std::function<void(const char *, size_t)> &onBodyChunk) {
     if (!data || len == 0 || !onBodyChunk) return;
+    wireBytes_ += len;
     if (!gzipEncoded_) {
         onBodyChunk(data, len);
         return;
@@ -162,8 +453,35 @@ void HttpResponseParser::emitBody(const char *data,
         }
     }
 #else
-    onBodyChunk(data, len);
+    if (gzRawBuf_.size() + len > 262144u) {
+        state_ = State::Error;
+        return;
+    }
+    if (gzRawBuf_.capacity() < 20480u) {
+        // Reserve >16 KB so ESP32-S3 allocates gzRawBuf_ in PSRAM rather than internal SRAM.
+        gzRawBuf_.reserve(20480u);
+    }
+    gzRawBuf_.append(data, len);
 #endif
+}
+
+void HttpResponseParser::finishBody(const std::function<void(const char *, size_t)> &onBodyChunk) {
+#ifndef YAD_HAS_ZLIB
+    if (gzipEncoded_ && state_ != State::Error) {
+        const bool ok = inflateGzipBuffer(
+            reinterpret_cast<const uint8_t *>(gzRawBuf_.data()), gzRawBuf_.size(), onBodyChunk);
+        std::string().swap(gzRawBuf_);
+        if (!ok) {
+            state_ = State::Error;
+            return;
+        }
+    }
+#else
+    (void)onBodyChunk;
+#endif
+    if (state_ != State::Error) {
+        state_ = State::Done;
+    }
 }
 
 HttpResponseParser::State HttpResponseParser::feed(
@@ -174,6 +492,9 @@ HttpResponseParser::State HttpResponseParser::feed(
     if (data && len > 0) buf_.append(data, len);
 
     if (state_ == State::Headers) {
+        while (buf_.size() >= 2 && buf_[0] == '\r' && buf_[1] == '\n') {
+            buf_.erase(0, 2);
+        }
         const size_t hdrEnd = buf_.find("\r\n\r\n");
         if (hdrEnd == std::string::npos) return state_;
 
@@ -213,6 +534,8 @@ HttpResponseParser::State HttpResponseParser::feed(
                 contentLength_ = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
             } else if (key == "content-encoding" && val.find("gzip") != std::string::npos) {
                 gzipEncoded_ = true;
+            } else if (key == "connection" && val.find("close") != std::string::npos) {
+                connectionClose_ = true;
             }
         }
 
@@ -238,7 +561,7 @@ HttpResponseParser::State HttpResponseParser::feed(
                 bodyReceived_ += take;
             }
             if (state_ != State::Error && bodyReceived_ >= contentLength_) {
-                state_ = State::Done;
+                finishBody(onBodyChunk);
             }
         } else if (bodyMode_ == BodyMode::Chunked) {
             while (!buf_.empty() && state_ == State::Body) {
@@ -251,10 +574,10 @@ HttpResponseParser::State HttpResponseParser::feed(
                     if (semi != std::string::npos) line.resize(semi);
                     chunkRemaining_ = static_cast<size_t>(std::strtoull(line.c_str(), nullptr, 16));
                     if (chunkRemaining_ == 0) {
-                        state_ = State::Done;
-                        break;
+                        chunkState_ = ChunkState::Trailer;
+                    } else {
+                        chunkState_ = ChunkState::Data;
                     }
-                    chunkState_ = ChunkState::Data;
                 } else if (chunkState_ == ChunkState::Data) {
                     const size_t take = std::min(chunkRemaining_, buf_.size());
                     if (take == 0) break;
@@ -268,6 +591,14 @@ HttpResponseParser::State HttpResponseParser::feed(
                     if (buf_.size() < 2) break;
                     buf_.erase(0, 2);
                     chunkState_ = ChunkState::SizeLine;
+                } else if (chunkState_ == ChunkState::Trailer) {
+                    const size_t eol = buf_.find("\r\n");
+                    if (eol == std::string::npos) break;
+                    buf_.erase(0, eol + 2);
+                    if (eol == 0) {
+                        finishBody(onBodyChunk);
+                        break;
+                    }
                 }
             }
         }
@@ -275,9 +606,9 @@ HttpResponseParser::State HttpResponseParser::feed(
     return state_;
 }
 
-void HttpResponseParser::finishEof() {
+void HttpResponseParser::finishEof(const std::function<void(const char *, size_t)> &onBodyChunk) {
     if (state_ == State::Body && bodyMode_ == BodyMode::UntilEof) {
-        state_ = State::Done;
+        finishBody(onBodyChunk);
     } else if (state_ != State::Done) {
         state_ = State::Error;
     }

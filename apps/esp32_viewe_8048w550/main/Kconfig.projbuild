@@ -68,4 +68,12 @@ menu "YAD Viewe 5.0\" 800x480 Configuration"
         help
             LEDC PWM duty cycle percentage for GPIO2 backlight.
 
+    config YAD_STRIP_LINES
+        int "Render Strip Height (0 = full PSRAM framebuffer)"
+        range 0 480
+        default 10
+        help
+            10 lines (16,000 B) allocates in 1-cycle internal SRAM for fast L1-cached rasterization.
+            0 renders into a full 800x480 PSRAM framebuffer.
+
 endmenu

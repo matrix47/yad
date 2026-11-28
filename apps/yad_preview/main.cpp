@@ -27,7 +27,7 @@ static bool parseSize(const std::string &s, int &w, int &h) {
     return true;
 }
 
-static bool saveFramebufferPng(const std::string &path, const yad::Framebuffer &fb) {
+static bool saveEnginePng(const std::string &path, yad::YadEngine &engine, bool sampleSensors = true) {
     FILE *fp = std::fopen(path.c_str(), "wb");
     if (!fp) return false;
 
@@ -43,34 +43,43 @@ static bool saveFramebufferPng(const std::string &path, const yad::Framebuffer &
         return false;
     }
 
+    const int w = engine.width();
+    const int h = engine.height();
     png_init_io(png, fp);
-    png_set_IHDR(png, info, static_cast<png_uint_32>(fb.width()), static_cast<png_uint_32>(fb.height()),
+    png_set_IHDR(png, info, static_cast<png_uint_32>(w), static_cast<png_uint_32>(h),
                  8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
 
-    std::vector<uint8_t> rowRgb(static_cast<size_t>(fb.width()) * 3);
-    for (int y = 0; y < fb.height(); ++y) {
-        if (fb.format() == yad::PixelFormat::RGB32) {
-            const uint32_t *src = fb.data32() + static_cast<size_t>(y) * fb.width();
-            for (int x = 0; x < fb.width(); ++x) {
-                const uint32_t px = src[x];
-                rowRgb[x * 3 + 0] = static_cast<uint8_t>((px >> 16) & 0xFF);
-                rowRgb[x * 3 + 1] = static_cast<uint8_t>((px >> 8) & 0xFF);
-                rowRgb[x * 3 + 2] = static_cast<uint8_t>(px & 0xFF);
+    engine.beginFrame(sampleSensors);
+    const int stepH = std::max(1, engine.stripHeight());
+    std::vector<uint8_t> rowRgb(static_cast<size_t>(w) * 3);
+
+    for (int y0 = 0; y0 < h; y0 += stepH) {
+        const yad::Framebuffer &fb = engine.renderStrip(y0, stepH);
+        const int rows = fb.stripHeight();
+        for (int sy = 0; sy < rows; ++sy) {
+            if (fb.format() == yad::PixelFormat::RGB32) {
+                const uint32_t *src = fb.data32() + static_cast<size_t>(sy) * w;
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t px = src[x];
+                    rowRgb[x * 3 + 0] = static_cast<uint8_t>((px >> 16) & 0xFF);
+                    rowRgb[x * 3 + 1] = static_cast<uint8_t>((px >> 8) & 0xFF);
+                    rowRgb[x * 3 + 2] = static_cast<uint8_t>(px & 0xFF);
+                }
+            } else {
+                const uint16_t *src = fb.data565() + static_cast<size_t>(sy) * w;
+                for (int x = 0; x < w; ++x) {
+                    const uint16_t px = src[x];
+                    const uint8_t r5 = static_cast<uint8_t>((px >> 11) & 0x1F);
+                    const uint8_t g6 = static_cast<uint8_t>((px >> 5) & 0x3F);
+                    const uint8_t b5 = static_cast<uint8_t>(px & 0x1F);
+                    rowRgb[x * 3 + 0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+                    rowRgb[x * 3 + 1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
+                    rowRgb[x * 3 + 2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+                }
             }
-        } else {
-            const uint16_t *src = fb.data565() + static_cast<size_t>(y) * fb.width();
-            for (int x = 0; x < fb.width(); ++x) {
-                const uint16_t px = src[x];
-                const uint8_t r5 = static_cast<uint8_t>((px >> 11) & 0x1F);
-                const uint8_t g6 = static_cast<uint8_t>((px >> 5) & 0x3F);
-                const uint8_t b5 = static_cast<uint8_t>(px & 0x1F);
-                rowRgb[x * 3 + 0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
-                rowRgb[x * 3 + 1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
-                rowRgb[x * 3 + 2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
-            }
+            png_write_row(png, rowRgb.data());
         }
-        png_write_row(png, rowRgb.data());
     }
 
     png_write_end(png, nullptr);
@@ -86,6 +95,7 @@ static void printUsage(const char *argv0) {
                  "  -d, --dump <png_file>      Render frame to PNG and exit (headless)\n"
                  "  -s, --size <WxH>           Panel size (default 320x240)\n"
                  "  -f, --format <rgb32|rgb565> Pixel format (default rgb32)\n"
+                 "      --strip-lines <N>      Low-RAM strip height in rows (1=scanline, 0=full)\n"
                  "  -n, --node-exporter <url>  Add/override node_exporter URL (repeatable)\n"
                  "      --no-local             Disable local /proc+NVML provider\n"
                  "  -p, --page <index>         Initial page index (0-based, default 0)\n"
@@ -120,6 +130,7 @@ int main(int argc, char *argv[]) {
     std::string configPath;
     std::string dumpPath;
     int width = 320, height = 240;
+    int stripLines = 0;
     yad::PixelFormat format = yad::PixelFormat::RGB32;
     std::vector<std::string> cliExporters;
     bool noLocal = false;
@@ -156,6 +167,8 @@ int main(int argc, char *argv[]) {
                 std::fprintf(stderr, "Invalid --format (use rgb32 or rgb565)\n");
                 return 1;
             }
+        } else if (arg == "--strip-lines") {
+            stripLines = std::max(0, std::atoi(needVal("--strip-lines")));
         } else if (arg == "-n" || arg == "--node-exporter") {
             cliExporters.emplace_back(needVal("-n"));
         } else if (arg == "--no-local") {
@@ -182,7 +195,7 @@ int main(int argc, char *argv[]) {
     }
 
     yad::PosixPlatform platform(!noLocal);
-    yad::YadEngine engine(platform, width, height, format);
+    yad::YadEngine engine(platform, width, height, format, stripLines);
 
     std::string err;
     if (!loadEngineConfig(engine, configPath, cliExporters, err)) {
@@ -196,7 +209,7 @@ int main(int argc, char *argv[]) {
     // Headless PNG dump mode
     if (!dumpPath.empty()) {
         const uint64_t tStart = platform.nowMs();
-        engine.getFrame(true);
+        engine.beginFrame(true);
         while ((platform.nowMs() - tStart) < static_cast<uint64_t>(waitMs)) {
             engine.step();
             usleep(10000);
@@ -209,7 +222,7 @@ int main(int argc, char *argv[]) {
                 usleep(10000);
             }
         }
-        if (!saveFramebufferPng(dumpPath, engine.getFrame(true))) {
+        if (!saveEnginePng(dumpPath, engine, true)) {
             std::fprintf(stderr, "Failed to save PNG: %s\n", dumpPath.c_str());
             return 1;
         }
@@ -251,19 +264,32 @@ int main(int argc, char *argv[]) {
                       ? ::inotify_add_watch(inotifyFd, watchDir.c_str(), IN_CLOSE_WRITE | IN_MOVED_TO)
                       : -1;
 
+    auto renderToTexture = [&](bool sampleSensors, std::time_t wallSec) {
+        engine.beginFrame(sampleSensors, wallSec);
+        if (!texture) return;
+        const int stepH = std::max(1, engine.stripHeight());
+        for (int y0 = 0; y0 < engine.height(); y0 += stepH) {
+            const auto &fb = engine.renderStrip(y0, stepH);
+            const SDL_Rect dst{0, fb.stripY(), fb.width(), fb.stripHeight()};
+            SDL_UpdateTexture(texture, &dst, fb.rawData(), fb.strideBytes());
+        }
+    };
+
     auto updateTitle = [&]() {
         char title[256];
+        char stripTag[32] = "";
+        if (stripLines > 0) std::snprintf(stripTag, sizeof(stripTag), " strip=%d", engine.stripHeight());
         const char *fmtName = (format == yad::PixelFormat::RGB32) ? "RGB32" : "RGB565";
         std::snprintf(title, sizeof(title),
-                      "YAD [%s %dx%d %dx] | p.%d/%d | HA: %s | [Arrows:Page R:Reload F:Fmt 1-4:Zoom]",
-                      fmtName, width, height, zoom,
+                      "YAD [%s %dx%d %dx%s] | p.%d/%d | HA: %s | [Arrows:Page R:Reload F:Fmt 1-4:Zoom]",
+                      fmtName, width, height, zoom, stripTag,
                       engine.currentPage() + 1, std::max(1, engine.pageCount()),
                       engine.haError().empty() ? (engine.haConnected() ? "ok" : "off") : engine.haError().c_str());
         SDL_SetWindowTitle(window, title);
     };
 
     const uint64_t initWall = platform.nowWallMs();
-    engine.getFrame(true, static_cast<std::time_t>(initWall / 1000ULL));
+    renderToTexture(true, static_cast<std::time_t>(initWall / 1000ULL));
     engine.step();
     updateTitle();
     uint64_t lastTitleMs = platform.nowMs();
@@ -283,7 +309,7 @@ int main(int argc, char *argv[]) {
                 } else if (key == SDLK_RIGHT) {
                     engine.nextPage();
                     const uint64_t nowWall = platform.nowWallMs();
-                    engine.getFrame(false, static_cast<std::time_t>(nowWall / 1000ULL));
+                    renderToTexture(false, static_cast<std::time_t>(nowWall / 1000ULL));
                     engine.step();
                     nextRenderWallMs = yad::YadEngine::nextAlignedWallMs(
                         nowWall, static_cast<uint64_t>(engine.getIntervalMs()));
@@ -291,7 +317,7 @@ int main(int argc, char *argv[]) {
                 } else if (key == SDLK_LEFT) {
                     engine.prevPage();
                     const uint64_t nowWall = platform.nowWallMs();
-                    engine.getFrame(false, static_cast<std::time_t>(nowWall / 1000ULL));
+                    renderToTexture(false, static_cast<std::time_t>(nowWall / 1000ULL));
                     engine.step();
                     nextRenderWallMs = yad::YadEngine::nextAlignedWallMs(
                         nowWall, static_cast<uint64_t>(engine.getIntervalMs()));
@@ -299,7 +325,7 @@ int main(int argc, char *argv[]) {
                 } else if (key == SDLK_R) {
                     if (loadEngineConfig(engine, configPath, cliExporters, err)) {
                         const uint64_t nowWall = platform.nowWallMs();
-                        engine.getFrame(true, static_cast<std::time_t>(nowWall / 1000ULL));
+                        renderToTexture(true, static_cast<std::time_t>(nowWall / 1000ULL));
                         engine.step();
                         nextRenderWallMs = yad::YadEngine::nextAlignedWallMs(
                             nowWall, static_cast<uint64_t>(engine.getIntervalMs()));
@@ -308,9 +334,9 @@ int main(int argc, char *argv[]) {
                 } else if (key == SDLK_F) {
                     format = (format == yad::PixelFormat::RGB32) ? yad::PixelFormat::RGB565 : yad::PixelFormat::RGB32;
                     engine.setPixelFormat(format);
-                    engine.getFrame(false, static_cast<std::time_t>(platform.nowWallMs() / 1000ULL));
                     SDL_DestroyTexture(texture);
                     texture = createTex(format);
+                    renderToTexture(false, static_cast<std::time_t>(platform.nowWallMs() / 1000ULL));
                     updateTitle();
                 } else if (key >= SDLK_1 && key <= SDLK_4) {
                     zoom = static_cast<int>(key - SDLK_0);
@@ -324,7 +350,7 @@ int main(int argc, char *argv[]) {
                 const int ry = (winH > 0) ? static_cast<int>((ev.button.y * height) / winH) : static_cast<int>(ev.button.y);
                 if (engine.handleTap(rx, ry)) {
                     const uint64_t nowWall = platform.nowWallMs();
-                    engine.getFrame(false, static_cast<std::time_t>(nowWall / 1000ULL));
+                    renderToTexture(false, static_cast<std::time_t>(nowWall / 1000ULL));
                     engine.step();
                     nextRenderWallMs = yad::YadEngine::nextAlignedWallMs(
                         nowWall, static_cast<uint64_t>(engine.getIntervalMs()));
@@ -344,7 +370,7 @@ int main(int argc, char *argv[]) {
             }
             if (reload && loadEngineConfig(engine, configPath, cliExporters, err)) {
                 const uint64_t nowWall = platform.nowWallMs();
-                engine.getFrame(true, static_cast<std::time_t>(nowWall / 1000ULL));
+                renderToTexture(true, static_cast<std::time_t>(nowWall / 1000ULL));
                 engine.step();
                 nextRenderWallMs = yad::YadEngine::nextAlignedWallMs(
                     nowWall, static_cast<uint64_t>(engine.getIntervalMs()));
@@ -360,7 +386,7 @@ int main(int argc, char *argv[]) {
             nextRenderWallMs = yad::YadEngine::nextAlignedWallMs(nowWall, interval);
         }
         if (nowWall >= nextRenderWallMs) {
-            engine.getFrame(true, static_cast<std::time_t>(nowWall / 1000ULL));
+            renderToTexture(true, static_cast<std::time_t>(nowWall / 1000ULL));
             nextRenderWallMs = yad::YadEngine::advanceAlignedWallMs(nextRenderWallMs, nowWall, interval);
         }
         if (now - lastTitleMs >= 500) {
@@ -369,8 +395,6 @@ int main(int argc, char *argv[]) {
         }
 
         if (texture) {
-            const auto &fb = engine.framebuffer();
-            SDL_UpdateTexture(texture, nullptr, fb.rawData(), fb.strideBytes());
             SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
             SDL_RenderClear(renderer);
             SDL_RenderTexture(renderer, texture, nullptr, nullptr);

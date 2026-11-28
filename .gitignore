@@ -4,3 +4,5 @@ cmake-build-*/
 *.a
 *.so
 .DS_Store
+
+__pycache__/

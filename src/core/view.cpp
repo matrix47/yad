@@ -38,23 +38,25 @@ static std::string resolveMetricKey(const ParamMap &p, const std::string &rawKey
     return prefix + rawKey;
 }
 
-static Color lerpColor(Color a, Color b, double t) {
-    t = std::clamp(t, 0.0, 1.0);
+static inline Color lerpColor1024(Color a, Color b, int t1024) {
+    t1024 = std::clamp(t1024, 0, 1024);
     return Color::rgba(
-        static_cast<uint8_t>(std::llround(a.r + (b.r - a.r) * t)),
-        static_cast<uint8_t>(std::llround(a.g + (b.g - a.g) * t)),
-        static_cast<uint8_t>(std::llround(a.b + (b.b - a.b) * t)));
+        static_cast<uint8_t>(a.r + ((b.r - a.r) * t1024 + 512) / 1024),
+        static_cast<uint8_t>(a.g + ((b.g - a.g) * t1024 + 512) / 1024),
+        static_cast<uint8_t>(a.b + ((b.b - a.b) * t1024 + 512) / 1024));
 }
 
-static Color btopThermalColor(double pct) {
-    const Color green = Color::rgba(0x34, 0xc7, 0x59);
-    const Color yellow = Color::rgba(0xf5, 0xc4, 0x51);
-    const Color orange = Color::rgba(0xff, 0x95, 0x00);
-    const Color red = Color::rgba(0xff, 0x3b, 0x30);
-    pct = std::clamp(pct, 0.0, 100.0);
-    if (pct < 50.0) return lerpColor(green, yellow, pct / 50.0);
-    if (pct < 80.0) return lerpColor(yellow, orange, (pct - 50.0) / 30.0);
-    return lerpColor(orange, red, (pct - 80.0) / 20.0);
+// Pure 32-bit integer thermal gradient (pct10 = pct * 10 in [0..1000]).
+// Avoids software-emulated double FPU math on ESP32 / Cortex-M!
+static Color btopThermalColor10(int pct10) {
+    constexpr Color green  = {0x34, 0xc7, 0x59, 255, true};
+    constexpr Color yellow = {0xf5, 0xc4, 0x51, 255, true};
+    constexpr Color orange = {0xff, 0x95, 0x00, 255, true};
+    constexpr Color red    = {0xff, 0x3b, 0x30, 255, true};
+    pct10 = std::clamp(pct10, 0, 1000);
+    if (pct10 < 500) return lerpColor1024(green, yellow, (pct10 * 1024) / 500);
+    if (pct10 < 800) return lerpColor1024(yellow, orange, ((pct10 - 500) * 1024) / 300);
+    return lerpColor1024(orange, red, ((pct10 - 800) * 1024) / 200);
 }
 
 static std::string formatRate(double bps) {
@@ -237,9 +239,9 @@ struct DashboardView::CardState {
     Rect contentRect;
     const NinePatchAsset *ninePatch = nullptr;
     Color background = Color::invalid();
-    ColumnConfig col;
+    const ColumnConfig *col = nullptr;
 
-    std::vector<double> history;
+    std::vector<uint16_t> history;  // stored in permille [0..1000]
     double autoPeakBps = 128.0 * 1024.0;
     double lastSeq = -1.0;
     bool hasSeq = false;
@@ -248,13 +250,20 @@ struct DashboardView::CardState {
     uint64_t lastThrottleMs = 0;
     bool hasThrottle = false;
     std::string cachedText;
+    std::string cachedSubText;
     std::string cachedIcon = "weather";
     Color cachedTint = Color::invalid();
+    int cachedPct10 = 0;       // [0..1000]
+    int cachedRxPermille = 0;  // [0..1000]
+    int cachedTxPermille = 0;  // [0..1000]
+    bool cachedBool = false;
 };
 
-DashboardView::DashboardView(int width, int height, PixelFormat format) : fb_(width, height, format) {}
+DashboardView::DashboardView(int width, int height, PixelFormat format, int stripHeight)
+    : fb_(width, height, format, stripHeight) {}
 DashboardView::~DashboardView() = default;
 
+void DashboardView::setStripHeight(int stripHeight) { fb_.setStripCapacity(stripHeight); }
 void DashboardView::setPixelFormat(PixelFormat format) { fb_.setFormat(format); }
 
 void DashboardView::resize(int width, int height) {
@@ -265,14 +274,23 @@ void DashboardView::resize(int width, int height) {
 }
 
 void DashboardView::setConfig(const DashboardConfig &config) {
-    config_ = config;
-    if (currentPage_ >= static_cast<int>(config_.pages.size())) currentPage_ = 0;
+    ownedConfig_ = config;
+    activeConfig_ = &ownedConfig_;
+    if (currentPage_ >= static_cast<int>(this->config().pages.size())) currentPage_ = 0;
+    rebuildPage();
+}
+
+void DashboardView::setConfigRef(const DashboardConfig *config) {
+    ownedConfig_ = DashboardConfig{};
+    activeConfig_ = config ? config : &ownedConfig_;
+    if (currentPage_ >= static_cast<int>(this->config().pages.size())) currentPage_ = 0;
     rebuildPage();
 }
 
 void DashboardView::setPage(int index) {
-    if (config_.pages.empty()) return;
-    const int n = static_cast<int>(config_.pages.size());
+    const auto &cfg = config();
+    if (cfg.pages.empty()) return;
+    const int n = static_cast<int>(cfg.pages.size());
     const int wrapped = ((index % n) + n) % n;
     if (wrapped != currentPage_) {
         currentPage_ = wrapped;
@@ -291,13 +309,13 @@ bool DashboardView::hasPageSwitcher() const {
 }
 
 int DashboardView::hitTestPageSwitcher(int x, int y) const {
-    const int n = static_cast<int>(config_.pages.size());
+    const int n = static_cast<int>(config().pages.size());
     if (n <= 0) return -1;
     for (const auto &st : cards_) {
-        if (st->kind != CardState::Kind::PageSwitcher) continue;
+        if (st->kind != CardState::Kind::PageSwitcher || !st->col) continue;
         const Rect &r = st->contentRect;
         if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
-        const int gap = std::max(0, st->col.cardParams.getInt("gap", 4));
+        const int gap = std::max(0, st->col->cardParams.getInt("gap", 4));
         const auto tabs = computePageTabRects(r, n, gap);
         for (int i = 0; i < n; ++i) {
             if (x >= tabs[i].x && x <= tabs[i].right()) return i;
@@ -308,11 +326,12 @@ int DashboardView::hitTestPageSwitcher(int x, int y) const {
 
 void DashboardView::rebuildPage() {
     cards_.clear();
-    if (config_.pages.empty()) return;
+    const auto &cfg = config();
+    if (cfg.pages.empty()) return;
 
-    const PageConfig &page = config_.pages[currentPage_];
-    const int margin = config_.theme.outerMargin;
-    const int rowGap = config_.theme.rowGap;
+    const PageConfig &page = cfg.pages[currentPage_];
+    const int margin = cfg.theme.outerMargin;
+    const int rowGap = cfg.theme.rowGap;
     const int rootW = std::max(1, fb_.width() - 2 * margin);
     const int rootH = std::max(1, fb_.height() - 2 * margin);
 
@@ -337,11 +356,11 @@ void DashboardView::rebuildPage() {
             const int cellW = colWidths[ci];
 
             auto st = std::make_unique<CardState>();
-            st->col = col;
+            st->col = &col;
             st->cellRect = {curX, curY, cellW, rowH};
             st->background = col.background;
 
-            std::string npName = col.ninePatch.empty() ? config_.theme.defaultNinePatch : col.ninePatch;
+            std::string npName = col.ninePatch.empty() ? cfg.theme.defaultNinePatch : col.ninePatch;
             if (!npName.empty() && toLower(npName) != "none") {
                 st->ninePatch = findNinePatchAsset(npName);
             }
@@ -385,62 +404,25 @@ void DashboardView::rebuildPage() {
     }
 }
 
-void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec) {
-    fb_.resetClip();
-    fb_.clear(config_.theme.background);
-
+void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec) {
     if (nowWallSec == 0) nowWallSec = std::time(nullptr);
-    std::tm tmLocal{};
-    localtime_r(&nowWallSec, &tmLocal);
+    localtime_r(&nowWallSec, &frameTm_);
 
-    const ThemeConfig &theme = config_.theme;
+    const ThemeConfig &theme = config().theme;
 
     for (auto &stPtr : cards_) {
         CardState &st = *stPtr;
-        const Rect &fr = st.frameRect;
         const Rect &r = st.contentRect;
+        if (r.empty() || !st.col || st.kind == CardState::Kind::Spacer) continue;
 
-        fb_.setClip(fr);
-        if (st.background.valid) fb_.fillRect(fr, st.background);
-        if (st.ninePatch) fb_.drawNinePatch(fr, *st.ninePatch);
-        if (r.empty() || st.kind == CardState::Kind::Spacer) continue;
-
-        fb_.setClip(r);
-        const ParamMap &p = st.col.cardParams;
+        const ParamMap &p = st.col->cardParams;
 
         switch (st.kind) {
             case CardState::Kind::Clock: {
                 const std::string timeFmt = p.contains("time_format") ? p.getString("time_format") : "HH:mm:ss";
                 const std::string dateFmt = p.contains("date_format") ? p.getString("date_format") : "ddd dd MMM";
-                const bool showIcon = p.getBool("show_icon", true);
-                const std::string iconName = p.getString("icon", "clock");
-                const int iconSize = p.getInt("icon_size", 14);
-                const int timeSize = p.getInt("time_size", std::max(16, theme.fontSize));
-                const int dateSize = p.getInt("date_size", theme.fontSize);
-                const Color timeColor = p.contains("color") ? Color::fromHex(p.getString("color"), theme.foreground) : theme.foreground;
-                const Color dateColor = p.contains("date_color") ? Color::fromHex(p.getString("date_color"), theme.muted) : theme.muted;
-                const uint8_t align = p.contains("text_alignment") ? parseAlignment(p.getString("text_alignment")) : (AlignLeft | AlignVCenter);
-
-                int x = r.x;
-                if (showIcon && !iconName.empty()) {
-                    if (const IconAsset *ic = findIconAsset(iconName, iconSize)) {
-                        fb_.drawIcon(x, r.y + (r.h - ic->size) / 2, *ic, theme.accent);
-                        x += ic->size + 4;
-                    }
-                }
-                const Rect textBox{x, r.y, std::max(0, r.x + r.w - x), r.h};
-                const BitmapFont *tf = !timeFmt.empty() ? findBitmapFont(timeSize, true) : nullptr;
-                const BitmapFont *df = !dateFmt.empty() ? findBitmapFont(dateSize, false) : nullptr;
-                if (tf && df) {
-                    const int totalH = tf->lineHeight + df->lineHeight;
-                    const int y0 = textBox.y + (textBox.h - totalH) / 2;
-                    fb_.drawText({textBox.x, y0, textBox.w, tf->lineHeight}, *tf, formatQtDateTime(timeFmt, tmLocal), timeColor, align);
-                    fb_.drawText({textBox.x, y0 + tf->lineHeight, textBox.w, df->lineHeight}, *df, formatQtDateTime(dateFmt, tmLocal), dateColor, align);
-                } else if (tf) {
-                    fb_.drawText(textBox, *tf, formatQtDateTime(timeFmt, tmLocal), timeColor, align);
-                } else if (df) {
-                    fb_.drawText(textBox, *df, formatQtDateTime(dateFmt, tmLocal), dateColor, align);
-                }
+                st.cachedText = !timeFmt.empty() ? formatQtDateTime(timeFmt, frameTm_) : std::string{};
+                st.cachedSubText = !dateFmt.empty() ? formatQtDateTime(dateFmt, frameTm_) : std::string{};
                 break;
             }
 
@@ -449,10 +431,6 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                 const std::string condEntity = p.getString("condition_entity");
                 const std::string unit = p.getString("unit", "°C");
                 const int precision = p.getInt("precision", 1);
-                const int fontSize = p.getInt("font_size", theme.fontSize);
-                const bool bold = p.getBool("bold", false);
-                const int iconSize = p.getInt("icon_size", fontSize);
-                const int spacing = p.getInt("spacing", 3);
                 const uint64_t minUpdateMs = static_cast<uint64_t>(std::max(0, p.getInt("min_update_ms", 10000)));
 
                 if (!st.hasThrottle || minUpdateMs == 0 || (nowMs - st.lastThrottleMs) >= minUpdateMs) {
@@ -498,10 +476,6 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                         st.hasThrottle = true;
                     }
                 }
-                const IconAsset *ic = findIconAsset(st.cachedIcon, iconSize);
-                const BitmapFont *fnt = findBitmapFont(fontSize, bold);
-                drawIconTextRow(fb_, r, ic, st.cachedTint.valid ? st.cachedTint : theme.accent,
-                                fnt, st.cachedText.empty() ? ("--" + unit) : st.cachedText, theme.foreground, spacing);
                 break;
             }
 
@@ -509,100 +483,24 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                 if (r.w < 16 || r.h < 14) break;
                 const std::string source = resolveMetricKey(p, p.getString("source"));
                 const std::string detailSource = resolveMetricKey(p, p.getString("detail_source"));
-                const std::string label = p.getString("label", p.getString("source"));
-                const std::string iconName = p.getString("icon");
                 const std::string unit = p.getString("unit", "%");
                 const double maxVal = std::max(0.001, p.getDouble("max_value", 100.0));
-                const bool showGraph = p.getBool("show_graph", true);
-                const bool showBar = p.getBool("show_bar", true);
-                const int fontSize = std::max(6, p.getInt("font_size", theme.fontSize));
-                const Color fixedColor = p.contains("color") ? Color::fromHex(p.getString("color")) : Color::invalid();
-
                 const double raw = snapshot.getDouble(source, 0.0);
                 const double pct = std::clamp((raw / maxVal) * 100.0, 0.0, 100.0);
-                std::string detail;
+                const int pct10 = std::clamp(static_cast<int>(pct * 10.0 + 0.5), 0, 1000);
+                st.cachedPct10 = pct10;
                 if (!detailSource.empty() && snapshot.contains(detailSource)) {
-                    detail = snapshot.getString(detailSource);
+                    st.cachedText = snapshot.getString(detailSource);
                 } else if (unit == "%") {
-                    detail = std::to_string(static_cast<int>(std::llround(pct))) + "%";
+                    st.cachedText = std::to_string((pct10 + 5) / 10) + "%";
                 } else {
                     char buf[32];
                     std::snprintf(buf, sizeof(buf), "%.1f%s", raw, unit.c_str());
-                    detail = buf;
+                    st.cachedText = buf;
                 }
-
                 if (consumeMetricSample(snapshot, p, source, st.hasSeq, st.lastSeq)) {
-                    st.history.push_back(pct);
+                    st.history.push_back(static_cast<uint16_t>(pct10));
                     if (st.history.size() > 64) st.history.erase(st.history.begin());
-                }
-
-                const int headerH = std::max(14, fontSize + 2);
-                const int barH = showBar ? 7 : 0;
-                const int gap = 2;
-
-                int x = r.x;
-                if (!iconName.empty()) {
-                    if (const IconAsset *ic = findIconAsset(iconName, 12)) {
-                        fb_.drawIcon(x, r.y + (headerH - ic->size) / 2, *ic, theme.accent);
-                        x += ic->size + 4;
-                    }
-                }
-
-                const BitmapFont *labelFont = findBitmapFont(fontSize, true);
-                const BitmapFont *detailFont = findBitmapFont(fontSize, false);
-                const int detailW = detailFont ? fb_.measureText(*detailFont, detail) : 0;
-
-                if (detailFont) {
-                    fb_.drawText({r.right() - detailW, r.y, detailW + 1, headerH},
-                                 *detailFont, detail, btopThermalColor(pct), AlignRight | AlignVCenter);
-                }
-                if (labelFont) {
-                    const int availLabelW = std::max(0, r.right() - detailW - 4 - x);
-                    const Rect labelRect{x, r.y, availLabelW, headerH};
-                    fb_.setClip(labelRect);
-                    fb_.drawText(labelRect, *labelFont, label, theme.foreground, AlignLeft | AlignVCenter);
-                    fb_.setClip(r);
-                }
-
-                int yTop = r.y + headerH + gap;
-                const int graphH = r.bottom() - yTop - (showBar ? (barH + gap) : 0);
-                if (showGraph && graphH >= 6) {
-                    const Rect graphRect{r.x, yTop, r.w, graphH};
-                    fb_.fillRect(graphRect, Color::rgba(10, 15, 22, 160));
-
-                    const int colW = 2, colStep = 3;
-                    const int maxCols = std::max(1, graphRect.w / colStep);
-                    const int histSize = static_cast<int>(st.history.size());
-                    const int startIdx = std::max(0, histSize - maxCols);
-
-                    int gx = graphRect.right() - ((histSize - startIdx) * colStep) + 1;
-                    if (gx < graphRect.x) gx = graphRect.x;
-                    for (int i = startIdx; i < histSize; ++i) {
-                        const double val = st.history[i];
-                        int h = static_cast<int>(std::llround((val / 100.0) * graphRect.h));
-                        if (val > 0.5 && h == 0) h = 1;
-                        if (h > 0) {
-                            const Color c = fixedColor.valid ? fixedColor : btopThermalColor(val);
-                            fb_.fillRect({gx, graphRect.bottom() - h + 1, colW, h}, c);
-                        }
-                        gx += colStep;
-                    }
-                }
-
-                if (showBar) {
-                    const int barY = r.bottom() - barH + 1;
-                    const int segW = 3, segStep = 4;
-                    const int segCount = std::max(1, r.w / segStep);
-                    const int litCount = static_cast<int>(std::llround((pct / 100.0) * segCount));
-                    const Color track = Color::rgba(30, 41, 54);
-                    for (int i = 0; i < segCount; ++i) {
-                        const int sx = r.x + i * segStep;
-                        const double segPct = ((i + 1) * 100.0) / segCount;
-                        const Color c = (i < litCount)
-                                            ? (fixedColor.valid ? fixedColor : btopThermalColor(segPct))
-                                            : track;
-                        fb_.fillRect({sx, barY, segW, barH}, c);
-                    }
                 }
                 break;
             }
@@ -610,70 +508,21 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
             case CardState::Kind::NetActivity: {
                 if (r.w < 40 || r.h < 24) break;
                 const std::string iface = p.getString("iface", "eth0");
-                const std::string label = p.getString("label", iface);
-                const std::string iconName = p.getString("icon", "lan");
-                const int fontSize = std::max(6, p.getInt("font_size", theme.fontSize));
                 const double maxMbps = p.getDouble("max_mbps", 0.0);
                 const double maxBps = (maxMbps > 0.0) ? ((maxMbps * 1000.0 * 1000.0) / 8.0) : 0.0;
-
                 const std::string prefix = resolveMetricKey(p, "net." + iface + ".");
-                const bool isUp = snapshot.getBool(prefix + "up", false);
+                st.cachedBool = snapshot.getBool(prefix + "up", false);
                 const double rxBps = snapshot.getDouble(prefix + "rx_bps", 0.0);
                 const double txBps = snapshot.getDouble(prefix + "tx_bps", 0.0);
+                st.cachedText = formatRate(rxBps);
+                st.cachedSubText = formatRate(txBps);
                 if (maxBps <= 0.0 && consumeMetricSample(snapshot, p, prefix + "rx_bps", st.hasSeq, st.lastSeq)) {
                     const double curMax = std::max(rxBps, txBps);
                     st.autoPeakBps = std::max(128.0 * 1024.0, std::max(curMax, st.autoPeakBps * 0.92));
                 }
-
-                const int headerH = std::max(14, fontSize + 2);
-                int x = r.x;
-                if (!iconName.empty()) {
-                    if (const IconAsset *ic = findIconAsset(iconName, 12)) {
-                        fb_.drawIcon(x, r.y + (headerH - ic->size) / 2, *ic, theme.accent);
-                        x += ic->size + 4;
-                    }
-                }
-                if (const BitmapFont *lf = findBitmapFont(fontSize, true)) {
-                    fb_.drawText({x, r.y, std::max(0, r.w - (x - r.x) - 12), headerH},
-                                 *lf, label, theme.foreground, AlignLeft | AlignVCenter);
-                }
-
-                const Color stateColor = isUp ? Color::rgba(0x34, 0xc7, 0x59) : Color::rgba(0xff, 0x3b, 0x30);
-                fb_.fillCircle(static_cast<float>(r.right() - 4),
-                               static_cast<float>(r.y) + headerH / 2.0f,
-                               3.0f, stateColor);
-
                 const double scaleMax = (maxBps > 0.0) ? maxBps : st.autoPeakBps;
-                const double rxRatio = std::clamp(rxBps / scaleMax, 0.0, 1.0);
-                const double txRatio = std::clamp(txBps / scaleMax, 0.0, 1.0);
-
-                const int bodyY = r.y + headerH + 2;
-                const int rowH = std::max(10, (r.bottom() - bodyY + 1) / 2);
-                const BitmapFont *rf = findBitmapFont(fontSize, false);
-
-                auto drawSegRow = [&](const Rect &rowRect, const std::string &glyph, const std::string &rateText, double ratio, Color barCol) {
-                    if (!rf) return;
-                    const int prefixW = std::max(10, fb_.measureText(*rf, glyph) + 2);
-                    const int rateW = std::max(40, fb_.measureText(*rf, rateText) + 2);
-                    const int barX = rowRect.x + prefixW;
-                    const int barW = std::max(10, rowRect.w - prefixW - rateW - 2);
-                    const int barH = 6;
-                    const int barY = rowRect.y + (rowRect.h - barH) / 2;
-
-                    fb_.drawText({rowRect.x, rowRect.y, prefixW, rowRect.h}, *rf, glyph, barCol, AlignLeft | AlignVCenter);
-
-                    const int segW = 2, segStep = 3;
-                    const int segCount = std::max(1, barW / segStep);
-                    const int litCount = std::clamp(static_cast<int>(std::llround(ratio * segCount)), 0, segCount);
-                    const Color track = Color::rgba(30, 41, 54);
-                    for (int i = 0; i < segCount; ++i) {
-                        fb_.fillRect({barX + i * segStep, barY, segW, barH}, i < litCount ? barCol : track);
-                    }
-                    fb_.drawText({rowRect.right() - rateW + 1, rowRect.y, rateW, rowRect.h}, *rf, rateText, theme.foreground, AlignRight | AlignVCenter);
-                };
-
-                drawSegRow({r.x, bodyY, r.w, rowH}, "↓", formatRate(rxBps), rxRatio, Color::rgba(0x2e, 0xd5, 0x73));
-                drawSegRow({r.x, bodyY + rowH, r.w, r.bottom() - (bodyY + rowH) + 1}, "↑", formatRate(txBps), txRatio, Color::rgba(0x00, 0xa5, 0xdb));
+                st.cachedRxPermille = std::clamp(static_cast<int>((rxBps / scaleMax) * 1000.0 + 0.5), 0, 1000);
+                st.cachedTxPermille = std::clamp(static_cast<int>((txBps / scaleMax) * 1000.0 + 0.5), 0, 1000);
                 break;
             }
 
@@ -695,41 +544,31 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                 if (!key.empty() && snapshot.contains(key)) {
                     curState = toLower(trim(snapshot.getString(key)));
                 }
-
                 Color ledColor = unknownColor;
                 if (curState == "on" || curState == "true" || curState == "1") ledColor = onColor;
                 else if (curState == "off" || curState == "false" || curState == "0") ledColor = offColor;
-
-                const float cy = static_cast<float>(r.y) + r.h / 2.0f;
-                const float cx = static_cast<float>(r.x) + dotSize / 2.0f;
-                Color halo = ledColor;
-                halo.a = 70;
-                fb_.fillCircle(cx, cy, dotSize / 2.0f + 1.5f, halo);
-                fb_.fillCircle(cx, cy, dotSize / 2.0f, ledColor);
+                st.cachedTint = ledColor;
 
                 const int textX = r.x + dotSize + 2;
                 const int textW = std::max(0, r.right() - textX + 1);
-                if (textW <= 0) break;
-
-                if (const BitmapFont *f = findBitmapFont(fontSize, false)) {
-                    const Rect textRect{textX, r.y, textW, r.h};
-                    fb_.setClip(textRect);
-                    if (overflow == "scroll") {
-                        const int fullW = fb_.measureText(*f, label);
-                        if (fullW > textW) {
-                            const int maxOff = fullW - textW;
-                            st.scrollOffset += st.scrollDir * 4;
-                            if (st.scrollOffset >= maxOff) { st.scrollOffset = maxOff; st.scrollDir = -1; }
-                            else if (st.scrollOffset <= 0) { st.scrollOffset = 0; st.scrollDir = 1; }
+                if (textW > 0) {
+                    if (const BitmapFont *f = findBitmapFont(fontSize, false)) {
+                        if (overflow == "scroll") {
+                            const int fullW = fb_.measureText(*f, label);
+                            if (fullW > textW) {
+                                const int maxOff = fullW - textW;
+                                st.scrollOffset += st.scrollDir * 4;
+                                if (st.scrollOffset >= maxOff) { st.scrollOffset = maxOff; st.scrollDir = -1; }
+                                else if (st.scrollOffset <= 0) { st.scrollOffset = 0; st.scrollDir = 1; }
+                            } else {
+                                st.scrollOffset = 0;
+                            }
+                            st.cachedText = label;
+                        } else if (overflow == "clip") {
+                            st.cachedText = label;
                         } else {
-                            st.scrollOffset = 0;
+                            st.cachedText = fb_.elideText(*f, label, textW);
                         }
-                        fb_.drawText(textRect, *f, label, theme.foreground, AlignLeft | AlignVCenter, -st.scrollOffset);
-                    } else if (overflow == "clip") {
-                        fb_.drawText(textRect, *f, label, theme.foreground, AlignLeft | AlignVCenter);
-                    } else {
-                        const std::string elided = fb_.elideText(*f, label, textW);
-                        fb_.drawText(textRect, *f, elided, theme.foreground, AlignLeft | AlignVCenter);
                     }
                 }
                 break;
@@ -739,12 +578,7 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                 const std::string entity = p.getString("entity");
                 const std::string prefix = p.getString("prefix");
                 const std::string unit = p.getString("unit");
-                const std::string iconName = p.getString("icon", "home");
                 const int precision = p.getInt("precision", 1);
-                const int iconSize = p.getInt("icon_size", 12);
-                const int fontSize = p.getInt("font_size", theme.fontSize);
-                const bool bold = p.getBool("bold", false);
-                const int spacing = p.getInt("spacing", 3);
                 const uint64_t minUpdateMs = static_cast<uint64_t>(std::max(0, p.getInt("min_update_ms", 10000)));
 
                 if (!st.hasThrottle || minUpdateMs == 0 || (nowMs - st.lastThrottleMs) >= minUpdateMs) {
@@ -773,6 +607,280 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                         st.hasThrottle = true;
                     }
                 }
+                break;
+            }
+
+            case CardState::Kind::Placeholder:
+            case CardState::Kind::PageSwitcher:
+            case CardState::Kind::Spacer:
+                break;
+        }
+    }
+}
+
+void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) {
+    fb_.setStripWindow(y, lineCount);
+    if (fb_.stripHeight() <= 0) return;
+
+    const auto &cfg = config();
+    fb_.clear(cfg.theme.background);
+
+    const int stripY0 = fb_.stripY();
+    const int stripY1 = stripY0 + fb_.stripHeight();
+    const ThemeConfig &theme = cfg.theme;
+
+    for (auto &stPtr : cards_) {
+        CardState &st = *stPtr;
+        if (!st.col) continue;
+        const Rect &fr = st.frameRect;
+        const Rect &r = st.contentRect;
+        const int cardY0 = std::min(fr.y, r.y);
+        const int cardY1 = std::max(fr.y + fr.h, r.y + r.h);
+        if (cardY0 >= stripY1 || cardY1 <= stripY0) continue;
+
+        fb_.setClip(fr);
+        if (st.background.valid) fb_.fillRect(fr, st.background);
+        if (st.ninePatch) fb_.drawNinePatch(fr, *st.ninePatch);
+        if (r.empty() || st.kind == CardState::Kind::Spacer) continue;
+
+        fb_.setClip(r);
+        if (fb_.clip().empty()) continue;
+        const ParamMap &p = st.col->cardParams;
+
+        switch (st.kind) {
+            case CardState::Kind::Clock: {
+                (void)snapshot;
+                const bool showIcon = p.getBool("show_icon", true);
+                const std::string iconName = p.getString("icon", "clock");
+                const int iconSize = p.getInt("icon_size", 14);
+                const int timeSize = p.getInt("time_size", std::max(16, theme.fontSize));
+                const int dateSize = p.getInt("date_size", theme.fontSize);
+                const Color timeColor = p.contains("color") ? Color::fromHex(p.getString("color"), theme.foreground) : theme.foreground;
+                const Color dateColor = p.contains("date_color") ? Color::fromHex(p.getString("date_color"), theme.muted) : theme.muted;
+                const uint8_t align = p.contains("text_alignment") ? parseAlignment(p.getString("text_alignment")) : (AlignLeft | AlignVCenter);
+
+                int x = r.x;
+                if (showIcon && !iconName.empty()) {
+                    if (const IconAsset *ic = findIconAsset(iconName, iconSize)) {
+                        fb_.drawIcon(x, r.y + (r.h - ic->size) / 2, *ic, theme.accent);
+                        x += ic->size + 4;
+                    }
+                }
+                const Rect textBox{x, r.y, std::max(0, r.x + r.w - x), r.h};
+                const BitmapFont *tf = !st.cachedText.empty() ? findBitmapFont(timeSize, true) : nullptr;
+                const BitmapFont *df = !st.cachedSubText.empty() ? findBitmapFont(dateSize, false) : nullptr;
+                if (tf && df) {
+                    const int totalH = tf->lineHeight + df->lineHeight;
+                    const int y0 = textBox.y + (textBox.h - totalH) / 2;
+                    if (stripY1 > y0 && stripY0 < y0 + tf->lineHeight) {
+                        fb_.drawText({textBox.x, y0, textBox.w, tf->lineHeight}, *tf, st.cachedText, timeColor, align);
+                    }
+                    if (stripY1 > y0 + tf->lineHeight && stripY0 < y0 + totalH) {
+                        fb_.drawText({textBox.x, y0 + tf->lineHeight, textBox.w, df->lineHeight}, *df, st.cachedSubText, dateColor, align);
+                    }
+                } else if (tf) {
+                    fb_.drawText(textBox, *tf, st.cachedText, timeColor, align);
+                } else if (df) {
+                    fb_.drawText(textBox, *df, st.cachedSubText, dateColor, align);
+                }
+                break;
+            }
+
+            case CardState::Kind::Weather: {
+                const std::string unit = p.getString("unit", "°C");
+                const int fontSize = p.getInt("font_size", theme.fontSize);
+                const bool bold = p.getBool("bold", false);
+                const int iconSize = p.getInt("icon_size", fontSize);
+                const int spacing = p.getInt("spacing", 3);
+
+                const IconAsset *ic = findIconAsset(st.cachedIcon, iconSize);
+                const BitmapFont *fnt = findBitmapFont(fontSize, bold);
+                drawIconTextRow(fb_, r, ic, st.cachedTint.valid ? st.cachedTint : theme.accent,
+                                fnt, st.cachedText.empty() ? ("--" + unit) : st.cachedText, theme.foreground, spacing);
+                break;
+            }
+
+            case CardState::Kind::BtopBar: {
+                if (r.w < 16 || r.h < 14) break;
+                const std::string label = p.getString("label", p.getString("source"));
+                const std::string iconName = p.getString("icon");
+                const bool showGraph = p.getBool("show_graph", true);
+                const bool showBar = p.getBool("show_bar", true);
+                const int fontSize = std::max(6, p.getInt("font_size", theme.fontSize));
+                const Color fixedColor = p.contains("color") ? Color::fromHex(p.getString("color")) : Color::invalid();
+                const int pct10 = st.cachedPct10;
+                const std::string &detail = st.cachedText;
+
+                const int headerH = std::max(14, fontSize + 2);
+                const int barH = showBar ? 7 : 0;
+                const int gap = 2;
+
+                if (stripY1 > r.y && stripY0 < r.y + headerH) {
+                    int x = r.x;
+                    if (!iconName.empty()) {
+                        if (const IconAsset *ic = findIconAsset(iconName, 12)) {
+                            fb_.drawIcon(x, r.y + (headerH - ic->size) / 2, *ic, theme.accent);
+                            x += ic->size + 4;
+                        }
+                    }
+
+                    const BitmapFont *labelFont = findBitmapFont(fontSize, true);
+                    const BitmapFont *detailFont = findBitmapFont(fontSize, false);
+                    const int detailW = detailFont ? fb_.measureText(*detailFont, detail) : 0;
+
+                    if (detailFont) {
+                        fb_.drawText({r.right() - detailW, r.y, detailW + 1, headerH},
+                                     *detailFont, detail, btopThermalColor10(pct10), AlignRight | AlignVCenter);
+                    }
+                    if (labelFont) {
+                        const int availLabelW = std::max(0, r.right() - detailW - 4 - x);
+                        const Rect labelRect{x, r.y, availLabelW, headerH};
+                        fb_.setClip(labelRect);
+                        fb_.drawText(labelRect, *labelFont, label, theme.foreground, AlignLeft | AlignVCenter);
+                        fb_.setClip(r);
+                    }
+                }
+
+                int yTop = r.y + headerH + gap;
+                const int graphH = r.bottom() - yTop - (showBar ? (barH + gap) : 0);
+                if (showGraph && graphH >= 6 && stripY1 > yTop && stripY0 < yTop + graphH) {
+                    const Rect graphRect{r.x, yTop, r.w, graphH};
+                    fb_.fillRect(graphRect, Color::rgba(10, 15, 22, 160));
+
+                    const int colW = 2, colStep = 3;
+                    const int maxCols = std::max(1, graphRect.w / colStep);
+                    const int histSize = static_cast<int>(st.history.size());
+                    const int startIdx = std::max(0, histSize - maxCols);
+
+                    int gx = graphRect.right() - ((histSize - startIdx) * colStep) + 1;
+                    if (gx < graphRect.x) gx = graphRect.x;
+                    for (int i = startIdx; i < histSize; ++i) {
+                        const int val10 = static_cast<int>(st.history[i]);
+                        int h = (val10 * graphRect.h + 500) / 1000;
+                        if (val10 >= 5 && h == 0) h = 1;
+                        if (h > 0) {
+                            const int barTop = graphRect.bottom() - h + 1;
+                            if (stripY1 > barTop) {
+                                const Color c = fixedColor.valid ? fixedColor : btopThermalColor10(val10);
+                                fb_.fillRect({gx, barTop, colW, h}, c);
+                            }
+                        }
+                        gx += colStep;
+                    }
+                }
+
+                if (showBar) {
+                    const int barY = r.bottom() - barH + 1;
+                    if (stripY1 > barY && stripY0 < barY + barH) {
+                        const int segW = 3, segStep = 4;
+                        const int segCount = std::max(1, r.w / segStep);
+                        const int litCount = (pct10 * segCount + 500) / 1000;
+                        const Color track = Color::rgba(30, 41, 54);
+                        for (int i = 0; i < segCount; ++i) {
+                            const int sx = r.x + i * segStep;
+                            const int segPct10 = ((i + 1) * 1000) / segCount;
+                            const Color c = (i < litCount)
+                                                ? (fixedColor.valid ? fixedColor : btopThermalColor10(segPct10))
+                                                : track;
+                            fb_.fillRect({sx, barY, segW, barH}, c);
+                        }
+                    }
+                }
+                break;
+            }
+
+            case CardState::Kind::NetActivity: {
+                if (r.w < 40 || r.h < 24) break;
+                const std::string iface = p.getString("iface", "eth0");
+                const std::string label = p.getString("label", iface);
+                const std::string iconName = p.getString("icon", "lan");
+                const int fontSize = std::max(6, p.getInt("font_size", theme.fontSize));
+
+                const int headerH = std::max(14, fontSize + 2);
+                if (stripY1 > r.y && stripY0 < r.y + headerH) {
+                    int x = r.x;
+                    if (!iconName.empty()) {
+                        if (const IconAsset *ic = findIconAsset(iconName, 12)) {
+                            fb_.drawIcon(x, r.y + (headerH - ic->size) / 2, *ic, theme.accent);
+                            x += ic->size + 4;
+                        }
+                    }
+                    if (const BitmapFont *lf = findBitmapFont(fontSize, true)) {
+                        fb_.drawText({x, r.y, std::max(0, r.w - (x - r.x) - 12), headerH},
+                                     *lf, label, theme.foreground, AlignLeft | AlignVCenter);
+                    }
+
+                    const Color stateColor = st.cachedBool ? Color::rgba(0x34, 0xc7, 0x59) : Color::rgba(0xff, 0x3b, 0x30);
+                    fb_.fillCircle(static_cast<float>(r.right() - 4),
+                                   static_cast<float>(r.y) + headerH / 2.0f,
+                                   3.0f, stateColor);
+                }
+
+                const int bodyY = r.y + headerH + 2;
+                const int rowH = std::max(10, (r.bottom() - bodyY + 1) / 2);
+                const BitmapFont *rf = findBitmapFont(fontSize, false);
+
+                auto drawSegRow = [&](const Rect &rowRect, const std::string &glyph, const std::string &rateText, int ratioPermille, Color barCol) {
+                    if (!rf || stripY1 <= rowRect.y || stripY0 >= rowRect.y + rowRect.h) return;
+                    const int prefixW = std::max(10, fb_.measureText(*rf, glyph) + 2);
+                    const int rateW = std::max(40, fb_.measureText(*rf, rateText) + 2);
+                    const int barX = rowRect.x + prefixW;
+                    const int barW = std::max(10, rowRect.w - prefixW - rateW - 2);
+                    const int barH = 6;
+                    const int barY = rowRect.y + (rowRect.h - barH) / 2;
+
+                    fb_.drawText({rowRect.x, rowRect.y, prefixW, rowRect.h}, *rf, glyph, barCol, AlignLeft | AlignVCenter);
+
+                    if (stripY1 > barY && stripY0 < barY + barH) {
+                        const int segW = 2, segStep = 3;
+                        const int segCount = std::max(1, barW / segStep);
+                        const int litCount = std::clamp((ratioPermille * segCount + 500) / 1000, 0, segCount);
+                        const Color track = Color::rgba(30, 41, 54);
+                        for (int i = 0; i < segCount; ++i) {
+                            fb_.fillRect({barX + i * segStep, barY, segW, barH}, i < litCount ? barCol : track);
+                        }
+                    }
+                    fb_.drawText({rowRect.right() - rateW + 1, rowRect.y, rateW, rowRect.h}, *rf, rateText, theme.foreground, AlignRight | AlignVCenter);
+                };
+
+                drawSegRow({r.x, bodyY, r.w, rowH}, "↓", st.cachedText, st.cachedRxPermille, Color::rgba(0x2e, 0xd5, 0x73));
+                drawSegRow({r.x, bodyY + rowH, r.w, r.bottom() - (bodyY + rowH) + 1}, "↑", st.cachedSubText, st.cachedTxPermille, Color::rgba(0x00, 0xa5, 0xdb));
+                break;
+            }
+
+            case CardState::Kind::SensorDot: {
+                if (r.w < 10 || r.h < 8) break;
+                const std::string overflow = toLower(p.getString("overflow", "clip"));
+                const int dotSize = std::clamp(p.getInt("dot_size", 5), 4, 12);
+                const int fontSize = std::clamp(p.getInt("font_size", theme.fontSize), 6, 24);
+                const Color ledColor = st.cachedTint.valid ? st.cachedTint : Color::rgba(0xff, 0x9f, 0x0a);
+
+                const float cy = static_cast<float>(r.y) + r.h / 2.0f;
+                const float cx = static_cast<float>(r.x) + dotSize / 2.0f;
+                Color halo = ledColor;
+                halo.a = 70;
+                fb_.fillCircle(cx, cy, dotSize / 2.0f + 1.5f, halo);
+                fb_.fillCircle(cx, cy, dotSize / 2.0f, ledColor);
+
+                const int textX = r.x + dotSize + 2;
+                const int textW = std::max(0, r.right() - textX + 1);
+                if (textW <= 0) break;
+
+                if (const BitmapFont *f = findBitmapFont(fontSize, false)) {
+                    const Rect textRect{textX, r.y, textW, r.h};
+                    fb_.setClip(textRect);
+                    const int xOff = (overflow == "scroll") ? -st.scrollOffset : 0;
+                    fb_.drawText(textRect, *f, st.cachedText, theme.foreground, AlignLeft | AlignVCenter, xOff);
+                }
+                break;
+            }
+
+            case CardState::Kind::HaSensor: {
+                const std::string iconName = p.getString("icon", "home");
+                const int iconSize = p.getInt("icon_size", 12);
+                const int fontSize = p.getInt("font_size", theme.fontSize);
+                const bool bold = p.getBool("bold", false);
+                const int spacing = p.getInt("spacing", 3);
 
                 const IconAsset *ic = findIconAsset(iconName, iconSize);
                 const BitmapFont *fnt = findBitmapFont(fontSize, bold);
@@ -781,7 +889,7 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
             }
 
             case CardState::Kind::Placeholder: {
-                const std::string label = p.getString("label", st.col.cardType);
+                const std::string label = p.getString("label", st.col->cardType);
                 const std::string iconName = p.getString("icon");
                 const int fontSize = p.getInt("font_size", theme.fontSize);
                 const bool bold = p.getBool("bold", true);
@@ -796,7 +904,7 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
             }
 
             case CardState::Kind::PageSwitcher: {
-                const int n = static_cast<int>(config_.pages.size());
+                const int n = static_cast<int>(cfg.pages.size());
                 if (n <= 0) break;
                 const int gap = std::max(0, p.getInt("gap", 4));
                 const int fontSize = std::clamp(p.getInt("font_size", std::min(12, theme.fontSize)), 6, 24);
@@ -819,6 +927,7 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                     if (tr.empty()) continue;
 
                     fb_.setClip(tr);
+                    if (fb_.clip().empty()) continue;
                     const NinePatchAsset *np = active ? activeNp : inactiveNp;
                     if (np) {
                         fb_.drawNinePatch(tr, *np);
@@ -831,7 +940,7 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                         fb_.fillRect({tr.x + 4, tr.bottom() - barH, std::max(1, tr.w - 8), barH}, theme.accent);
                     }
 
-                    std::string label = config_.pages[i].name;
+                    std::string label = cfg.pages[i].name;
                     if (label.empty()) label = std::to_string(i + 1);
                     if (showIndex) label = std::to_string(i + 1) + " " + label;
 
@@ -851,6 +960,11 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
     }
 
     fb_.resetClip();
+}
+
+void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec) {
+    prepareFrame(snapshot, nowMs, nowWallSec);
+    renderStrip(snapshot, 0, fb_.bufferHeight());
 }
 
 }  // namespace yad
