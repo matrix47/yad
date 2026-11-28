@@ -152,7 +152,23 @@ struct RowConfig {
 struct PageConfig {
     std::string name = "Main";
     int refreshMs = 0;  // 0 = inherit DashboardConfig::refreshMs
+    std::string tapAction;    // "", "home", "next" or "prev": what a tap outside a page switcher does
+    bool fullscreen = false;  // ignore theme outer_margin / row_gap on this page
     std::vector<RowConfig> rows;
+};
+
+// Immich photo source for "photo" cards: a random asset every intervalMs, shown fitted with bars.
+struct ImmichConfig {
+    std::string url;                       // e.g. "http://192.168.1.10:2283"
+    std::string apiKey;                    // needs asset.read + asset.view
+    std::string apiKeyEnv = "IMMICH_API_KEY";
+    std::string apiKeyFile;
+    int intervalMs = 10000;
+    std::vector<std::string> albumIds;     // optional: pick only from these albums
+    bool favoritesOnly = false;
+    std::string orientation;               // "" (any), "landscape" or "portrait"
+    std::string size = "preview";          // thumbnail size requested from Immich
+    bool tlsVerify = true;
 };
 
 struct DashboardConfig {
@@ -162,6 +178,7 @@ struct DashboardConfig {
     int refreshMs = 1000;
     ThemeConfig theme;
     HomeAssistantConfig homeAssistant;
+    ImmichConfig immich;
     std::vector<NodeExporterTarget> nodeExporters;
     std::vector<PageConfig> pages;
 

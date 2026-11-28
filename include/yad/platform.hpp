@@ -1,5 +1,6 @@
 #pragma once
 
+#include "yad/image.hpp"
 #include "yad/types.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +49,14 @@ public:
     virtual void fillRandom(uint8_t *buf, size_t len) = 0;
     virtual std::string resolveEnv(const std::string &name) const = 0;
     virtual std::string readFileText(const std::string &path) const = 0;
+
+    // Decode a JPEG scaled to exactly outW x outH (callers keep the aspect ratio and pass multiples
+    // of 8). Returns false with `err` set when unsupported or on failure. `data` may be modified.
+    virtual bool decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {
+        (void)data; (void)len; (void)outW; (void)outH; (void)out;
+        err = "no JPEG decoder on this platform";
+        return false;
+    }
 };
 
 }  // namespace yad

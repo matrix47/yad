@@ -10,6 +10,8 @@ if(DEFINED ESP_PLATFORM)
             src/core/net_proto.cpp
             src/core/providers.cpp
             src/core/engine.cpp
+            src/core/photo.cpp
+            src/core/image.cpp
             src/core/generated_assets.cpp
             src/platforms/esp32/esp32_platform.cpp
         INCLUDE_DIRS
@@ -20,6 +22,7 @@ if(DEFINED ESP_PLATFORM)
             esp-tls
             lwip
             esp_timer
+            espressif__esp_new_jpeg
     )
     return()
 endif()
@@ -88,6 +91,8 @@ add_library(yad STATIC
     src/core/net_proto.cpp
     src/core/providers.cpp
     src/core/engine.cpp
+    src/core/photo.cpp
+    src/core/image.cpp
     "${YAD_ASSETS_CPP}"
 )
 set_target_properties(yad PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -122,6 +127,12 @@ if(YAD_BUILD_POSIX)
         MbedTLS::mbedcrypto
         dl
     )
+    # Optional JPEG decoding for Immich "photo" cards.
+    pkg_check_modules(TURBOJPEG QUIET IMPORTED_TARGET libturbojpeg)
+    if(TURBOJPEG_FOUND)
+        target_link_libraries(yad_posix PUBLIC PkgConfig::TURBOJPEG)
+        target_compile_definitions(yad_posix PRIVATE YAD_HAVE_TURBOJPEG=1)
+    endif()
 endif()
 
 # 3. Zero-Qt SDL3 preview application

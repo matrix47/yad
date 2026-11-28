@@ -587,6 +587,18 @@ extern "C" void app_main(void) {
                              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
                              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
                 }
+                static uint64_t lastPhotoLogMs = 0;
+                if (const auto pd = engine.photoDiagnostics();
+                    pd.enabled && pd.activeOnPage && frameNowMs - lastPhotoLogMs >= 10000) {
+                    lastPhotoLogMs = frameNowMs;
+                    ESP_LOGI(TAG, "[photo] ok=%llu fail=%llu %dx%d->%dx%d %uB fetch=%u decode=%u ms psram_free=%u%s%s",
+                             static_cast<unsigned long long>(pd.okCount),
+                             static_cast<unsigned long long>(pd.failCount), pd.srcW, pd.srcH, pd.outW, pd.outH,
+                             static_cast<unsigned>(pd.lastBytes), static_cast<unsigned>(pd.lastFetchMs),
+                             static_cast<unsigned>(pd.lastDecodeMs),
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                             pd.lastError.empty() ? "" : " err=", pd.lastError.c_str());
+                }
             }
         }
 

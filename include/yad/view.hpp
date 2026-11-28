@@ -2,6 +2,7 @@
 
 #include "yad/config.hpp"
 #include "yad/fb.hpp"
+#include "yad/image.hpp"
 #include "yad/types.hpp"
 #include <ctime>
 #include <memory>
@@ -35,6 +36,11 @@ public:
     void nextPage();
     void prevPage();
     bool hasPageSwitcher() const;
+
+    // Image shown by "photo" cards (owned by the caller; nullptr/empty => status text).
+    void setPhotoSource(const Image565 *img) { photo_ = img; }
+    // Content size of the first "photo" card on the current page ({0,0} when there is none).
+    void photoBoxSize(int &w, int &h) const;
     int hitTestPageSwitcher(int x, int y) const;
 
     // Full-frame render (requires stripHeight == 0 or >= height).
@@ -60,6 +66,7 @@ private:
     std::tm frameTm_{};
     Framebuffer fb_;
     std::vector<std::unique_ptr<CardState>> cards_;
+    const Image565 *photo_ = nullptr;
 };
 
 }  // namespace yad

@@ -40,16 +40,19 @@ void YadEngine::setPixelFormat(PixelFormat format) {
 void YadEngine::nextPage() {
     view_.nextPage();
     updateExporterUsageForCurrentPage(platform_.nowMs());
+    updatePhotoUsageForCurrentPage(platform_.nowMs());
 }
 
 void YadEngine::prevPage() {
     view_.prevPage();
     updateExporterUsageForCurrentPage(platform_.nowMs());
+    updatePhotoUsageForCurrentPage(platform_.nowMs());
 }
 
 void YadEngine::setPage(int idx) {
     view_.setPage(idx);
     updateExporterUsageForCurrentPage(platform_.nowMs());
+    updatePhotoUsageForCurrentPage(platform_.nowMs());
 }
 
 bool YadEngine::hasPageSwitcher() const {
@@ -58,8 +61,17 @@ bool YadEngine::hasPageSwitcher() const {
 
 bool YadEngine::handleTap(int x, int y) {
     const int target = view_.hitTestPageSwitcher(x, y);
-    if (target < 0) return false;
-    setPage(target);
+    if (target >= 0) {
+        setPage(target);
+        return true;
+    }
+    if (config_.pages.empty()) return false;
+    const int idx = std::clamp(view_.currentPage(), 0, static_cast<int>(config_.pages.size()) - 1);
+    const std::string &action = config_.pages[idx].tapAction;
+    if (action == "home") setPage(0);
+    else if (action == "next") nextPage();
+    else if (action == "prev") prevPage();
+    else return false;
     return true;
 }
 
@@ -118,6 +130,7 @@ void YadEngine::setConfig(DashboardConfig config) {
     view_.setConfigRef(&config_);
     setupExporters();
     setupHa();
+    setupPhoto();
     hasLocalSample_ = false;
 }
 
@@ -827,6 +840,7 @@ void YadEngine::stepHa(uint64_t nowMs) {
 
 bool YadEngine::hasActiveWork() const {
     const uint64_t now = platform_.nowMs();
+    if (photo_.phase != PhotoJob::Phase::Idle) return true;
     for (const auto &exPtr : exporters_) {
         if (exPtr->active) return true;
         if (exPtr->usedOnCurrentPage && exPtr->scheduled && now >= exPtr->scheduledAtMs) {
@@ -839,6 +853,7 @@ bool YadEngine::hasActiveWork() const {
 void YadEngine::step(uint64_t nowMs) {
     stepHa(nowMs);
     stepExporters(nowMs);
+    stepPhoto(nowMs);
 }
 
 void YadEngine::beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSensors) {

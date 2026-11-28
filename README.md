@@ -16,6 +16,40 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 - Pure C++ HTTP/1.1 (`Content-Length` + `chunked`) & RFC 6455 WebSocket client over non-blocking TCP / `mbedtls3`
 - Multi-host named `node_exporters` (including `node_gpu_*` multi-GPU metrics) + Home Assistant WebSocket (`ws://`/`wss://`) + Linux `/proc`/NVML local fallback
 
+## Immich photo frame page
+
+A `photo` card shows a random photo from an [Immich](https://immich.app) server, fitted with
+black bars, changing every `interval_ms`. The next photo is downloaded and decoded in the
+background. Nothing is fetched while the page isn't shown.
+
+```json
+"immich": {
+  "url": "http://192.168.1.10:2283",
+  "api_key": "…",
+  "interval_ms": 10000,
+  "album_ids": [],
+  "favorites_only": false,
+  "orientation": "landscape"
+},
+"pages": [
+  …,
+  { "name": "photos", "fullscreen": true, "tap_action": "home",
+    "rows": [{ "height": "1*", "gap": 0,
+               "columns": [{ "width": "1*", "ninepatch": "none", "card_type": "photo" }] }] }
+]
+```
+
+- `orientation`: `landscape` (wide) or `portrait` (tall) shows only photos of that shape; omit it
+  for any. Each search fetches a batch of random candidates and filters them by size.
+- API key permissions: `asset.read` (random search) and `asset.view` (preview download).
+  The key can also come from `api_key_env` (default `IMMICH_API_KEY`) or `api_key_file`.
+- `fullscreen` drops the theme's outer margin and row gap for that page. `tap_action`
+  (`home`, `next` or `prev`) is what a tap does on a page without a page switcher.
+- Decoding: libjpeg-turbo on Linux (optional, picked up via pkg-config), `esp_new_jpeg` on ESP32.
+  Immich previews are often SOF1 JPEGs with a third Huffman table, which the baseline-only ESP32
+  decoder rejects. yad re-encodes those losslessly to standard baseline tables before decoding
+  (`jpegToBaseline`; same pixels, ~6% larger).
+
 ## Asset & Icon Pipeline
 All `.9.png` frames, SVG icons (`assets/icons/*.svg`), and Terminus bitmap glyphs are pre-baked into `src/core/generated_assets.cpp` by `tools/gen_assets.py` (using `rsvg-convert`, Python `Pillow`, and `terminus-font`).
 - **Runtime:** zero icon/font file or SVG library dependencies.

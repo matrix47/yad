@@ -230,7 +230,8 @@ struct DashboardView::CardState {
         SensorDot,
         HaSensor,
         Placeholder,
-        PageSwitcher
+        PageSwitcher,
+        Photo
     };
 
     Kind kind = Kind::Spacer;
@@ -330,8 +331,8 @@ void DashboardView::rebuildPage() {
     if (cfg.pages.empty()) return;
 
     const PageConfig &page = cfg.pages[currentPage_];
-    const int margin = cfg.theme.outerMargin;
-    const int rowGap = cfg.theme.rowGap;
+    const int margin = page.fullscreen ? 0 : cfg.theme.outerMargin;
+    const int rowGap = page.fullscreen ? 0 : cfg.theme.rowGap;
     const int rootW = std::max(1, fb_.width() - 2 * margin);
     const int rootH = std::max(1, fb_.height() - 2 * margin);
 
@@ -395,6 +396,7 @@ void DashboardView::rebuildPage() {
             else if (t == "ha_sensor") st->kind = CardState::Kind::HaSensor;
             else if (t == "page_switcher" || t == "page_bar") st->kind = CardState::Kind::PageSwitcher;
             else if (t == "spacer") st->kind = CardState::Kind::Spacer;
+            else if (t == "photo" || t == "immich_photo") st->kind = CardState::Kind::Photo;
             else st->kind = CardState::Kind::Placeholder;
 
             cards_.push_back(std::move(st));
@@ -610,10 +612,25 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 break;
             }
 
+            case CardState::Kind::Photo:
+                st.cachedText = snapshot.getString("immich.status");
+                break;
+
             case CardState::Kind::Placeholder:
             case CardState::Kind::PageSwitcher:
             case CardState::Kind::Spacer:
                 break;
+        }
+    }
+}
+
+void DashboardView::photoBoxSize(int &w, int &h) const {
+    w = h = 0;
+    for (const auto &st : cards_) {
+        if (st->kind == CardState::Kind::Photo) {
+            w = st->contentRect.w;
+            h = st->contentRect.h;
+            return;
         }
     }
 }
@@ -951,6 +968,21 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                     }
                 }
                 fb_.setClip(r);
+                break;
+            }
+
+            case CardState::Kind::Photo: {
+                fb_.fillRect(r, Color::fromHex(p.getString("background", "#000000"), Color::rgba(0, 0, 0, 255)));
+                if (photo_ && !photo_->empty()) {
+                    const int w = std::min(photo_->width, r.w);
+                    const int h = std::min(photo_->height, r.h);
+                    const int x = r.x + (r.w - w) / 2;
+                    const int y = r.y + (r.h - h) / 2;
+                    fb_.blit565(x, y, w, h, photo_->px.data(), photo_->width);
+                } else if (const BitmapFont *f = findBitmapFont(p.getInt("font_size", theme.fontSize), false)) {
+                    fb_.drawText(r, *f, st.cachedText.empty() ? "loading photo..." : st.cachedText,
+                                 theme.muted, AlignCenter);
+                }
                 break;
             }
 

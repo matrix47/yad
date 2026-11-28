@@ -1,6 +1,7 @@
 #include "esp32_platform.hpp"
 
 #ifdef ESP_PLATFORM
+#include "esp_jpeg_dec.h"
 #include <cerrno>
 #include <cstring>
 #include <esp_random.h>
@@ -415,6 +416,81 @@ std::string Esp32Platform::readFileText(const std::string &path) const {
     std::ostringstream ss;
     ss << ifs.rdbuf();
     return ss.str();
+}
+
+static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {
+    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    jpeg_dec_handle_t dec = nullptr;
+    jpeg_dec_io_t io = {};
+    io.inbuf = data;
+    io.inbuf_len = static_cast<int>(len);
+    jpeg_dec_header_info_t info = {};
+
+    // Header first, to know whether scaling is needed at all.
+    if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK) {
+        err = "jpeg_dec_open";
+        return false;
+    }
+    jpeg_error_t rc = jpeg_dec_parse_header(dec, &io, &info);
+    jpeg_dec_close(dec);
+    dec = nullptr;
+    if (rc != JPEG_ERR_OK) {
+        err = "header rc=" + std::to_string(static_cast<int>(rc));
+        return false;
+    }
+    if (info.width != outW || info.height != outH) {
+        cfg.scale.width = static_cast<uint16_t>(outW);
+        cfg.scale.height = static_cast<uint16_t>(outH);
+    }
+
+    io = {};
+    io.inbuf = data;
+    io.inbuf_len = static_cast<int>(len);
+    if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK) {
+        err = "jpeg_dec_open(scale)";
+        return false;
+    }
+    bool ok = false;
+    uint8_t *buf = nullptr;
+    int outLen = 0;
+    rc = jpeg_dec_parse_header(dec, &io, &info);
+    if (rc == JPEG_ERR_OK) rc = jpeg_dec_get_outbuf_len(dec, &outLen);
+    if (rc == JPEG_ERR_OK && outLen == outW * outH * 2) {
+        buf = static_cast<uint8_t *>(jpeg_calloc_align(static_cast<size_t>(outLen), 16));
+        if (buf) {
+            io.outbuf = buf;
+            rc = jpeg_dec_process(dec, &io);
+            if (rc == JPEG_ERR_OK) {
+                out.width = outW;
+                out.height = outH;
+                out.px.assign(reinterpret_cast<const uint16_t *>(buf),
+                              reinterpret_cast<const uint16_t *>(buf) + static_cast<size_t>(outW) * outH);
+                ok = true;
+            }
+        } else {
+            rc = JPEG_ERR_NO_MEM;
+        }
+    } else if (rc == JPEG_ERR_OK) {
+        err = "unexpected out size " + std::to_string(outLen);
+    }
+    if (!ok && err.empty()) err = "rc=" + std::to_string(static_cast<int>(rc));
+    if (buf) jpeg_free_align(buf);
+    jpeg_dec_close(dec);
+    return ok;
+}
+
+bool Esp32Platform::decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {
+    // esp_new_jpeg is strictly baseline (SOF0, 2 DC + 2 AC Huffman tables). Encoders such as Immich's
+    // emit SOF1 with a third table, so re-encode those losslessly to standard tables first.
+    if (jpegIsStrictBaseline(data, len)) return espDecodeOnce(data, len, outW, outH, out, err);
+    std::vector<uint8_t> baseline;
+    std::string terr;
+    if (!jpegToBaseline(data, len, baseline, &terr)) {
+        err = "transcode: " + terr;
+        return false;
+    }
+    return espDecodeOnce(baseline.data(), baseline.size(), outW, outH, out, err);
 }
 
 }  // namespace yad
