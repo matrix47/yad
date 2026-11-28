@@ -213,7 +213,9 @@ static void wifiEventHandler(void * /*arg*/,
         esp_wifi_connect();
     } else if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_DISCONNECTED) {
         s_wifiHasIp = false;
-        ESP_LOGW(TAG, "Wi-Fi disconnected; reconnecting...");
+        const auto *disc = static_cast<const wifi_event_sta_disconnected_t *>(eventData);
+        ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%d rssi=%d); reconnecting...",
+                 disc ? static_cast<int>(disc->reason) : -1, disc ? static_cast<int>(disc->rssi) : 0);
         esp_wifi_connect();
     } else if (eventBase == IP_EVENT && eventId == IP_EVENT_STA_GOT_IP) {
         auto *ev = static_cast<ip_event_got_ip_t *>(eventData);
@@ -595,6 +597,14 @@ extern "C" void app_main(void) {
                                       static_cast<unsigned long long>(d.failCount));
                         summary += item;
                     }
+                    // Live link quality: if a stall coincides with rssi dropping (or ch/bssid changing),
+                    // it's the radio, not the code or the hosts.
+                    wifi_ap_record_t apInfo = {};
+                    const bool haveAp = (esp_wifi_sta_get_ap_info(&apInfo) == ESP_OK);
+                    ESP_LOGI(TAG, "[wifi] rssi=%d ch=%d bssid=%02x:%02x:%02x:%02x:%02x:%02x",
+                             haveAp ? static_cast<int>(apInfo.rssi) : 0, haveAp ? apInfo.primary : 0,
+                             apInfo.bssid[0], apInfo.bssid[1], apInfo.bssid[2],
+                             apInfo.bssid[3], apInfo.bssid[4], apInfo.bssid[5]);
                     ESP_LOGI(TAG, "[diag p%d] render=%llu ms ha=%d sram=%u/%u |%s",
                              lastTrackedPage + 1,
                              static_cast<unsigned long long>(renderMs),
