@@ -137,6 +137,7 @@ struct PageConfig {
 struct DashboardConfig {
     std::string pluginId = "yad";
     std::string pluginName = "YAD";
+    std::string hostname;
     int refreshMs = 1000;
     ThemeConfig theme;
     HomeAssistantConfig homeAssistant;

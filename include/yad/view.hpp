@@ -28,6 +28,8 @@ public:
     void setPage(int index);
     void nextPage();
     void prevPage();
+    bool hasPageSwitcher() const;
+    int hitTestPageSwitcher(int x, int y) const;
 
     void render(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec = 0);
 

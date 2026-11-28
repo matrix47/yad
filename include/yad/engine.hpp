@@ -29,6 +29,8 @@ public:
     void nextPage();
     void prevPage();
     void setPage(int idx);
+    bool hasPageSwitcher() const;
+    bool handleTap(int x, int y);
     int pageCount() const { return view_.pageCount(); }
     int currentPage() const { return view_.currentPage(); }
 
@@ -71,6 +73,7 @@ private:
         size_t urlIndex = 0;
         std::string txPending;
         uint64_t nextRetryMs = 0;
+        uint64_t requestDeadlineMs = 0;
         int framesUntilFetch = 1;
         bool needed = true;
         bool active = false;

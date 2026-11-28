@@ -199,6 +199,23 @@ static bool consumeMetricSample(const Snapshot &snapshot,
     return presenceKey.empty() || snapshot.contains(presenceKey);
 }
 
+static std::vector<Rect> computePageTabRects(const Rect &r, int count, int gap) {
+    std::vector<Rect> rects;
+    if (count <= 0 || r.empty()) return rects;
+    const int totalGap = std::max(0, count - 1) * gap;
+    const int usable = std::max(count, r.w - totalGap);
+    const int baseW = usable / count;
+    const int rem = usable % count;
+    int x = r.x;
+    rects.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        const int w = baseW + (i < rem ? 1 : 0);
+        rects.push_back({x, r.y, w, r.h});
+        x += w + gap;
+    }
+    return rects;
+}
+
 }  // namespace
 
 struct DashboardView::CardState {
@@ -210,7 +227,8 @@ struct DashboardView::CardState {
         NetActivity,
         SensorDot,
         HaSensor,
-        Placeholder
+        Placeholder,
+        PageSwitcher
     };
 
     Kind kind = Kind::Spacer;
@@ -264,6 +282,29 @@ void DashboardView::setPage(int index) {
 
 void DashboardView::nextPage() { setPage(currentPage_ + 1); }
 void DashboardView::prevPage() { setPage(currentPage_ - 1); }
+
+bool DashboardView::hasPageSwitcher() const {
+    for (const auto &st : cards_) {
+        if (st->kind == CardState::Kind::PageSwitcher) return true;
+    }
+    return false;
+}
+
+int DashboardView::hitTestPageSwitcher(int x, int y) const {
+    const int n = static_cast<int>(config_.pages.size());
+    if (n <= 0) return -1;
+    for (const auto &st : cards_) {
+        if (st->kind != CardState::Kind::PageSwitcher) continue;
+        const Rect &r = st->contentRect;
+        if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
+        const int gap = std::max(0, st->col.cardParams.getInt("gap", 4));
+        const auto tabs = computePageTabRects(r, n, gap);
+        for (int i = 0; i < n; ++i) {
+            if (x >= tabs[i].x && x <= tabs[i].right()) return i;
+        }
+    }
+    return -1;
+}
 
 void DashboardView::rebuildPage() {
     cards_.clear();
@@ -333,6 +374,7 @@ void DashboardView::rebuildPage() {
             else if (t == "net_activity") st->kind = CardState::Kind::NetActivity;
             else if (t == "ha_binary" || t == "sensor_dot") st->kind = CardState::Kind::SensorDot;
             else if (t == "ha_sensor") st->kind = CardState::Kind::HaSensor;
+            else if (t == "page_switcher" || t == "page_bar") st->kind = CardState::Kind::PageSwitcher;
             else if (t == "spacer") st->kind = CardState::Kind::Spacer;
             else st->kind = CardState::Kind::Placeholder;
 
@@ -750,6 +792,56 @@ void DashboardView::render(const Snapshot &snapshot, uint64_t nowMs, std::time_t
                 const IconAsset *ic = (showIcon && !iconName.empty()) ? findIconAsset(iconName, iconSize) : nullptr;
                 const BitmapFont *fnt = findBitmapFont(fontSize, bold);
                 drawIconTextRow(fb_, r, ic, theme.accent, fnt, label, theme.foreground, spacing);
+                break;
+            }
+
+            case CardState::Kind::PageSwitcher: {
+                const int n = static_cast<int>(config_.pages.size());
+                if (n <= 0) break;
+                const int gap = std::max(0, p.getInt("gap", 4));
+                const int fontSize = std::clamp(p.getInt("font_size", std::min(12, theme.fontSize)), 6, 24);
+                const bool showIndex = p.getBool("show_index", false);
+                const std::string activeNpName = p.getString("active_ninepatch", ":/dashboard/frames/accent.9.png");
+                const std::string inactiveNpName = p.getString("inactive_ninepatch", ":/dashboard/frames/compact.9.png");
+                const NinePatchAsset *activeNp = (toLower(activeNpName) != "none") ? findNinePatchAsset(activeNpName) : nullptr;
+                const NinePatchAsset *inactiveNp = (toLower(inactiveNpName) != "none") ? findNinePatchAsset(inactiveNpName) : nullptr;
+                const Color activeColor = p.contains("active_color")
+                                              ? Color::fromHex(p.getString("active_color"), theme.foreground)
+                                              : theme.foreground;
+                const Color inactiveColor = p.contains("inactive_color")
+                                                ? Color::fromHex(p.getString("inactive_color"), theme.muted)
+                                                : theme.muted;
+
+                const auto tabs = computePageTabRects(r, n, gap);
+                for (int i = 0; i < n; ++i) {
+                    const bool active = (i == currentPage_);
+                    const Rect &tr = tabs[i];
+                    if (tr.empty()) continue;
+
+                    fb_.setClip(tr);
+                    const NinePatchAsset *np = active ? activeNp : inactiveNp;
+                    if (np) {
+                        fb_.drawNinePatch(tr, *np);
+                    } else {
+                        fb_.fillRect(tr, active ? Color::rgba(theme.accent.r, theme.accent.g, theme.accent.b, 55)
+                                                : Color::rgba(22, 31, 42, 200));
+                    }
+                    if (active) {
+                        const int barH = 2;
+                        fb_.fillRect({tr.x + 4, tr.bottom() - barH, std::max(1, tr.w - 8), barH}, theme.accent);
+                    }
+
+                    std::string label = config_.pages[i].name;
+                    if (label.empty()) label = std::to_string(i + 1);
+                    if (showIndex) label = std::to_string(i + 1) + " " + label;
+
+                    if (const BitmapFont *fnt = findBitmapFont(fontSize, active)) {
+                        const Rect textBox{tr.x + 3, tr.y, std::max(0, tr.w - 6), tr.h};
+                        const std::string fit = fb_.elideText(*fnt, label, textBox.w);
+                        fb_.drawText(textBox, *fnt, fit, active ? activeColor : inactiveColor, AlignCenter);
+                    }
+                }
+                fb_.setClip(r);
                 break;
             }
 

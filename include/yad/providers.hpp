@@ -28,7 +28,12 @@ private:
 
     double cpuTotalSum_ = 0.0;
     double cpuIdleSum_ = 0.0;
+    int cpuIdleCount_ = 0;
     bool sawCpu_ = false;
+
+    double load1_ = 0.0;
+    bool sawLoad_ = false;
+    double maxCpuFreqHz_ = -1.0;
 
     double memTotalBytes_ = 0.0;
     double memAvailBytes_ = 0.0;
@@ -36,7 +41,13 @@ private:
     double swapFreeBytes_ = 0.0;
     bool sawMem_ = false;
 
+    double fsRootSizeBytes_ = 0.0;
+    double fsRootAvailBytes_ = 0.0;
+    bool sawFsRootSize_ = false;
+    bool sawFsRootAvail_ = false;
+
     double cpuTempC_ = -1.0;
+    double thermalZoneCpuTempC_ = -1.0;
     int cpuTempPriority_ = 99;
     std::unordered_map<std::string, std::string> hwmonChipNames_;
     struct HwmonTempSample {
@@ -45,6 +56,13 @@ private:
         double val = 0.0;
     };
     std::vector<HwmonTempSample> hwmonTemps_;
+
+    bool sawVoltAlarm_ = false;
+    bool voltAlarm_ = false;
+    bool sawBtrfs_ = false;
+    double btrfsErrors_ = 0.0;
+    bool sawSystemdFailed_ = false;
+    double systemdFailed_ = 0.0;
 
     struct NetSample {
         double rxBytes = 0.0;

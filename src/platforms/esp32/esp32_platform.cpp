@@ -6,15 +6,154 @@
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_tls.h>
+#if __has_include("esp_crt_bundle.h")
+#include <esp_crt_bundle.h>
+#endif
 #include <fcntl.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <fstream>
+#include <lwip/inet.h>
 #include <lwip/netdb.h>
 #include <lwip/sockets.h>
 #include <sstream>
+#include <unordered_map>
 
 namespace yad {
 
 namespace {
+
+static uint64_t monoMs() {
+    return static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
+}
+
+struct DnsCacheEntry {
+    uint32_t ipAddr = 0;  // IPv4 s_addr (network byte order)
+    uint64_t expireMs = 0;
+    bool ok = false;
+    bool inflight = false;
+};
+
+struct DnsReq {
+    char host[96];
+};
+
+static portMUX_TYPE s_dnsInitMux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_dnsMutex = nullptr;
+static QueueHandle_t s_dnsQueue = nullptr;
+static std::unordered_map<std::string, DnsCacheEntry> *s_dnsCache = nullptr;
+
+static void dnsWorkerTask(void * /*arg*/) {
+    DnsReq req{};
+    while (true) {
+        if (xQueueReceive(s_dnsQueue, &req, portMAX_DELAY) != pdTRUE) continue;
+
+        struct addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo *res = nullptr;
+        uint32_t resolvedIp = 0;
+        bool ok = false;
+        if (lwip_getaddrinfo(req.host, nullptr, &hints, &res) == 0 && res != nullptr) {
+            if (res->ai_family == AF_INET && res->ai_addr != nullptr) {
+                const auto *sin = reinterpret_cast<const struct sockaddr_in *>(res->ai_addr);
+                resolvedIp = sin->sin_addr.s_addr;
+                ok = (resolvedIp != 0);
+            }
+            lwip_freeaddrinfo(res);
+        }
+
+        const uint64_t now = monoMs();
+        xSemaphoreTake(s_dnsMutex, portMAX_DELAY);
+        auto &entry = (*s_dnsCache)[req.host];
+        entry.ipAddr = resolvedIp;
+        entry.ok = ok;
+        entry.expireMs = now + (ok ? 300000ULL : 3000ULL);
+        entry.inflight = false;
+        xSemaphoreGive(s_dnsMutex);
+    }
+}
+
+static void ensureDnsResolver() {
+    portENTER_CRITICAL(&s_dnsInitMux);
+    const bool already = (s_dnsMutex != nullptr);
+    portEXIT_CRITICAL(&s_dnsInitMux);
+    if (already) return;
+
+    SemaphoreHandle_t mtx = xSemaphoreCreateMutex();
+    QueueHandle_t q = xQueueCreate(8, sizeof(DnsReq));
+    auto *cache = new std::unordered_map<std::string, DnsCacheEntry>();
+
+    bool startWorker = false;
+    portENTER_CRITICAL(&s_dnsInitMux);
+    if (s_dnsMutex == nullptr) {
+        s_dnsMutex = mtx;
+        s_dnsQueue = q;
+        s_dnsCache = cache;
+        startWorker = true;
+    }
+    portEXIT_CRITICAL(&s_dnsInitMux);
+
+    if (startWorker) {
+        xTaskCreate(dnsWorkerTask, "yad_dns", 4096, nullptr, 3, nullptr);
+    } else {
+        vSemaphoreDelete(mtx);
+        vQueueDelete(q);
+        delete cache;
+    }
+}
+
+// Non-blocking lookup: sets done=true if resolved or negative-cached; done=false if queued async.
+static void dnsLookupAsync(const std::string &host, bool enqueueIfNeeded, uint32_t &outIp, bool &outDone) {
+    outIp = 0;
+    outDone = false;
+
+    struct in_addr lit{};
+    if (inet_aton(host.c_str(), &lit) != 0) {
+        outIp = lit.s_addr;
+        outDone = true;
+        return;
+    }
+    if (host.empty() || host.size() >= sizeof(DnsReq::host)) {
+        outDone = true;
+        return;
+    }
+
+    ensureDnsResolver();
+    const uint64_t now = monoMs();
+
+    xSemaphoreTake(s_dnsMutex, portMAX_DELAY);
+    auto &entry = (*s_dnsCache)[host];
+    if (!entry.inflight && now < entry.expireMs) {
+        outIp = entry.ok ? entry.ipAddr : 0;
+        outDone = true;
+        xSemaphoreGive(s_dnsMutex);
+        return;
+    }
+    if (!entry.inflight && enqueueIfNeeded) {
+        DnsReq req{};
+        std::strncpy(req.host, host.c_str(), sizeof(req.host) - 1);
+        if (xQueueSend(s_dnsQueue, &req, 0) == pdTRUE) {
+            entry.inflight = true;
+        } else {
+            // Queue full; fail fast without blocking UI
+            outDone = true;
+        }
+    }
+    xSemaphoreGive(s_dnsMutex);
+}
+
+static void dnsInvalidate(const std::string &host) {
+    if (!s_dnsMutex) return;
+    xSemaphoreTake(s_dnsMutex, portMAX_DELAY);
+    auto it = s_dnsCache->find(host);
+    if (it != s_dnsCache->end() && !it->second.inflight) {
+        it->second.expireMs = 0;
+    }
+    xSemaphoreGive(s_dnsMutex);
+}
 
 class EspTcpTlsStream : public ITcpTlsStream {
 public:
@@ -26,20 +165,19 @@ public:
         port_ = port;
         useTls_ = useTls;
         tlsVerify_ = tlsVerify;
+        resolving_ = false;
+        connectDeadlineMs_ = monoMs() + 6000ULL;
 
         if (useTls_) {
-            esp_tls_cfg_t cfg{};
-            cfg.non_block = true;
-            cfg.timeout_ms = 5000;
-            cfg.skip_common_name = !tlsVerify_;
+            esp_tls_cfg_t cfg = makeTlsConfig(tlsVerify_);
             tls_ = esp_tls_init();
             if (!tls_) {
                 err_ = "esp_tls_init failed";
                 state_ = State::Error;
                 return false;
             }
-            const int rc = esp_tls_conn_new_nonblock(host_.c_str(), static_cast<int>(host_.size()),
-                                                     port_, &cfg, tls_);
+            const int rc = esp_tls_conn_new_async(host_.c_str(), static_cast<int>(host_.size()),
+                                                  port_, &cfg, tls_);
             if (rc == 1) state_ = State::Open;
             else if (rc == 0) state_ = State::Handshaking;
             else {
@@ -51,46 +189,35 @@ public:
             return true;
         }
 
-        struct addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        char pstr[16];
-        std::snprintf(pstr, sizeof(pstr), "%u", static_cast<unsigned>(port_));
-        struct addrinfo *res = nullptr;
-        if (lwip_getaddrinfo(host_.c_str(), pstr, &hints, &res) != 0 || !res) {
+        uint32_t ipAddr = 0;
+        bool dnsDone = false;
+        dnsLookupAsync(host_, true, ipAddr, dnsDone);
+        if (!dnsDone) {
+            resolving_ = true;
+            state_ = State::Connecting;
+            return true;
+        }
+        if (ipAddr == 0) {
             err_ = "DNS failed";
             state_ = State::Error;
             return false;
         }
-        sock_ = lwip_socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-        if (sock_ >= 0) {
-            int flags = lwip_fcntl(sock_, F_GETFL, 0);
-            lwip_fcntl(sock_, F_SETFL, flags | O_NONBLOCK);
-            const int rc = lwip_connect(sock_, res->ai_addr, res->ai_addrlen);
-            if (rc == 0) state_ = State::Open;
-            else if (errno == EINPROGRESS) state_ = State::Connecting;
-            else {
-                lwip_close(sock_);
-                sock_ = -1;
-            }
-        }
-        lwip_freeaddrinfo(res);
-        if (sock_ < 0) {
-            err_ = "socket connect failed";
-            state_ = State::Error;
-            return false;
-        }
-        return true;
+        return startNonblockSocketConnect(ipAddr);
     }
 
     State pollConnect() override {
         if (state_ == State::Open || state_ == State::Error || state_ == State::Idle) return state_;
+        if (monoMs() >= connectDeadlineMs_) {
+            dnsInvalidate(host_);
+            err_ = "connect timeout";
+            close();
+            state_ = State::Error;
+            return state_;
+        }
         if (useTls_) {
-            esp_tls_cfg_t cfg{};
-            cfg.non_block = true;
-            cfg.skip_common_name = !tlsVerify_;
-            const int rc = esp_tls_conn_new_nonblock(host_.c_str(), static_cast<int>(host_.size()),
-                                                     port_, &cfg, tls_);
+            esp_tls_cfg_t cfg = makeTlsConfig(tlsVerify_);
+            const int rc = esp_tls_conn_new_async(host_.c_str(), static_cast<int>(host_.size()),
+                                                  port_, &cfg, tls_);
             if (rc == 1) state_ = State::Open;
             else if (rc < 0) {
                 err_ = "esp_tls handshake failed";
@@ -98,6 +225,23 @@ public:
                 state_ = State::Error;
             }
             return state_;
+        }
+
+        if (resolving_) {
+            uint32_t ipAddr = 0;
+            bool dnsDone = false;
+            dnsLookupAsync(host_, true, ipAddr, dnsDone);
+            if (!dnsDone) return state_;
+            resolving_ = false;
+            if (ipAddr == 0) {
+                err_ = "DNS failed";
+                state_ = State::Error;
+                return state_;
+            }
+            if (!startNonblockSocketConnect(ipAddr)) {
+                return state_;
+            }
+            if (state_ == State::Open) return state_;
         }
 
         fd_set wfds;
@@ -110,6 +254,7 @@ public:
             if (lwip_getsockopt(sock_, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
                 state_ = State::Open;
             } else {
+                dnsInvalidate(host_);
                 err_ = "connect error";
                 close();
                 state_ = State::Error;
@@ -156,6 +301,7 @@ public:
             lwip_close(sock_);
             sock_ = -1;
         }
+        resolving_ = false;
         if (state_ != State::Error) state_ = State::Idle;
     }
 
@@ -163,12 +309,59 @@ public:
     std::string lastError() const override { return err_; }
 
 private:
+    bool startNonblockSocketConnect(uint32_t ipAddr) {
+        sock_ = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+        if (sock_ < 0) {
+            err_ = "socket create failed";
+            state_ = State::Error;
+            return false;
+        }
+        const int flags = lwip_fcntl(sock_, F_GETFL, 0);
+        lwip_fcntl(sock_, F_SETFL, flags | O_NONBLOCK);
+
+        struct sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons(port_);
+        sin.sin_addr.s_addr = ipAddr;
+
+        const int rc = lwip_connect(sock_, reinterpret_cast<const struct sockaddr *>(&sin), sizeof(sin));
+        if (rc == 0) {
+            state_ = State::Open;
+            return true;
+        }
+        if (errno == EINPROGRESS) {
+            state_ = State::Connecting;
+            return true;
+        }
+        dnsInvalidate(host_);
+        lwip_close(sock_);
+        sock_ = -1;
+        err_ = "socket connect failed";
+        state_ = State::Error;
+        return false;
+    }
+
+    static esp_tls_cfg_t makeTlsConfig(bool tlsVerify) {
+        esp_tls_cfg_t cfg{};
+        cfg.non_block = true;
+        cfg.timeout_ms = 5000;
+        cfg.skip_common_name = !tlsVerify;
+#if __has_include("esp_crt_bundle.h")
+        if (tlsVerify) {
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        }
+#endif
+        return cfg;
+    }
+
     esp_tls_t *tls_ = nullptr;
     int sock_ = -1;
     std::string host_;
     uint16_t port_ = 80;
     bool useTls_ = false;
     bool tlsVerify_ = true;
+    bool resolving_ = false;
+    uint64_t connectDeadlineMs_ = 0;
     State state_ = State::Idle;
     std::string err_;
 };

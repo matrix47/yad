@@ -67,16 +67,31 @@ void NodeExporterParser::beginPoll() {
     lineBuf_.clear();
     cpuTotalSum_ = 0.0;
     cpuIdleSum_ = 0.0;
+    cpuIdleCount_ = 0;
     sawCpu_ = false;
+    load1_ = 0.0;
+    sawLoad_ = false;
+    maxCpuFreqHz_ = -1.0;
     memTotalBytes_ = 0.0;
     memAvailBytes_ = 0.0;
     swapTotalBytes_ = 0.0;
     swapFreeBytes_ = 0.0;
     sawMem_ = false;
+    fsRootSizeBytes_ = 0.0;
+    fsRootAvailBytes_ = 0.0;
+    sawFsRootSize_ = false;
+    sawFsRootAvail_ = false;
     cpuTempC_ = -1.0;
+    thermalZoneCpuTempC_ = -1.0;
     cpuTempPriority_ = 99;
     hwmonChipNames_.clear();
     hwmonTemps_.clear();
+    sawVoltAlarm_ = false;
+    voltAlarm_ = false;
+    sawBtrfs_ = false;
+    btrfsErrors_ = 0.0;
+    sawSystemdFailed_ = false;
+    systemdFailed_ = 0.0;
     curNet_.clear();
     gpuUtilPct_ = -1.0;
     gpuTempC_ = -1.0;
@@ -111,15 +126,40 @@ void NodeExporterParser::processLine(const std::string &line) {
         sawCpu_ = true;
         cpuTotalSum_ += val;
         std::string mode;
-        if (extractLabel(labels, "mode", mode) && (mode == "idle" || mode == "iowait")) {
-            cpuIdleSum_ += val;
+        if (extractLabel(labels, "mode", mode)) {
+            if (mode == "idle") ++cpuIdleCount_;
+            if (mode == "idle" || mode == "iowait") {
+                cpuIdleSum_ += val;
+            }
         }
+        return;
+    }
+    if (name == "node_load1") { sawLoad_ = true; load1_ = val; return; }
+    if (name == "node_cpu_scaling_frequency_hertz") {
+        if (val > maxCpuFreqHz_) maxCpuFreqHz_ = val;
         return;
     }
     if (name == "node_memory_MemTotal_bytes") { sawMem_ = true; memTotalBytes_ = val; return; }
     if (name == "node_memory_MemAvailable_bytes") { sawMem_ = true; memAvailBytes_ = val; return; }
     if (name == "node_memory_SwapTotal_bytes") { sawMem_ = true; swapTotalBytes_ = val; return; }
     if (name == "node_memory_SwapFree_bytes") { sawMem_ = true; swapFreeBytes_ = val; return; }
+
+    if (name == "node_filesystem_size_bytes" || name == "node_filesystem_avail_bytes") {
+        std::string mp, fstype;
+        if (extractLabel(labels, "mountpoint", mp) && mp == "/") {
+            extractLabel(labels, "fstype", fstype);
+            if (fstype != "rootfs" && fstype != "tmpfs") {
+                if (name == "node_filesystem_size_bytes" && val > 0.0) {
+                    fsRootSizeBytes_ = val;
+                    sawFsRootSize_ = true;
+                } else if (name == "node_filesystem_avail_bytes") {
+                    fsRootAvailBytes_ = val;
+                    sawFsRootAvail_ = true;
+                }
+            }
+        }
+        return;
+    }
 
     if (name == "node_hwmon_chip_names") {
         std::string chip, chipName;
@@ -134,6 +174,36 @@ void NodeExporterParser::processLine(const std::string &line) {
         extractLabel(labels, "chip", chip);
         extractLabel(labels, "sensor", sensor);
         hwmonTemps_.push_back({chip, sensor, val});
+        return;
+    }
+
+    if (name == "node_thermal_zone_temp") {
+        std::string type;
+        if (extractLabel(labels, "type", type) &&
+            (type.find("cpu") != std::string::npos || type.find("pkg") != std::string::npos || type.find("soc") != std::string::npos)) {
+            if (thermalZoneCpuTempC_ < 0.0) thermalZoneCpuTempC_ = val;
+        }
+        return;
+    }
+
+    if (name == "node_hwmon_in_lcrit_alarm_volts") {
+        sawVoltAlarm_ = true;
+        if (val > 0.5) voltAlarm_ = true;
+        return;
+    }
+
+    if (name == "node_btrfs_device_errors_total") {
+        sawBtrfs_ = true;
+        btrfsErrors_ += val;
+        return;
+    }
+
+    if (name == "node_systemd_units") {
+        std::string state;
+        if (extractLabel(labels, "state", state) && state == "failed") {
+            sawSystemdFailed_ = true;
+            systemdFailed_ = val;
+        }
         return;
     }
 
@@ -206,6 +276,20 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         out.set(pfx + "cpu.detail", buf);
     }
 
+    if (sawLoad_) {
+        const int nCpu = std::max(1, cpuIdleCount_);
+        const double loadPct = std::clamp((100.0 * load1_) / static_cast<double>(nCpu), 0.0, 100.0);
+        out.set(pfx + "load.1m", load1_);
+        out.set(pfx + "load.pct", loadPct);
+        char buf[48];
+        if (maxCpuFreqHz_ >= 1e8) {
+            std::snprintf(buf, sizeof(buf), "%.2f %.1fG", load1_, maxCpuFreqHz_ / 1e9);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.2f", load1_);
+        }
+        out.set(pfx + "load.detail", buf);
+    }
+
     if (sawMem_ && memTotalBytes_ > 0.0) {
         const double usedBytes = std::max(0.0, memTotalBytes_ - memAvailBytes_);
         const double pct = (100.0 * usedBytes) / memTotalBytes_;
@@ -215,7 +299,11 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         out.set(pfx + "mem.used_gb", usedGb);
         out.set(pfx + "mem.total_gb", totalGb);
         char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
+        if (totalGb < 2.0) {
+            std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", usedGb, totalGb);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
+        }
         out.set(pfx + "mem.detail", buf);
 
         if (swapTotalBytes_ > 0.0) {
@@ -226,12 +314,49 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
             out.set(pfx + "swap.used_pct", swapPct);
             out.set(pfx + "swap.used_gb", sUsedGb);
             out.set(pfx + "swap.total_gb", sTotalGb);
-            std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", sUsedGb, sTotalGb);
+            if (sTotalGb < 1.0) {
+                const double sUsedMb = swapUsed / (1024.0 * 1024.0);
+                const double sTotalMb = swapTotalBytes_ / (1024.0 * 1024.0);
+                std::snprintf(buf, sizeof(buf), "%.0f/%.0fM", sUsedMb, sTotalMb);
+            } else if (sTotalGb < 2.0) {
+                std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", sUsedGb, sTotalGb);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", sUsedGb, sTotalGb);
+            }
             out.set(pfx + "swap.detail", buf);
         } else {
             out.set(pfx + "swap.used_pct", 0.0);
             out.set(pfx + "swap.detail", "0G");
         }
+    }
+
+    if (sawFsRootSize_ && sawFsRootAvail_ && fsRootSizeBytes_ > 0.0) {
+        const double usedBytes = std::max(0.0, fsRootSizeBytes_ - fsRootAvailBytes_);
+        const double pct = (100.0 * usedBytes) / fsRootSizeBytes_;
+        const double usedGb = usedBytes / (1024.0 * 1024.0 * 1024.0);
+        const double totalGb = fsRootSizeBytes_ / (1024.0 * 1024.0 * 1024.0);
+        out.set(pfx + "disk.used_pct", pct);
+        out.set(pfx + "disk.used_gb", usedGb);
+        out.set(pfx + "disk.total_gb", totalGb);
+        char buf[32];
+        if (totalGb >= 100.0) {
+            std::snprintf(buf, sizeof(buf), "%.0f/%.0fG", usedGb, totalGb);
+        } else if (totalGb >= 10.0) {
+            std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", usedGb, totalGb);
+        }
+        out.set(pfx + "disk.detail", buf);
+    }
+
+    if (sawVoltAlarm_) {
+        out.set(pfx + "health.volt_ok", !voltAlarm_);
+    }
+    if (sawBtrfs_) {
+        out.set(pfx + "health.btrfs_ok", btrfsErrors_ < 0.5);
+    }
+    if (sawSystemdFailed_) {
+        out.set(pfx + "health.systemd_ok", systemdFailed_ < 0.5);
     }
 
     for (const auto &[dev, ns] : curNet_) {
@@ -375,14 +500,21 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
         if (resolved.find("coretemp") != std::string::npos) prio = 0;
         else if (resolved.find("k10temp") != std::string::npos) prio = 1;
         else if (resolved.find("zenpower") != std::string::npos) prio = 2;
+        else if (resolved.find("cpu_thermal") != std::string::npos || resolved.find("rp1_adc") != std::string::npos) prio = 2;
         else if (resolved.find("acpitz") != std::string::npos) prio = 3;
-        if (prio < 99 && (prio < cpuTempPriority_ || (prio == cpuTempPriority_ && ht.sensor == "temp1"))) {
-            cpuTempPriority_ = prio;
-            cpuTempC_ = ht.val;
+        if (prio < 99 && (prio < cpuTempPriority_ ||
+                          (prio == cpuTempPriority_ && (cpuTempC_ < 0.0 || ht.sensor == "temp0" || ht.sensor == "temp1")))) {
+            if (prio < cpuTempPriority_ || cpuTempC_ < 0.0 || ht.sensor == "temp0") {
+                cpuTempPriority_ = prio;
+                cpuTempC_ = ht.val;
+            }
         }
         if (gpuTempC_ < 0.0 && resolved.find("amdgpu") != std::string::npos && ht.sensor == "temp1") {
             gpuTempC_ = ht.val;
         }
+    }
+    if (cpuTempC_ < 0.0 && thermalZoneCpuTempC_ >= 0.0) {
+        cpuTempC_ = thermalZoneCpuTempC_;
     }
 
     ++pollSeq_;
