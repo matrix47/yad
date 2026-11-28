@@ -1,8 +1,10 @@
 #pragma once
 
 #include "yad/types.hpp"
+#include <cstddef>
 #include <string>
-#include <unordered_map>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yad {
@@ -56,28 +58,47 @@ struct ParamValue {
 
 class ParamMap {
 public:
-    bool contains(const std::string &key) const { return map_.find(key) != map_.end(); }
-    void set(const std::string &key, ParamValue v) { map_[key] = std::move(v); }
+    void reserve(size_t n) { entries_.reserve(n); }
+    void shrinkToFit() { entries_.shrink_to_fit(); }
 
-    std::string getString(const std::string &key, const std::string &fallback = {}) const {
-        auto it = map_.find(key);
-        return (it != map_.end()) ? it->second.asString(fallback) : fallback;
+    bool contains(std::string_view key) const { return find(key) != nullptr; }
+
+    void set(const std::string &key, ParamValue v) {
+        for (auto &kv : entries_) {
+            if (kv.first == key) {
+                kv.second = std::move(v);
+                return;
+            }
+        }
+        entries_.emplace_back(key, std::move(v));
     }
-    double getDouble(const std::string &key, double fallback = 0.0) const {
-        auto it = map_.find(key);
-        return (it != map_.end()) ? it->second.asDouble(fallback) : fallback;
+
+    std::string getString(std::string_view key, const std::string &fallback = {}) const {
+        const ParamValue *v = find(key);
+        return v ? v->asString(fallback) : fallback;
     }
-    int getInt(const std::string &key, int fallback = 0) const {
-        auto it = map_.find(key);
-        return (it != map_.end()) ? it->second.asInt(fallback) : fallback;
+    double getDouble(std::string_view key, double fallback = 0.0) const {
+        const ParamValue *v = find(key);
+        return v ? v->asDouble(fallback) : fallback;
     }
-    bool getBool(const std::string &key, bool fallback = false) const {
-        auto it = map_.find(key);
-        return (it != map_.end()) ? it->second.asBool(fallback) : fallback;
+    int getInt(std::string_view key, int fallback = 0) const {
+        const ParamValue *v = find(key);
+        return v ? v->asInt(fallback) : fallback;
+    }
+    bool getBool(std::string_view key, bool fallback = false) const {
+        const ParamValue *v = find(key);
+        return v ? v->asBool(fallback) : fallback;
     }
 
 private:
-    std::unordered_map<std::string, ParamValue> map_;
+    const ParamValue *find(std::string_view key) const {
+        for (const auto &kv : entries_) {
+            if (kv.first == key) return &kv.second;
+        }
+        return nullptr;
+    }
+
+    std::vector<std::pair<std::string, ParamValue>> entries_;
 };
 
 struct ThemeConfig {
@@ -144,6 +165,7 @@ struct DashboardConfig {
     std::vector<NodeExporterTarget> nodeExporters;
     std::vector<PageConfig> pages;
 
+    static bool loadFromJson(const char *jsonData, size_t jsonLen, DashboardConfig &out, std::string *error = nullptr);
     static bool loadFromJson(const std::string &jsonText, DashboardConfig &out, std::string *error = nullptr);
     static bool loadFromFile(const std::string &path, DashboardConfig &out, std::string *error = nullptr);
 };

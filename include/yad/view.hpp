@@ -11,19 +11,25 @@ namespace yad {
 
 class DashboardView {
 public:
-    DashboardView(int width = 320, int height = 240, PixelFormat format = PixelFormat::RGB32);
+    DashboardView(int width = 320,
+                  int height = 240,
+                  PixelFormat format = PixelFormat::RGB32,
+                  int stripHeight = 0);
     ~DashboardView();
 
     void resize(int width, int height);
+    void setStripHeight(int stripHeight);
+    int stripHeight() const { return fb_.bufferHeight(); }
     void setPixelFormat(PixelFormat format);
     PixelFormat pixelFormat() const { return fb_.format(); }
     int width() const { return fb_.width(); }
     int height() const { return fb_.height(); }
 
     void setConfig(const DashboardConfig &config);
-    const DashboardConfig &config() const { return config_; }
+    void setConfigRef(const DashboardConfig *config);
+    const DashboardConfig &config() const { return activeConfig_ ? *activeConfig_ : ownedConfig_; }
 
-    int pageCount() const { return static_cast<int>(config_.pages.size()); }
+    int pageCount() const { return static_cast<int>(config().pages.size()); }
     int currentPage() const { return currentPage_; }
     void setPage(int index);
     void nextPage();
@@ -31,7 +37,14 @@ public:
     bool hasPageSwitcher() const;
     int hitTestPageSwitcher(int x, int y) const;
 
+    // Full-frame render (requires stripHeight == 0 or >= height).
     void render(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec = 0);
+
+    // Low-RAM scanline / strip rendering:
+    // 1. Call prepareFrame() once per frame to latch wall time and advance card state/graphs.
+    // 2. Call renderStrip(snapshot, y, lineCount) for each scanline (lineCount=1) or strip.
+    void prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec = 0);
+    void renderStrip(const Snapshot &snapshot, int y, int lineCount = 1);
 
     const Framebuffer &framebuffer() const { return fb_; }
     const uint32_t *pixels32() const { return fb_.data32(); }
@@ -41,8 +54,10 @@ private:
     struct CardState;
     void rebuildPage();
 
-    DashboardConfig config_;
+    DashboardConfig ownedConfig_;
+    const DashboardConfig *activeConfig_ = &ownedConfig_;
     int currentPage_ = 0;
+    std::tm frameTm_{};
     Framebuffer fb_;
     std::vector<std::unique_ptr<CardState>> cards_;
 };

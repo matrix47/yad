@@ -1,0 +1,757 @@
+{
+  "plugin": {
+    "id": "yad_nmtv_240x240",
+    "name": "YAD NM-TV 240x240"
+  },
+  "hostname": "esp3",
+  "refresh_ms": 1000,
+  "theme": {
+    "background": "#0a0f16",
+    "foreground": "#e6edf3",
+    "muted": "#7d8fa3",
+    "accent": "#00a5db",
+    "font_family": "Terminus",
+    "font_size": 12,
+    "outer_margin": 0,
+    "row_gap": 0,
+    "default_ninepatch": ":/dashboard/frames/card.9.png"
+  },
+  "home_assistant": {
+    "url": "https://homeassistant.local:8123",
+    "tls_verify": false,
+    "token_env": "HA_TOKEN"
+  },
+  "node_exporters": {
+    "workstation1": {
+      "urls": [
+        "http://workstation1.lan:9100/metrics"
+      ],
+      "poll_ms": 2000
+    },
+    "workstation2": {
+      "urls": [
+        "http://workstation2.lan:9100/metrics"
+      ],
+      "poll_ms": 2000
+    },
+    "pi4": {
+      "urls": [
+        "http://pi4.lan:9100/metrics"
+      ],
+      "poll_ms": 2000
+    },
+    "pi2": {
+      "urls": [
+        "http://pi2.lan:9100/metrics"
+      ],
+      "poll_ms": 2000
+    }
+  },
+  "pages": [
+    {
+      "name": "HOME",
+      "rows": [
+        {
+          "height": 50,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 152,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "clock",
+              "card_params": {
+                "time_format": "HH:mm:ss",
+                "date_format": "ddd dd.MM.yyyy",
+                "time_size": 20,
+                "date_size": 12,
+                "show_icon": false,
+                "text_alignment": "center"
+              }
+            },
+            {
+              "width": 88,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "weather",
+              "card_params": {
+                "entity": "weather.home",
+                "unit": "°C",
+                "precision": 0,
+                "font_size": 16,
+                "bold": true,
+                "icon_size": 20,
+                "min_update_ms": 10000
+              }
+            }
+          ]
+        },
+        {
+          "height": 60,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation1",
+                "source": "cpu.total",
+                "detail_source": "cpu.detail",
+                "label": "WS1",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation2",
+                "source": "cpu.total",
+                "detail_source": "cpu.detail",
+                "label": "WS2",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 60,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "pi4",
+                "source": "cpu.total",
+                "detail_source": "cpu.detail",
+                "label": "PI4",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "pi2",
+                "source": "cpu.total",
+                "detail_source": "cpu.detail",
+                "label": "PI2",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 24,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "entity": "binary_sensor.ping_ws2",
+                "label": "WS2",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "entity": "binary_sensor.ping_nas1",
+                "label": "NAS1",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "entity": "binary_sensor.ping_nas2",
+                "label": "NAS2",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "entity": "binary_sensor.ping_nas3",
+                "label": "NAS3",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 24,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "entity": "binary_sensor.ping_srv1",
+                "label": "SRV1",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "entity": "binary_sensor.ping_srv2",
+                "label": "SRV2",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "entity": "binary_sensor.ping_pi4",
+                "label": "PI4",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "entity": "binary_sensor.nas_drives_powered",
+                "label": "DRVS",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 22,
+          "gap": 0,
+          "columns": [
+            {
+              "width": "100%",
+              "ninepatch": "none",
+              "card_type": "page_switcher",
+              "card_params": {
+                "font_size": 12,
+                "gap": 2
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "WS1",
+      "rows": [
+        {
+          "height": 26,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 84,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "clock",
+              "card_params": {
+                "time_format": "HH:mm:ss",
+                "date_format": "",
+                "time_size": 14,
+                "show_icon": false,
+                "text_alignment": "center"
+              }
+            },
+            {
+              "width": 88,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "placeholder",
+              "card_params": {
+                "label": "ws1.lan",
+                "show_icon": false,
+                "font_size": 14
+              }
+            },
+            {
+              "width": 68,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "weather",
+              "card_params": {
+                "entity": "weather.home",
+                "unit": "°C",
+                "precision": 0,
+                "font_size": 14,
+                "icon_size": 16,
+                "min_update_ms": 10000
+              }
+            }
+          ]
+        },
+        {
+          "height": 68,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation1",
+                "source": "cpu.total",
+                "detail_source": "cpu.detail",
+                "label": "CPU",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation1",
+                "source": "gpu.util",
+                "detail_source": "gpu.detail",
+                "label": "GPU",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 64,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation1",
+                "source": "mem.used_pct",
+                "detail_source": "mem.detail",
+                "label": "RAM",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation1",
+                "source": "gpu.mem_pct",
+                "detail_source": "gpu.mem_detail",
+                "label": "VRAM",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 60,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "net_activity",
+              "card_params": {
+                "node_exporter": "workstation1",
+                "iface": "eth0",
+                "label": "ETH",
+                "icon": "lan",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "net_activity",
+              "card_params": {
+                "node_exporter": "workstation1",
+                "iface": "wlan0",
+                "label": "WLAN",
+                "icon": "wlan",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 22,
+          "gap": 0,
+          "columns": [
+            {
+              "width": "100%",
+              "ninepatch": "none",
+              "card_type": "page_switcher",
+              "card_params": {
+                "font_size": 12,
+                "gap": 2
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "WS2",
+      "rows": [
+        {
+          "height": 26,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 84,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "clock",
+              "card_params": {
+                "time_format": "HH:mm:ss",
+                "date_format": "",
+                "time_size": 14,
+                "show_icon": false,
+                "text_alignment": "center"
+              }
+            },
+            {
+              "width": 88,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "placeholder",
+              "card_params": {
+                "label": "ws2.lan",
+                "show_icon": false,
+                "font_size": 14
+              }
+            },
+            {
+              "width": 68,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "weather",
+              "card_params": {
+                "entity": "weather.home",
+                "unit": "°C",
+                "precision": 0,
+                "font_size": 14,
+                "icon_size": 16,
+                "min_update_ms": 10000
+              }
+            }
+          ]
+        },
+        {
+          "height": 68,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation2",
+                "source": "cpu.total",
+                "detail_source": "cpu.detail",
+                "label": "CPU",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation2",
+                "source": "gpu.util",
+                "detail_source": "gpu.detail",
+                "label": "GPU",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 64,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation2",
+                "source": "mem.used_pct",
+                "detail_source": "mem.detail",
+                "label": "RAM",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation2",
+                "source": "gpu.mem_pct",
+                "detail_source": "gpu.mem_detail",
+                "label": "VRAM",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 60,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 136,
+              "card_type": "net_activity",
+              "card_params": {
+                "node_exporter": "workstation2",
+                "iface": "eth0",
+                "label": "ETH",
+                "icon": "lan",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 104,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "workstation2",
+                "source": "swap.used_pct",
+                "detail_source": "swap.detail",
+                "label": "SWAP",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 22,
+          "gap": 0,
+          "columns": [
+            {
+              "width": "100%",
+              "ninepatch": "none",
+              "card_type": "page_switcher",
+              "card_params": {
+                "font_size": 12,
+                "gap": 2
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "PIS",
+      "rows": [
+        {
+          "height": 26,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 84,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "clock",
+              "card_params": {
+                "time_format": "HH:mm:ss",
+                "date_format": "",
+                "time_size": 14,
+                "show_icon": false,
+                "text_alignment": "center"
+              }
+            },
+            {
+              "width": 88,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "placeholder",
+              "card_params": {
+                "label": "pi4 / pi2",
+                "show_icon": false,
+                "font_size": 14
+              }
+            },
+            {
+              "width": 68,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "weather",
+              "card_params": {
+                "entity": "weather.home",
+                "unit": "°C",
+                "precision": 0,
+                "font_size": 14,
+                "icon_size": 16,
+                "min_update_ms": 10000
+              }
+            }
+          ]
+        },
+        {
+          "height": 56,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "pi4",
+                "source": "cpu.total",
+                "detail_source": "cpu.detail",
+                "label": "P4 CPU",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "pi4",
+                "source": "mem.used_pct",
+                "detail_source": "mem.detail",
+                "label": "P4 RAM",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 56,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "pi2",
+                "source": "cpu.total",
+                "detail_source": "cpu.detail",
+                "label": "P2 CPU",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "pi2",
+                "source": "mem.used_pct",
+                "detail_source": "mem.detail",
+                "label": "P2 RAM",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 56,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "pi4",
+                "source": "disk.used_pct",
+                "detail_source": "disk.detail",
+                "label": "P4 DSK",
+                "icon": "",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 120,
+              "card_type": "btop_bar",
+              "card_params": {
+                "node_exporter": "pi2",
+                "source": "disk.used_pct",
+                "detail_source": "disk.detail",
+                "label": "P2 DSK",
+                "icon": "",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 24,
+          "gap": 0,
+          "columns": [
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "node_exporter": "pi4",
+                "source": "health.btrfs_ok",
+                "label": "P4:BT",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "node_exporter": "pi4",
+                "source": "health.volt_ok",
+                "label": "P4:V",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "node_exporter": "pi2",
+                "source": "health.btrfs_ok",
+                "label": "P2:BT",
+                "font_size": 12
+              }
+            },
+            {
+              "width": 60,
+              "ninepatch": ":/dashboard/frames/compact.9.png",
+              "card_type": "ha_binary",
+              "card_params": {
+                "node_exporter": "pi2",
+                "source": "health.volt_ok",
+                "label": "P2:V",
+                "font_size": 12
+              }
+            }
+          ]
+        },
+        {
+          "height": 22,
+          "gap": 0,
+          "columns": [
+            {
+              "width": "100%",
+              "ninepatch": "none",
+              "card_type": "page_switcher",
+              "card_params": {
+                "font_size": 12,
+                "gap": 2
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

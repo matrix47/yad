@@ -83,7 +83,7 @@ static void ensureDnsResolver() {
     if (already) return;
 
     SemaphoreHandle_t mtx = xSemaphoreCreateMutex();
-    QueueHandle_t q = xQueueCreate(8, sizeof(DnsReq));
+    QueueHandle_t q = xQueueCreate(16, sizeof(DnsReq));
     auto *cache = new std::unordered_map<std::string, DnsCacheEntry>();
 
     bool startWorker = false;
@@ -162,33 +162,15 @@ public:
     bool beginConnect(const std::string &host, uint16_t port, bool useTls, bool tlsVerify) override {
         close();
         host_ = host;
+        resolvedIpStr_.clear();
         port_ = port;
         useTls_ = useTls;
         tlsVerify_ = tlsVerify;
         resolving_ = false;
         connectDeadlineMs_ = monoMs() + 6000ULL;
 
-        if (useTls_) {
-            esp_tls_cfg_t cfg = makeTlsConfig(tlsVerify_);
-            tls_ = esp_tls_init();
-            if (!tls_) {
-                err_ = "esp_tls_init failed";
-                state_ = State::Error;
-                return false;
-            }
-            const int rc = esp_tls_conn_new_async(host_.c_str(), static_cast<int>(host_.size()),
-                                                  port_, &cfg, tls_);
-            if (rc == 1) state_ = State::Open;
-            else if (rc == 0) state_ = State::Handshaking;
-            else {
-                err_ = "esp_tls connect failed";
-                close();
-                state_ = State::Error;
-                return false;
-            }
-            return true;
-        }
-
+        // Always resolve hostname via non-blocking yad_dns worker first (even for TLS!),
+        // otherwise esp_tls_conn_new_async blocks app_main inside synchronous getaddrinfo().
         uint32_t ipAddr = 0;
         bool dnsDone = false;
         dnsLookupAsync(host_, true, ipAddr, dnsDone);
@@ -202,28 +184,15 @@ public:
             state_ = State::Error;
             return false;
         }
-        return startNonblockSocketConnect(ipAddr);
+        return startConnectWithIp(ipAddr);
     }
 
     State pollConnect() override {
         if (state_ == State::Open || state_ == State::Error || state_ == State::Idle) return state_;
         if (monoMs() >= connectDeadlineMs_) {
-            dnsInvalidate(host_);
-            err_ = "connect timeout";
+            err_ = resolving_ ? "DNS timeout" : (useTls_ ? "TLS timeout" : "TCP connect timeout");
             close();
             state_ = State::Error;
-            return state_;
-        }
-        if (useTls_) {
-            esp_tls_cfg_t cfg = makeTlsConfig(tlsVerify_);
-            const int rc = esp_tls_conn_new_async(host_.c_str(), static_cast<int>(host_.size()),
-                                                  port_, &cfg, tls_);
-            if (rc == 1) state_ = State::Open;
-            else if (rc < 0) {
-                err_ = "esp_tls handshake failed";
-                close();
-                state_ = State::Error;
-            }
             return state_;
         }
 
@@ -238,10 +207,24 @@ public:
                 state_ = State::Error;
                 return state_;
             }
-            if (!startNonblockSocketConnect(ipAddr)) {
+            if (!startConnectWithIp(ipAddr)) {
                 return state_;
             }
-            if (state_ == State::Open) return state_;
+            if (state_ == State::Open || useTls_) return state_;
+        }
+
+        if (useTls_) {
+            esp_tls_cfg_t cfg = makeTlsConfig(tlsVerify_, host_);
+            const char *target = resolvedIpStr_.empty() ? host_.c_str() : resolvedIpStr_.c_str();
+            const int rc = esp_tls_conn_new_async(target, static_cast<int>(std::strlen(target)),
+                                                  port_, &cfg, tls_);
+            if (rc == 1) state_ = State::Open;
+            else if (rc < 0) {
+                err_ = "esp_tls handshake failed";
+                close();
+                state_ = State::Error;
+            }
+            return state_;
         }
 
         fd_set wfds;
@@ -254,8 +237,7 @@ public:
             if (lwip_getsockopt(sock_, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
                 state_ = State::Open;
             } else {
-                dnsInvalidate(host_);
-                err_ = "connect error";
+                err_ = "TCP SO_ERROR=" + std::to_string(soErr);
                 close();
                 state_ = State::Error;
             }
@@ -309,6 +291,38 @@ public:
     std::string lastError() const override { return err_; }
 
 private:
+    bool startConnectWithIp(uint32_t ipAddr) {
+        if (useTls_) {
+            struct in_addr in{};
+            in.s_addr = ipAddr;
+            char ipBuf[24] = {};
+            inet_ntoa_r(in, ipBuf, sizeof(ipBuf));
+            resolvedIpStr_ = ipBuf;
+
+            esp_tls_cfg_t cfg = makeTlsConfig(tlsVerify_, host_);
+            tls_ = esp_tls_init();
+            if (!tls_) {
+                err_ = "esp_tls_init failed";
+                state_ = State::Error;
+                return false;
+            }
+            const int rc = esp_tls_conn_new_async(resolvedIpStr_.c_str(),
+                                                  static_cast<int>(resolvedIpStr_.size()),
+                                                  port_, &cfg, tls_);
+            if (rc == 1) state_ = State::Open;
+            else if (rc == 0) state_ = State::Handshaking;
+            else {
+                dnsInvalidate(host_);
+                err_ = "esp_tls connect failed";
+                close();
+                state_ = State::Error;
+                return false;
+            }
+            return true;
+        }
+        return startNonblockSocketConnect(ipAddr);
+    }
+
     bool startNonblockSocketConnect(uint32_t ipAddr) {
         sock_ = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
         if (sock_ < 0) {
@@ -318,6 +332,8 @@ private:
         }
         const int flags = lwip_fcntl(sock_, F_GETFL, 0);
         lwip_fcntl(sock_, F_SETFL, flags | O_NONBLOCK);
+        const int one = 1;
+        lwip_setsockopt(sock_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
         struct sockaddr_in sin{};
         sin.sin_family = AF_INET;
@@ -341,10 +357,11 @@ private:
         return false;
     }
 
-    static esp_tls_cfg_t makeTlsConfig(bool tlsVerify) {
+    static esp_tls_cfg_t makeTlsConfig(bool tlsVerify, const std::string &sniHost) {
         esp_tls_cfg_t cfg{};
         cfg.non_block = true;
-        cfg.timeout_ms = 5000;
+        cfg.timeout_ms = 2000;
+        cfg.common_name = sniHost.empty() ? nullptr : sniHost.c_str();
         cfg.skip_common_name = !tlsVerify;
 #if __has_include("esp_crt_bundle.h")
         if (tlsVerify) {
@@ -357,6 +374,7 @@ private:
     esp_tls_t *tls_ = nullptr;
     int sock_ = -1;
     std::string host_;
+    std::string resolvedIpStr_;
     uint16_t port_ = 80;
     bool useTls_ = false;
     bool tlsVerify_ = true;

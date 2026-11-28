@@ -10,34 +10,47 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace yad {
 
-static bool extractLabel(const std::string &labels, const char *key, std::string &outVal) {
-    const std::string pat = std::string(key) + "=\"";
-    const size_t pos = labels.find(pat);
-    if (pos == std::string::npos) return false;
-    const size_t valStart = pos + pat.size();
-    const size_t valEnd = labels.find('"', valStart);
-    if (valEnd == std::string::npos) return false;
-    outVal = labels.substr(valStart, valEnd - valStart);
-    return true;
+static bool extractLabel(std::string_view labels, std::string_view key, std::string_view &outVal) {
+    size_t searchFrom = 0;
+    while (searchFrom < labels.size()) {
+        const size_t pos = labels.find(key, searchFrom);
+        if (pos == std::string_view::npos) return false;
+        const size_t afterKey = pos + key.size();
+        if ((pos == 0 || labels[pos - 1] == ',' || labels[pos - 1] == ' ' || labels[pos - 1] == '{') &&
+            afterKey + 1 < labels.size() && labels[afterKey] == '=' && labels[afterKey + 1] == '"') {
+            const size_t valStart = afterKey + 2;
+            const size_t valEnd = labels.find('"', valStart);
+            if (valEnd == std::string_view::npos) return false;
+            outVal = labels.substr(valStart, valEnd - valStart);
+            return true;
+        }
+        searchFrom = afterKey;
+    }
+    return false;
 }
 
-static bool parsePromLine(const std::string &line,
-                          std::string &outName,
-                          std::string &outLabels,
+static bool parsePromLine(std::string_view line,
+                          std::string_view &outName,
+                          std::string_view &outLabels,
                           double &outVal) {
     size_t i = 0;
     while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
     if (i >= line.size() || line[i] == '#') return false;
 
     const size_t nameStart = i;
+    // Quick prefix reject: we only consume node_* / nvidia_* / DCGM_* metrics
+    const char c0 = line[nameStart];
+    if (c0 != 'n' && c0 != 'D') return false;
+
     while (i < line.size() && line[i] != '{' && line[i] != ' ' && line[i] != '\t') ++i;
     outName = line.substr(nameStart, i - nameStart);
     if (outName.empty()) return false;
 
-    outLabels.clear();
+    outLabels = {};
     if (i < line.size() && line[i] == '{') {
         const size_t lStart = i + 1;
         size_t lEnd = lStart;
@@ -58,13 +71,20 @@ static bool parsePromLine(const std::string &line,
     while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
     if (i >= line.size()) return false;
 
+    // Copy numeric tail into stack buffer so strtod has guaranteed NUL terminator without heap alloc
+    char numBuf[64];
+    const size_t rem = std::min(line.size() - i, sizeof(numBuf) - 1);
+    std::memcpy(numBuf, line.data() + i, rem);
+    numBuf[rem] = '\0';
     char *end = nullptr;
-    outVal = std::strtod(line.c_str() + i, &end);
-    return end != line.c_str() + i && std::isfinite(outVal);
+    outVal = std::strtod(numBuf, &end);
+    return end != numBuf && std::isfinite(outVal);
 }
 
 void NodeExporterParser::beginPoll() {
     lineBuf_.clear();
+    curSlowestSec_ = -1.0;
+    curSlowestName_.clear();
     cpuTotalSum_ = 0.0;
     cpuIdleSum_ = 0.0;
     cpuIdleCount_ = 0;
@@ -103,29 +123,56 @@ void NodeExporterParser::beginPoll() {
 
 void NodeExporterParser::feed(const char *data, size_t len) {
     if (!data || len == 0) return;
-    lineBuf_.append(data, len);
-    size_t start = 0;
-    while (true) {
-        const size_t nl = lineBuf_.find('\n', start);
-        if (nl == std::string::npos) break;
-        std::string line = lineBuf_.substr(start, nl - start);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        processLine(line);
-        start = nl + 1;
+    std::string_view sv(data, len);
+
+    // If a partial line was carried over from the previous TCP chunk, complete it first.
+    if (!lineBuf_.empty()) {
+        const size_t nl = sv.find('\n');
+        if (nl == std::string_view::npos) {
+            lineBuf_.append(data, len);
+            return;
+        }
+        lineBuf_.append(data, nl);
+        std::string_view completed(lineBuf_);
+        if (!completed.empty() && completed.back() == '\r') completed.remove_suffix(1);
+        processLine(completed);
+        lineBuf_.clear();
+        sv.remove_prefix(nl + 1);
     }
-    if (start > 0) lineBuf_.erase(0, start);
+
+    // Zero-copy scan over complete lines directly inside `sv`!
+    while (!sv.empty()) {
+        const size_t nl = sv.find('\n');
+        if (nl == std::string_view::npos) {
+            lineBuf_.assign(sv.data(), sv.size());
+            break;
+        }
+        std::string_view line = sv.substr(0, nl);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        processLine(line);
+        sv.remove_prefix(nl + 1);
+    }
 }
 
-void NodeExporterParser::processLine(const std::string &line) {
-    std::string name;
-    std::string labels;
+void NodeExporterParser::processLine(std::string_view line) {
+    std::string_view name;
+    std::string_view labels;
     double val = 0.0;
     if (!parsePromLine(line, name, labels, val)) return;
+
+    if (name == "node_scrape_collector_duration_seconds") {
+        if (val > curSlowestSec_) {
+            curSlowestSec_ = val;
+            std::string_view c;
+            if (extractLabel(labels, "collector", c)) curSlowestName_.assign(c.data(), c.size());
+        }
+        return;
+    }
 
     if (name == "node_cpu_seconds_total") {
         sawCpu_ = true;
         cpuTotalSum_ += val;
-        std::string mode;
+        std::string_view mode;
         if (extractLabel(labels, "mode", mode)) {
             if (mode == "idle") ++cpuIdleCount_;
             if (mode == "idle" || mode == "iowait") {
@@ -145,7 +192,7 @@ void NodeExporterParser::processLine(const std::string &line) {
     if (name == "node_memory_SwapFree_bytes") { sawMem_ = true; swapFreeBytes_ = val; return; }
 
     if (name == "node_filesystem_size_bytes" || name == "node_filesystem_avail_bytes") {
-        std::string mp, fstype;
+        std::string_view mp, fstype;
         if (extractLabel(labels, "mountpoint", mp) && mp == "/") {
             extractLabel(labels, "fstype", fstype);
             if (fstype != "rootfs" && fstype != "tmpfs") {
@@ -162,25 +209,27 @@ void NodeExporterParser::processLine(const std::string &line) {
     }
 
     if (name == "node_hwmon_chip_names") {
-        std::string chip, chipName;
+        std::string_view chip, chipName;
         if (extractLabel(labels, "chip", chip) && extractLabel(labels, "chip_name", chipName)) {
-            hwmonChipNames_[chip] = chipName;
+            hwmonChipNames_[std::string(chip)] = std::string(chipName);
         }
         return;
     }
 
     if (name == "node_hwmon_temp_celsius") {
-        std::string chip, sensor;
+        std::string_view chip, sensor;
         extractLabel(labels, "chip", chip);
         extractLabel(labels, "sensor", sensor);
-        hwmonTemps_.push_back({chip, sensor, val});
+        hwmonTemps_.push_back({std::string(chip), std::string(sensor), val});
         return;
     }
 
     if (name == "node_thermal_zone_temp") {
-        std::string type;
+        std::string_view type;
         if (extractLabel(labels, "type", type) &&
-            (type.find("cpu") != std::string::npos || type.find("pkg") != std::string::npos || type.find("soc") != std::string::npos)) {
+            (type.find("cpu") != std::string_view::npos ||
+             type.find("pkg") != std::string_view::npos ||
+             type.find("soc") != std::string_view::npos)) {
             if (thermalZoneCpuTempC_ < 0.0) thermalZoneCpuTempC_ = val;
         }
         return;
@@ -199,7 +248,7 @@ void NodeExporterParser::processLine(const std::string &line) {
     }
 
     if (name == "node_systemd_units") {
-        std::string state;
+        std::string_view state;
         if (extractLabel(labels, "state", state) && state == "failed") {
             sawSystemdFailed_ = true;
             systemdFailed_ = val;
@@ -209,21 +258,22 @@ void NodeExporterParser::processLine(const std::string &line) {
 
     if (name == "node_network_up" || name == "node_network_receive_bytes_total" ||
         name == "node_network_transmit_bytes_total") {
-        std::string dev;
+        std::string_view dev;
         if (!extractLabel(labels, "device", dev) || dev.empty() || dev == "lo") return;
-        auto &ns = curNet_[dev];
+        auto &ns = curNet_[std::string(dev)];
         if (name == "node_network_up") { ns.up = (val > 0.5); ns.hasUp = true; }
         else if (name == "node_network_receive_bytes_total") { ns.rxBytes = val; ns.hasRx = true; }
         else { ns.txBytes = val; ns.hasTx = true; }
         return;
     }
 
-    if (name.compare(0, 9, "node_gpu_") == 0) {
-        std::string gpuIdx = "0";
+    if (name.size() > 9 && name.substr(0, 9) == "node_gpu_") {
+        std::string_view gpuIdx = "0";
         extractLabel(labels, "gpu", gpuIdx);
-        auto &g = curGpus_[gpuIdx];
+        auto &g = curGpus_[std::string(gpuIdx)];
         if (name == "node_gpu_info") {
-            extractLabel(labels, "model", g.model);
+            std::string_view modelSv;
+            if (extractLabel(labels, "model", modelSv)) g.model.assign(modelSv.data(), modelSv.size());
         } else if (name == "node_gpu_suspended") {
             g.suspended = (val > 0.5) ? 1 : 0;
         } else if (name == "node_gpu_utilization_ratio") {
@@ -474,6 +524,8 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
         processLine(lineBuf_);
         lineBuf_.clear();
     }
+    lastSlowestMs_ = (curSlowestSec_ >= 0.0) ? curSlowestSec_ * 1000.0 : -1.0;
+    lastSlowestName_ = curSlowestName_;
 
     const double dtSec = (prevTimeSec_ > 0.0 && nowSec > prevTimeSec_)
                              ? std::max(0.05, nowSec - prevTimeSec_)
@@ -553,18 +605,12 @@ void HaProtocol::onDisconnected() {
     authenticated_ = false;
 }
 
-static bool applyHaEntity(const cJSON *stateObj,
-                          const std::unordered_set<std::string> &watched,
-                          Snapshot &states) {
-    if (!cJSON_IsObject(stateObj)) return false;
-    const cJSON *entItem = cJSON_GetObjectItemCaseSensitive(stateObj, "entity_id");
-    if (!cJSON_IsString(entItem) || !entItem->valuestring) return false;
-    const std::string entityId = entItem->valuestring;
-    if (!watched.empty() && watched.find(entityId) == watched.end()) return false;
-
+static bool applyHaStateAndAttrs(const std::string &entityId,
+                                 const cJSON *st,
+                                 const cJSON *attrs,
+                                 Snapshot &states) {
     bool changed = false;
     const std::string baseKey = "ha." + entityId;
-    const cJSON *st = cJSON_GetObjectItemCaseSensitive(stateObj, "state");
     if (cJSON_IsString(st) && st->valuestring) {
         changed |= states.setIfChanged(baseKey, SnapshotValue::fromString(st->valuestring));
     } else if (cJSON_IsNumber(st)) {
@@ -573,7 +619,6 @@ static bool applyHaEntity(const cJSON *stateObj,
         changed |= states.setIfChanged(baseKey, SnapshotValue::fromBool(cJSON_IsTrue(st)));
     }
 
-    const cJSON *attrs = cJSON_GetObjectItemCaseSensitive(stateObj, "attributes");
     if (cJSON_IsObject(attrs)) {
         for (const cJSON *a = attrs->child; a != nullptr; a = a->next) {
             if (!a->string) continue;
@@ -588,6 +633,21 @@ static bool applyHaEntity(const cJSON *stateObj,
         }
     }
     return changed;
+}
+
+static bool applyHaEntity(const cJSON *stateObj,
+                          const std::unordered_set<std::string> &watched,
+                          Snapshot &states) {
+    if (!cJSON_IsObject(stateObj)) return false;
+    const cJSON *entItem = cJSON_GetObjectItemCaseSensitive(stateObj, "entity_id");
+    if (!cJSON_IsString(entItem) || !entItem->valuestring) return false;
+    const std::string entityId = entItem->valuestring;
+    if (!watched.empty() && watched.find(entityId) == watched.end()) return false;
+
+    return applyHaStateAndAttrs(entityId,
+                                cJSON_GetObjectItemCaseSensitive(stateObj, "state"),
+                                cJSON_GetObjectItemCaseSensitive(stateObj, "attributes"),
+                                states);
 }
 
 bool HaProtocol::onTextMessage(const std::string &msg, std::vector<std::string> &outMessages) {
@@ -608,6 +668,20 @@ bool HaProtocol::onTextMessage(const std::string &msg, std::vector<std::string> 
         cJSON_Delete(root);
     };
 
+    auto sendLegacyGetStatesAndSubscribe = [&]() {
+        getStatesId_ = nextId_++;
+        cJSON *gs = cJSON_CreateObject();
+        cJSON_AddNumberToObject(gs, "id", getStatesId_);
+        cJSON_AddStringToObject(gs, "type", "get_states");
+        emitJson(gs);
+
+        cJSON *sub = cJSON_CreateObject();
+        cJSON_AddNumberToObject(sub, "id", nextId_++);
+        cJSON_AddStringToObject(sub, "type", "subscribe_events");
+        cJSON_AddStringToObject(sub, "event_type", "state_changed");
+        emitJson(sub);
+    };
+
     if (type == "auth_required") {
         cJSON *auth = cJSON_CreateObject();
         cJSON_AddStringToObject(auth, "type", "auth");
@@ -620,18 +694,25 @@ bool HaProtocol::onTextMessage(const std::string &msg, std::vector<std::string> 
     if (type == "auth_ok") {
         authenticated_ = true;
         connected_ = true;
+        getStatesId_ = -1;
+        subEntitiesId_ = -1;
 
-        getStatesId_ = nextId_++;
-        cJSON *gs = cJSON_CreateObject();
-        cJSON_AddNumberToObject(gs, "id", getStatesId_);
-        cJSON_AddStringToObject(gs, "type", "get_states");
-        emitJson(gs);
-
-        cJSON *sub = cJSON_CreateObject();
-        cJSON_AddNumberToObject(sub, "id", nextId_++);
-        cJSON_AddStringToObject(sub, "type", "subscribe_events");
-        cJSON_AddStringToObject(sub, "event_type", "state_changed");
-        emitJson(sub);
+        if (!watched_.empty()) {
+            // Use subscribe_entities filtered strictly to watched_ (~1-2 KB initial snapshot
+            // instead of a 500 KB - 2 MB full get_states dump + house-wide event firehose).
+            subEntitiesId_ = nextId_++;
+            cJSON *sub = cJSON_CreateObject();
+            cJSON_AddNumberToObject(sub, "id", subEntitiesId_);
+            cJSON_AddStringToObject(sub, "type", "subscribe_entities");
+            cJSON *arr = cJSON_CreateArray();
+            for (const auto &ent : watched_) {
+                cJSON_AddItemToArray(arr, cJSON_CreateString(ent.c_str()));
+            }
+            cJSON_AddItemToObject(sub, "entity_ids", arr);
+            emitJson(sub);
+        } else {
+            sendLegacyGetStatesAndSubscribe();
+        }
 
         cJSON_Delete(obj);
         return true;
@@ -649,7 +730,15 @@ bool HaProtocol::onTextMessage(const std::string &msg, std::vector<std::string> 
     if (type == "result") {
         const cJSON *idItem = cJSON_GetObjectItemCaseSensitive(obj, "id");
         const cJSON *okItem = cJSON_GetObjectItemCaseSensitive(obj, "success");
-        if (cJSON_IsNumber(idItem) && static_cast<int>(idItem->valuedouble) == getStatesId_ && cJSON_IsTrue(okItem)) {
+        const int respId = cJSON_IsNumber(idItem) ? static_cast<int>(idItem->valuedouble) : -1;
+        if (respId == subEntitiesId_ && !cJSON_IsTrue(okItem)) {
+            // Fallback for very old Home Assistant (< 2022.4) without subscribe_entities
+            subEntitiesId_ = -1;
+            sendLegacyGetStatesAndSubscribe();
+            cJSON_Delete(obj);
+            return false;
+        }
+        if (respId == getStatesId_ && cJSON_IsTrue(okItem)) {
             bool changed = false;
             const cJSON *res = cJSON_GetObjectItemCaseSensitive(obj, "result");
             if (cJSON_IsArray(res)) {
@@ -666,7 +755,43 @@ bool HaProtocol::onTextMessage(const std::string &msg, std::vector<std::string> 
     }
 
     if (type == "event") {
+        const cJSON *idItem = cJSON_GetObjectItemCaseSensitive(obj, "id");
+        const int evId = cJSON_IsNumber(idItem) ? static_cast<int>(idItem->valuedouble) : -1;
         const cJSON *ev = cJSON_GetObjectItemCaseSensitive(obj, "event");
+
+        // Compact subscribe_entities payload ("a" = added initial states, "c" = delta changes)
+        if (cJSON_IsObject(ev) && (evId == subEntitiesId_ || !cJSON_HasObjectItem(ev, "event_type"))) {
+            bool changed = false;
+            const cJSON *added = cJSON_GetObjectItemCaseSensitive(ev, "a");
+            if (cJSON_IsObject(added)) {
+                for (const cJSON *ent = added->child; ent != nullptr; ent = ent->next) {
+                    if (!ent->string || !cJSON_IsObject(ent)) continue;
+                    if (!watched_.empty() && watched_.find(ent->string) == watched_.end()) continue;
+                    changed |= applyHaStateAndAttrs(
+                        ent->string,
+                        cJSON_GetObjectItemCaseSensitive(ent, "s"),
+                        cJSON_GetObjectItemCaseSensitive(ent, "a"),
+                        states_);
+                }
+            }
+            const cJSON *changes = cJSON_GetObjectItemCaseSensitive(ev, "c");
+            if (cJSON_IsObject(changes)) {
+                for (const cJSON *ent = changes->child; ent != nullptr; ent = ent->next) {
+                    if (!ent->string || !cJSON_IsObject(ent)) continue;
+                    if (!watched_.empty() && watched_.find(ent->string) == watched_.end()) continue;
+                    const cJSON *plus = cJSON_GetObjectItemCaseSensitive(ent, "+");
+                    const cJSON *src = cJSON_IsObject(plus) ? plus : ent;
+                    changed |= applyHaStateAndAttrs(
+                        ent->string,
+                        cJSON_GetObjectItemCaseSensitive(src, "s"),
+                        cJSON_GetObjectItemCaseSensitive(src, "a"),
+                        states_);
+                }
+            }
+            cJSON_Delete(obj);
+            return changed;
+        }
+
         const cJSON *evType = ev ? cJSON_GetObjectItemCaseSensitive(ev, "event_type") : nullptr;
         if (cJSON_IsString(evType) && evType->valuestring &&
             std::string(evType->valuestring) == "state_changed") {

@@ -3,6 +3,7 @@
 #include "yad/types.hpp"
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -19,12 +20,22 @@ public:
     void feed(const char *data, size_t len);
     void endPoll(double nowSec, Snapshot &out, bool alsoWriteUnprefixed = false);
 
+    // Host-side timing from node_scrape_collector_duration_seconds of the last completed poll.
+    // Collectors run in parallel on the host, so the slowest one ~= server wall time. -1 if absent.
+    double serverSlowestMs() const { return lastSlowestMs_; }
+    const std::string &serverSlowestCollector() const { return lastSlowestName_; }
+
 private:
-    void processLine(const std::string &line);
+    void processLine(std::string_view line);
     void writeMetrics(const std::string &pfx, double cpuPct, double dtSec, Snapshot &out) const;
 
     std::string prefix_;
     std::string lineBuf_;
+
+    double curSlowestSec_ = -1.0;
+    std::string curSlowestName_;
+    double lastSlowestMs_ = -1.0;
+    std::string lastSlowestName_;
 
     double cpuTotalSum_ = 0.0;
     double cpuIdleSum_ = 0.0;
@@ -136,6 +147,7 @@ private:
     bool authFailed_ = false;
     int nextId_ = 1;
     int getStatesId_ = -1;
+    int subEntitiesId_ = -1;
     std::string lastError_;
     Snapshot states_;
 };

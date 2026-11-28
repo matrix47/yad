@@ -61,4 +61,12 @@ menu "YAD JC3248W535C Configuration"
         help
             LEDC PWM duty cycle percentage for GPIO1 backlight.
 
+    config YAD_STRIP_LINES
+        int "Render Strip Height in Portrait Mode (0 = full PSRAM framebuffer)"
+        range 0 480
+        default 24
+        help
+            24 lines at 320px width (15,360 B) allocates in 1-cycle internal SRAM for fast L1-cached rasterization.
+            0 renders into a full 320x480 PSRAM framebuffer.
+
 endmenu

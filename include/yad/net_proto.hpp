@@ -31,33 +31,41 @@ public:
 
     void reset();
     State feed(const char *data, size_t len, const std::function<void(const char *, size_t)> &onBodyChunk);
-    void finishEof();
+    void finishEof(const std::function<void(const char *, size_t)> &onBodyChunk = {});
 
     State state() const { return state_; }
     int statusCode() const { return statusCode_; }
+    size_t wireBytesReceived() const { return wireBytes_; }
+    bool canKeepAlive() const {
+        return state_ == State::Done && bodyMode_ != BodyMode::UntilEof && !connectionClose_ && buf_.empty();
+    }
 
 private:
     enum class BodyMode { Unknown, ContentLength, Chunked, UntilEof };
     struct GzipCtx;
 
     void emitBody(const char *data, size_t len, const std::function<void(const char *, size_t)> &onBodyChunk);
+    void finishBody(const std::function<void(const char *, size_t)> &onBodyChunk);
 
     State state_ = State::Headers;
     BodyMode bodyMode_ = BodyMode::Unknown;
     int statusCode_ = 0;
     size_t contentLength_ = 0;
     size_t bodyReceived_ = 0;
+    size_t wireBytes_ = 0;
     bool gzipEncoded_ = false;
+    bool connectionClose_ = false;
     GzipCtx *gzipCtx_ = nullptr;
     std::string buf_;
+    std::string gzRawBuf_;
 
     // Chunked decoder state
-    enum class ChunkState { SizeLine, Data, CrLfAfterData };
+    enum class ChunkState { SizeLine, Data, CrLfAfterData, Trailer };
     ChunkState chunkState_ = ChunkState::SizeLine;
     size_t chunkRemaining_ = 0;
 };
 
-std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip = false);
+std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip = false, bool keepAlive = true);
 
 // Pure C++ RFC 6455 WebSocket client framer (upgrade handshake + masked TX + RX frames).
 class WebSocketFramer {

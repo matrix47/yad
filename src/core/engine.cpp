@@ -7,12 +7,13 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
 #include <numeric>
 
 namespace yad {
 
-YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat format)
-    : platform_(platform), view_(width, height, format) {
+YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat format, int stripHeight)
+    : platform_(platform), view_(width, height, format, stripHeight) {
     localSys_ = platform_.createLocalSysProvider();
 }
 
@@ -20,11 +21,16 @@ YadEngine::~YadEngine() {
     if (haStream_) haStream_->close();
     for (auto &ex : exporters_) {
         if (ex->stream) ex->stream->close();
+        if (ex->keepAliveStream) ex->keepAliveStream->close();
     }
 }
 
 void YadEngine::resize(int width, int height) {
     view_.resize(width, height);
+}
+
+void YadEngine::setStripHeight(int stripHeight) {
+    view_.setStripHeight(stripHeight);
 }
 
 void YadEngine::setPixelFormat(PixelFormat format) {
@@ -33,17 +39,17 @@ void YadEngine::setPixelFormat(PixelFormat format) {
 
 void YadEngine::nextPage() {
     view_.nextPage();
-    updateExporterUsageForCurrentPage();
+    updateExporterUsageForCurrentPage(platform_.nowMs());
 }
 
 void YadEngine::prevPage() {
     view_.prevPage();
-    updateExporterUsageForCurrentPage();
+    updateExporterUsageForCurrentPage(platform_.nowMs());
 }
 
 void YadEngine::setPage(int idx) {
     view_.setPage(idx);
-    updateExporterUsageForCurrentPage();
+    updateExporterUsageForCurrentPage(platform_.nowMs());
 }
 
 bool YadEngine::hasPageSwitcher() const {
@@ -87,11 +93,15 @@ uint64_t YadEngine::advanceAlignedWallMs(uint64_t nextRenderWallMs, uint64_t now
     return nextRenderWallMs;
 }
 
-bool YadEngine::loadConfigFromJson(const std::string &jsonText, std::string *error) {
+bool YadEngine::loadConfigFromJson(const char *jsonData, size_t jsonLen, std::string *error) {
     DashboardConfig cfg;
-    if (!DashboardConfig::loadFromJson(jsonText, cfg, error)) return false;
-    setConfig(cfg);
+    if (!DashboardConfig::loadFromJson(jsonData, jsonLen, cfg, error)) return false;
+    setConfig(std::move(cfg));
     return true;
+}
+
+bool YadEngine::loadConfigFromJson(const std::string &jsonText, std::string *error) {
+    return loadConfigFromJson(jsonText.data(), jsonText.size(), error);
 }
 
 bool YadEngine::loadConfigFromFile(const std::string &path, std::string *error) {
@@ -103,9 +113,9 @@ bool YadEngine::loadConfigFromFile(const std::string &path, std::string *error) 
     return loadConfigFromJson(txt, error);
 }
 
-void YadEngine::setConfig(const DashboardConfig &config) {
-    config_ = config;
-    view_.setConfig(config_);
+void YadEngine::setConfig(DashboardConfig config) {
+    config_ = std::move(config);
+    view_.setConfigRef(&config_);
     setupExporters();
     setupHa();
     hasLocalSample_ = false;
@@ -228,6 +238,7 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
 void YadEngine::setupExporters() {
     for (auto &ex : exporters_) {
         if (ex->stream) ex->stream->close();
+        if (ex->keepAliveStream) ex->keepAliveStream->close();
     }
     exporters_.clear();
 
@@ -252,21 +263,18 @@ void YadEngine::setupExporters() {
         job->useFiltered = t.collectFilter;
         const std::string pfx = (t.name.empty() || t.name == "default") ? std::string() : (t.name + ".");
         job->parser.setPrefix(pfx);
-        const int interval = getIntervalMs();
-        job->needed = true;
-        job->framesUntilFetch = std::max(1, (t.pollMs + interval / 2) / interval);
-        job->nextRetryMs = 0;
         exporters_.push_back(std::move(job));
     }
-    updateExporterUsageForCurrentPage();
+    updateExporterUsageForCurrentPage(platform_.nowMs());
 }
 
-void YadEngine::updateExporterUsageForCurrentPage() {
+void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
     if (config_.pages.empty()) return;
     const int idx = std::clamp(view_.currentPage(), 0, static_cast<int>(config_.pages.size()) - 1);
     const PageConfig &page = config_.pages[idx];
-    const int interval = getIntervalMs();
 
+    pageFrameSeq_ = 0;
+    int slot = 0;
     for (size_t i = 0; i < exporters_.size(); ++i) {
         ExporterJob &ex = *exporters_[i];
         const bool isDefaultFallback = (!localSys_ && i == 0);
@@ -280,13 +288,62 @@ void YadEngine::updateExporterUsageForCurrentPage() {
             }
             if (used) break;
         }
-        if (used && !ex.usedOnCurrentPage) {
-            ex.needed = true;
-            ex.framesUntilFetch = std::max(1, (ex.target.pollMs + interval / 2) / interval);
-            ex.nextRetryMs = 0;
+        if (used) {
+            ex.activeSlot = slot++;
+            if (!ex.usedOnCurrentPage && !ex.active) {
+                ex.scheduled = true;
+                ex.scheduledAtMs = nowMs;
+            }
+        } else {
+            ex.scheduled = false;
+            ex.hasPendingResult = false;  // drop stale staged data from the page we left
+            if (ex.active) {
+                if (ex.stream) {
+                    ex.stream->close();
+                    ex.stream.reset();
+                }
+                ex.active = false;
+                ex.reusedKeepAlive = false;
+            }
+            if (ex.keepAliveStream) {
+                ex.keepAliveStream->close();
+                ex.keepAliveStream.reset();
+                ex.keepAliveUrl.clear();
+            }
         }
         ex.usedOnCurrentPage = used;
     }
+}
+
+std::vector<YadEngine::ExporterDiag> YadEngine::exporterDiagnostics() const {
+    std::vector<ExporterDiag> out;
+    out.reserve(exporters_.size());
+    for (const auto &exPtr : exporters_) {
+        const ExporterJob &ex = *exPtr;
+        ExporterDiag d;
+        d.name = ex.target.name;
+        d.activeOnPage = ex.usedOnCurrentPage;
+        d.lastDurationMs = ex.lastDurationMs;
+        d.maxDurationMs = ex.maxDurationMs;
+        d.lastParseMs = ex.lastParseMs;
+        d.lastBytes = ex.lastBytes;
+        d.pollCount = ex.pollCount;
+        d.failCount = ex.failCount;
+        d.lastCompleteMs = ex.lastCompleteMs;
+        d.lastError = ex.lastError;
+        d.lastConnectMs = ex.lastConnectMs;
+        d.lastTtfbMs = ex.lastTtfbMs;
+        d.lastBodyMs = ex.lastBodyMs;
+        d.serverMs = ex.lastServerMs;
+        d.slowCollector = ex.lastSlowCollector;
+        d.reusedKeepAlive = ex.lastReused;
+        d.filtered = ex.useFiltered;
+        d.kaAbortCount = ex.kaAbortCount;
+        d.slowPollCount = ex.slowPollCount;
+        d.lastSlowPoll = ex.lastSlowPoll;
+        out.push_back(std::move(d));
+    }
+    return out;
 }
 
 std::string YadEngine::resolveHaToken(const HomeAssistantConfig &ha) const {
@@ -358,21 +415,110 @@ void YadEngine::setupHa() {
     }
 
     haEnabled_ = true;
+    haInitialDelay_ = !exporters_.empty();
     haReconnectDelayMs_ = 2000;
     haNextReconnectMs_ = 0;
     haStatus_ = "connecting...";
 }
 
 void YadEngine::stepExporters(uint64_t nowMs) {
+    auto finalizePollIfDone = [&](size_t idx, ExporterJob &ex, const std::vector<std::string> &urls) -> bool {
+        if (ex.stream || ex.urlIndex < urls.size()) return false;
+        const uint64_t doneMs = platform_.nowMs();
+        ex.active = false;
+        const uint32_t durMs = (doneMs >= ex.lastStartMs)
+                                   ? static_cast<uint32_t>(doneMs - ex.lastStartMs)
+                                   : 0u;
+        ex.lastDurationMs = durMs;
+        ex.lastParseMs = ex.curParseMs;
+        ex.lastBytes = ex.http.wireBytesReceived() > 0 ? ex.http.wireBytesReceived() : ex.curBytes;
+        ex.lastCompleteMs = doneMs;
+        ex.lastReused = (ex.connStartMs == 0);
+        ex.lastConnectMs = (ex.connStartMs > 0 && ex.connOpenMs >= ex.connStartMs)
+                               ? static_cast<uint32_t>(ex.connOpenMs - ex.connStartMs) : 0u;
+        ex.lastTtfbMs = (ex.reqSentMs > 0 && ex.firstByteMs >= ex.reqSentMs)
+                            ? static_cast<uint32_t>(ex.firstByteMs - ex.reqSentMs) : 0u;
+        ex.lastBodyMs = (ex.firstByteMs > 0 && doneMs >= ex.firstByteMs)
+                            ? static_cast<uint32_t>(doneMs - ex.firstByteMs) : 0u;
+        if (ex.anySuccess) {
+            ex.lastError.clear();
+            if (durMs > ex.maxDurationMs) ex.maxDurationMs = durMs;
+            if (!ex.hasWarmedDelta) {
+                // First baseline sample: commit static metrics & counter baseline immediately,
+                // and chain one quick +350 ms delta poll so Frame #2 has live CPU% and Net rates!
+                const bool defaultFallback = (!localSys_ && idx == 0);
+                ex.parser.endPoll(doneMs / 1000.0, snapshot_, defaultFallback);
+                ex.hasWarmedDelta = true;
+                ++ex.pollCount;
+                ex.scheduled = true;
+                ex.scheduledAtMs = doneMs + uint64_t{350};
+            } else {
+                // Pipelined: parse into a private staged snapshot (rates use the real completion
+                // timestamp), then immediately queue the next fetch. beginFrame() publishes the newest
+                // staged result on every 2 s step frame, so network latency never has to fit the frame window.
+                const bool defaultFallback = (!localSys_ && idx == 0);
+                ex.staged.clear();
+                ex.parser.endPoll(doneMs / 1000.0, ex.staged, defaultFallback);
+                ex.hasPendingResult = true;
+                ex.pendingResultMs = doneMs;
+                if (ex.usedOnCurrentPage) {
+                    const int refreshMs = getIntervalMs();
+                    const uint64_t pollMs = static_cast<uint64_t>(std::max(refreshMs, ex.target.pollMs));
+                    const uint64_t period = (pollMs * 4) / 5;  // 1600 ms for 2 s cards: >=1 fresh result per window
+                    ex.scheduled = true;
+                    ex.scheduledAtMs = std::max(ex.lastStartMs + period, doneMs + uint64_t{20});
+                }
+            }
+            const double srvMs = ex.parser.serverSlowestMs();
+            ex.lastServerMs = (srvMs >= 0.0) ? static_cast<int32_t>(srvMs + 0.5) : -1;
+            ex.lastSlowCollector = ex.parser.serverSlowestCollector();
+        }
+        // Keep the breakdown of slow polls: a fast follow-up poll overwrites the "last" numbers before
+        // the next frame, so without this the poll that actually missed a window is never visible.
+        constexpr uint32_t kSlowPollMs = 700;
+        if (durMs >= kSlowPollMs) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "total=%u conn=%u%s ttfb=%u srv=%d body=%u ms %uB %s%s",
+                          static_cast<unsigned>(durMs), static_cast<unsigned>(ex.lastConnectMs),
+                          ex.lastReused ? "(ka)" : "", static_cast<unsigned>(ex.lastTtfbMs),
+                          static_cast<int>(ex.anySuccess ? ex.lastServerMs : -1),
+                          static_cast<unsigned>(ex.lastBodyMs), static_cast<unsigned>(ex.lastBytes),
+                          ex.anySuccess ? "ok" : "FAIL ", ex.anySuccess ? "" : ex.lastError.c_str());
+            ex.lastSlowPoll = buf;
+            ++ex.slowPollCount;
+        }
+        if (!ex.anySuccess) {
+            ++ex.failCount;
+            // Retry once before the upcoming step frame if still used on page
+            if (ex.usedOnCurrentPage) {
+                ex.scheduled = true;
+                ex.scheduledAtMs = doneMs + uint64_t{500};
+            }
+        }
+        return true;
+    };
+
+    int activeCount = 0;
+    for (const auto &e : exporters_) {
+        if (e->active) ++activeCount;
+    }
+    // Weak 2.4 GHz links (-75 dBm) collapse with 4 simultaneous response bursts; 2 in flight is clean.
+    constexpr int kMaxConcurrentScrapes = 2;
+
     for (size_t i = 0; i < exporters_.size(); ++i) {
+        const uint64_t iterNowMs = platform_.nowMs();
         ExporterJob &ex = *exporters_[i];
         if (!ex.active) {
-            if (!ex.usedOnCurrentPage) continue;
-            if (!ex.needed) continue;
-            if (nowMs < ex.nextRetryMs) continue;
+            if (!ex.usedOnCurrentPage || !ex.scheduled) continue;
+            if (iterNowMs < ex.scheduledAtMs || activeCount >= kMaxConcurrentScrapes) continue;
+            ex.scheduled = false;
             ex.active = true;
+            ++activeCount;
             ex.anySuccess = false;
             ex.urlIndex = 0;
+            ex.curBytes = 0;
+            ex.curParseMs = 0;
+            ex.lastStartMs = iterNowMs;
             ex.parser.beginPoll();
             ex.stream.reset();
         }
@@ -380,112 +526,189 @@ void YadEngine::stepExporters(uint64_t nowMs) {
         const auto &urls = ex.useFiltered ? ex.filteredUrls : ex.target.urls;
 
         if (!ex.stream) {
-            if (ex.urlIndex >= urls.size()) {
-                ex.active = false;
-                if (ex.anySuccess) {
-                    const bool defaultFallback = (!localSys_ && i == 0);
-                    ex.parser.endPoll(nowMs / 1000.0, snapshot_, defaultFallback);
-                    if (!ex.hasWarmedDelta) {
-                        ex.hasWarmedDelta = true;
-                        ex.needed = true;
-                        ex.nextRetryMs = nowMs + 400;
-                    } else {
-                        ex.needed = false;
-                        ex.nextRetryMs = 0;
-                    }
-                } else {
-                    ex.needed = true;
-                    ex.nextRetryMs = nowMs + 1000;
-                }
+            if (finalizePollIfDone(i, ex, urls)) {
+                --activeCount;
                 continue;
             }
 
-            ex.currentUrl = ParsedUrl::parse(urls[ex.urlIndex], false);
+            const std::string &targetUrl = urls[ex.urlIndex];
+            ex.currentUrl = ParsedUrl::parse(targetUrl, false);
             if (!ex.currentUrl.valid) {
+                ex.lastError = "invalid url";
                 ++ex.urlIndex;
+                if (finalizePollIfDone(i, ex, urls)) --activeCount;
                 continue;
             }
             ex.http.reset();
-#ifdef YAD_HAS_ZLIB
-            ex.txPending = buildHttpGetRequest(ex.currentUrl, true);
-#else
-            ex.txPending = buildHttpGetRequest(ex.currentUrl, false);
-#endif
-            ex.stream = platform_.createStream();
-            if (!ex.stream || !ex.stream->beginConnect(ex.currentUrl.host, ex.currentUrl.port,
-                                                       ex.currentUrl.isTls, ex.target.tlsVerify)) {
-                ex.stream.reset();
-                ++ex.urlIndex;
-                continue;
+            // Always request gzip: shrinks ~50-60 KB Prometheus scrapes down to ~7 KB (5 packets)!
+            ex.txPending = buildHttpGetRequest(ex.currentUrl, true, true);
+            ex.reqSentMs = 0;
+            ex.firstByteMs = 0;
+            const uint64_t timeoutMs = !ex.hasWarmedDelta ? 5500ULL : (ex.currentUrl.isTls ? 5500ULL : 4500ULL);
+            if (ex.keepAliveStream && ex.keepAliveUrl == targetUrl) {
+                ex.stream = std::move(ex.keepAliveStream);
+                ex.reusedKeepAlive = true;
+                ex.connStartMs = 0;
+                ex.connOpenMs = iterNowMs;
+                ex.requestDeadlineMs = iterNowMs + timeoutMs;
+            } else {
+                if (ex.keepAliveStream) {
+                    ex.keepAliveStream->close();
+                    ex.keepAliveStream.reset();
+                }
+                ex.keepAliveUrl.clear();
+                ex.reusedKeepAlive = false;
+                ex.connStartMs = iterNowMs;
+                ex.connOpenMs = 0;
+                ex.stream = platform_.createStream();
+                if (!ex.stream || !ex.stream->beginConnect(ex.currentUrl.host, ex.currentUrl.port,
+                                                           ex.currentUrl.isTls, ex.target.tlsVerify)) {
+                    ex.lastError = ex.stream ? ex.stream->lastError() : "stream alloc";
+                    ex.stream.reset();
+                    ++ex.urlIndex;
+                    if (finalizePollIfDone(i, ex, urls)) --activeCount;
+                    continue;
+                }
+                ex.requestDeadlineMs = iterNowMs + timeoutMs;
             }
-            ex.requestDeadlineMs = nowMs + 8000ULL;
         }
 
-        if (ex.requestDeadlineMs > 0 && nowMs >= ex.requestDeadlineMs) {
+        if (ex.requestDeadlineMs > 0 && iterNowMs >= ex.requestDeadlineMs) {
+            const char *stage = (ex.stream->state() != ITcpTlsStream::State::Open)
+                                    ? "deadline(connect)"
+                                    : (ex.http.state() == HttpResponseParser::State::Headers
+                                           ? "deadline(headers)"
+                                           : "deadline(body)");
+            ex.lastError = stage + (ex.stream->lastError().empty() ? std::string() : ("/" + ex.stream->lastError()));
+            ex.stream->close();
             ex.stream.reset();
+            ex.reusedKeepAlive = false;
             ++ex.urlIndex;
+            if (finalizePollIfDone(i, ex, urls)) --activeCount;
             continue;
         }
 
         const auto st = ex.stream->pollConnect();
         if (st == ITcpTlsStream::State::Error || st == ITcpTlsStream::State::Idle) {
+            ex.lastError = ex.stream->lastError().empty() ? "connect failed" : ex.stream->lastError();
+            ex.stream->close();
             ex.stream.reset();
+            if (ex.reusedKeepAlive) {
+                ex.reusedKeepAlive = false;
+                continue;
+            }
             ++ex.urlIndex;
+            if (finalizePollIfDone(i, ex, urls)) --activeCount;
             continue;
         }
         if (st != ITcpTlsStream::State::Open) {
             continue;
         }
+        if (ex.connOpenMs == 0) ex.connOpenMs = platform_.nowMs();
 
         if (!ex.txPending.empty()) {
             const int nw = ex.stream->write(reinterpret_cast<const uint8_t *>(ex.txPending.data()), ex.txPending.size());
             if (nw < 0) {
+                ex.lastError = "write failed";
+                ex.stream->close();
                 ex.stream.reset();
+                if (ex.reusedKeepAlive) {
+                    ex.reusedKeepAlive = false;
+                    continue;
+                }
                 ++ex.urlIndex;
+                if (finalizePollIfDone(i, ex, urls)) --activeCount;
                 continue;
             }
             if (nw > 0) ex.txPending.erase(0, static_cast<size_t>(nw));
         }
+        if (ex.txPending.empty() && ex.reqSentMs == 0) ex.reqSentMs = platform_.nowMs();
 
         if (ex.txPending.empty()) {
-            char buf[2048];
-            for (int iter = 0; iter < 8; ++iter) {
+            char buf[4096];
+            for (int iter = 0; iter < 16; ++iter) {
                 const int nr = ex.stream->read(reinterpret_cast<uint8_t *>(buf), sizeof(buf));
                 if (nr > 0) {
+                    const uint64_t t0 = platform_.nowMs();
+                    if (ex.firstByteMs == 0) ex.firstByteMs = t0;
                     const auto hState = ex.http.feed(buf, static_cast<size_t>(nr), [&](const char *chunk, size_t len) {
+                        ex.curBytes += len;
                         ex.parser.feed(chunk, len);
                     });
+                    ex.curParseMs += static_cast<uint32_t>(platform_.nowMs() - t0);
                     if (hState == HttpResponseParser::State::Done || hState == HttpResponseParser::State::Error) {
                         const int code = ex.http.statusCode();
                         if (hState == HttpResponseParser::State::Done && code >= 200 && code < 300) {
                             ex.anySuccess = true;
+                        } else {
+                            ex.lastError = (hState == HttpResponseParser::State::Error)
+                                               ? "http/gzip decode error"
+                                               : ("http " + std::to_string(code));
                         }
-                        ex.stream.reset();
+                        if (hState == HttpResponseParser::State::Done && ex.http.canKeepAlive() && ex.usedOnCurrentPage) {
+                            ex.keepAliveUrl = urls[ex.urlIndex];
+                            ex.keepAliveStream = std::move(ex.stream);
+                        } else {
+                            ex.stream->close();
+                            ex.stream.reset();
+                        }
+                        ex.reusedKeepAlive = false;
                         if (ex.useFiltered && code == 400) {
                             ex.useFiltered = false;
                             ex.parser.beginPoll();
                         } else {
                             ++ex.urlIndex;
                         }
+                        if (finalizePollIfDone(i, ex, urls)) --activeCount;
                         break;
                     }
                 } else if (nr < 0) {
-                    ex.http.finishEof();
+                    if (ex.reusedKeepAlive && ex.curBytes == 0 && ex.http.state() == HttpResponseParser::State::Headers) {
+                        // Server closed idle keep-alive socket; reconnect immediately on same URL!
+                        ex.stream->close();
+                        ex.stream.reset();
+                        ex.reusedKeepAlive = false;
+                        break;
+                    }
+                    const uint64_t t0 = platform_.nowMs();
+                    ex.http.finishEof([&](const char *chunk, size_t len) {
+                        ex.curBytes += len;
+                        ex.parser.feed(chunk, len);
+                    });
+                    ex.curParseMs += static_cast<uint32_t>(platform_.nowMs() - t0);
                     const int code = ex.http.statusCode();
                     if (ex.http.state() == HttpResponseParser::State::Done && code >= 200 && code < 300) {
                         ex.anySuccess = true;
+                    } else {
+                        ex.lastError = "eof(" + std::to_string(ex.http.wireBytesReceived()) + "B)";
                     }
+                    ex.stream->close();
                     ex.stream.reset();
+                    ex.reusedKeepAlive = false;
                     if (ex.useFiltered && code == 400) {
                         ex.useFiltered = false;
                         ex.parser.beginPoll();
                     } else {
                         ++ex.urlIndex;
                     }
+                    if (finalizePollIfDone(i, ex, urls)) --activeCount;
                     break;
                 } else {
                     break;
                 }
+            }
+        }
+
+        // Half-open keep-alive detection. Evaluated only AFTER draining what's already buffered, so a
+        // response that arrived while the main loop was busy rendering is never thrown away. The limit
+        // scales with this host's normal TTFB so a slow-but-alive exporter isn't aborted + re-requested.
+        if (ex.stream && ex.reusedKeepAlive && ex.reqSentMs > 0 && ex.http.wireBytesReceived() == 0) {
+            const uint64_t kaLimitMs = std::max<uint64_t>(1500, uint64_t{ex.lastTtfbMs} * 3);
+            if (platform_.nowMs() >= ex.reqSentMs + kaLimitMs) {
+                ++ex.kaAbortCount;
+                ex.stream->close();
+                ex.stream.reset();
+                ex.reusedKeepAlive = false;
             }
         }
     }
@@ -493,6 +716,13 @@ void YadEngine::stepExporters(uint64_t nowMs) {
 
 void YadEngine::stepHa(uint64_t nowMs) {
     if (!haEnabled_ || haProto_.authFailed()) return;
+
+    if (haInitialDelay_) {
+        haInitialDelay_ = false;
+        // Let initial cold DNS/ARP + exporter warmup finish before starting TLS 1.3 handshake!
+        haNextReconnectMs_ = nowMs + 3000ULL;
+        return;
+    }
 
     auto scheduleReconnect = [&](const std::string &err) {
         if (haStream_) {
@@ -595,14 +825,23 @@ void YadEngine::stepHa(uint64_t nowMs) {
     }
 }
 
-void YadEngine::step() {
-    const uint64_t nowMs = platform_.nowMs();
+bool YadEngine::hasActiveWork() const {
+    const uint64_t now = platform_.nowMs();
+    for (const auto &exPtr : exporters_) {
+        if (exPtr->active) return true;
+        if (exPtr->usedOnCurrentPage && exPtr->scheduled && now >= exPtr->scheduledAtMs) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void YadEngine::step(uint64_t nowMs) {
     stepHa(nowMs);
     stepExporters(nowMs);
 }
 
-const Framebuffer &YadEngine::getFrame(bool sampleSensors, std::time_t nowWallSec) {
-    const uint64_t nowMs = platform_.nowMs();
+void YadEngine::beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSensors) {
     if (sampleSensors || !hasLocalSample_) {
         if (localSys_) {
             localSys_->sample(snapshot_);
@@ -610,24 +849,49 @@ const Framebuffer &YadEngine::getFrame(bool sampleSensors, std::time_t nowWallSe
             snapshot_.set("_seq", static_cast<double>(localSeq_));
             hasLocalSample_ = true;
         }
-        const int interval = getIntervalMs();
-        for (auto &exPtr : exporters_) {
-            ExporterJob &ex = *exPtr;
+    }
+
+    if (sampleSensors) {
+        ++pageFrameSeq_;
+        const int refreshMs = getIntervalMs();
+        for (size_t i = 0; i < exporters_.size(); ++i) {
+            ExporterJob &ex = *exporters_[i];
             if (!ex.usedOnCurrentPage) continue;
-            const int periodFrames = std::max(1, (ex.target.pollMs + interval / 2) / interval);
-            if (ex.framesUntilFetch <= 1) {
-                ex.needed = true;
-                ex.framesUntilFetch = periodFrames;
-            } else {
-                --ex.framesUntilFetch;
+
+            const uint64_t pollMs = static_cast<uint64_t>(std::max(refreshMs, ex.target.pollMs));
+            const uint64_t stepFrames = std::max<uint64_t>(1, (pollMs + refreshMs / 2) / refreshMs);
+            // Synchronized page-wide step frame: all 2s cards on the page commit together on even frames!
+            const bool isStepFrame = (pageFrameSeq_ <= 2) || ((pageFrameSeq_ % stepFrames) == 0);
+            if (!isStepFrame) continue;
+
+            if (ex.hasPendingResult) {
+                for (const auto &kv : ex.staged.entries()) {
+                    snapshot_.setIfChanged(kv.first, kv.second);
+                }
+                ex.hasPendingResult = false;
+                ++ex.pollCount;
+            }
+            if (!ex.active && !ex.scheduled) {
+                // Safety net: (re)start the fetch pipeline if it went idle (e.g. after a page switch).
+                ex.scheduled = true;
+                ex.scheduledAtMs = nowMs + uint64_t{60} + static_cast<uint64_t>(ex.activeSlot * 30);
             }
         }
     }
 
     haProto_.mergeIntoSnapshot(snapshot_);
     const std::time_t wallSec = (nowWallSec != 0) ? nowWallSec : platform_.nowWallSec();
-    view_.render(snapshot_, nowMs, wallSec);
+    view_.prepareFrame(snapshot_, nowMs, wallSec);
+}
+
+const Framebuffer &YadEngine::renderStrip(int y, int lineCount) {
+    view_.renderStrip(snapshot_, y, lineCount);
     return view_.framebuffer();
+}
+
+const Framebuffer &YadEngine::getFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSensors) {
+    beginFrame(nowMs, nowWallSec, sampleSensors);
+    return renderStrip(0, view_.stripHeight());
 }
 
 }  // namespace yad
