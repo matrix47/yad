@@ -63,6 +63,8 @@ public:
     void fillCircle(float cx, float cy, float radius, Color c);
     void drawNinePatch(const Rect &r, const NinePatchAsset &np);
     void drawIcon(int x, int y, const IconAsset &icon, Color tint);
+    // Opaque copy of an RGB565 image (srcStride in pixels) with its top-left at (x, y), clipped.
+    void blit565(int x, int y, int w, int h, const uint16_t *src, int srcStride);
 
     int measureText(const BitmapFont &font, const std::string &utf8) const;
     void drawText(const Rect &r,

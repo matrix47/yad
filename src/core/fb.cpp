@@ -270,6 +270,31 @@ void Framebuffer::blendPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint
     blendUnchecked(x, y, r, g, b, a);
 }
 
+void Framebuffer::blit565(int x, int y, int w, int h, const uint16_t *src, int srcStride) {
+    if (!src || w <= 0 || h <= 0 || clip_.empty()) return;
+    const int x0 = std::max(clip_.x, x);
+    const int y0 = std::max(clip_.y, y);
+    const int x1 = std::min(clip_.x + clip_.w, x + w);
+    const int y1 = std::min(clip_.y + clip_.h, y + h);
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int yy = y0; yy < y1; ++yy) {
+        const uint16_t *s = src + static_cast<size_t>(yy - y) * srcStride + (x0 - x);
+        if (format_ == PixelFormat::RGB565) {
+            uint16_t *d = &pixels565_[static_cast<size_t>(yy - stripY_) * width_ + x0];
+            std::copy(s, s + (x1 - x0), d);
+        } else {
+            uint32_t *d = &pixels32_[static_cast<size_t>(yy - stripY_) * width_ + x0];
+            for (int i = 0; i < x1 - x0; ++i) {
+                const uint16_t p = s[i];
+                const uint8_t r = static_cast<uint8_t>(((p >> 11) & 0x1F) * 255 / 31);
+                const uint8_t g = static_cast<uint8_t>(((p >> 5) & 0x3F) * 255 / 63);
+                const uint8_t b = static_cast<uint8_t>((p & 0x1F) * 255 / 31);
+                d[i] = pack32(r, g, b);
+            }
+        }
+    }
+}
+
 void Framebuffer::fillRect(const Rect &r, Color c) {
     if (!c.valid || c.a == 0 || r.empty() || clip_.empty()) return;
     const int x0 = std::max(clip_.x, r.x);

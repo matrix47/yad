@@ -23,13 +23,33 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.2.1
+  espressif/esp_new_jpeg:
+    component_hash: e1e7e6991193c41ed6c9fc386702aa7821433319e7aa9c3147cd3236310cd69c
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32
+    - esp32s2
+    - esp32s3
+    - esp32s31
+    - esp32p4
+    - esp32c2
+    - esp32c3
+    - esp32c5
+    - esp32c6
+    - esp32c61
+    - esp32h4
+    version: 1.0.2
   idf:
     source:
       type: idf
     version: 5.5.0
 direct_dependencies:
 - espressif/esp_lcd_touch_gt911
+- espressif/esp_new_jpeg
 - idf
-manifest_hash: 9218fd9e21691c0f990da6dfa0da0c05261b3fc4b25509045398811f543ef7fe
+manifest_hash: efef31e051122a82b03f3f4c384b44fc0adf6d2c58200ad76bd8d9edc44bd6aa
 target: esp32s3
 version: 2.0.0

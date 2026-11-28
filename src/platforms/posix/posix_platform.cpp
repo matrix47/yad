@@ -1,5 +1,9 @@
 #include "yad/posix_platform.hpp"
 
+#ifdef YAD_HAVE_TURBOJPEG
+#include <turbojpeg.h>
+#endif
+
 #include <chrono>
 #include <cstdlib>
 #include <fcntl.h>
@@ -57,6 +61,46 @@ std::string PosixPlatform::readFileText(const std::string &path) const {
     std::ostringstream ss;
     ss << ifs.rdbuf();
     return ss.str();
+}
+
+bool PosixPlatform::decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {
+#ifdef YAD_HAVE_TURBOJPEG
+    tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
+    if (!tj) {
+        err = "tj3Init failed";
+        return false;
+    }
+    bool ok = false;
+    if (tj3DecompressHeader(tj, data, len) == 0) {
+        const int w = tj3Get(tj, TJPARAM_JPEGWIDTH);
+        const int h = tj3Get(tj, TJPARAM_JPEGHEIGHT);
+        // Smallest libjpeg DCT scaling factor that still covers the target, then bilinear.
+        int nsf = 0;
+        const tjscalingfactor *sfs = tj3GetScalingFactors(&nsf);
+        tjscalingfactor best = {1, 1};
+        int bestW = w, bestH = h;
+        for (int i = 0; i < nsf; ++i) {
+            const int sw = TJSCALED(w, sfs[i]);
+            const int sh = TJSCALED(h, sfs[i]);
+            if (sw >= outW && sh >= outH && sw * sh < bestW * bestH) {
+                best = sfs[i];
+                bestW = sw;
+                bestH = sh;
+            }
+        }
+        tj3SetScalingFactor(tj, best);
+        std::vector<uint8_t> rgb(static_cast<size_t>(bestW) * bestH * 3);
+        if (tj3Decompress8(tj, data, len, rgb.data(), bestW * 3, TJPF_RGB) == 0) {
+            resampleRgb888To565(rgb.data(), bestW, bestH, bestW * 3, out, outW, outH);
+            ok = true;
+        }
+    }
+    if (!ok) err = tj3GetErrorStr(tj);
+    tj3Destroy(tj);
+    return ok;
+#else
+    return IPlatform::decodeJpeg(data, len, outW, outH, out, err);
+#endif
 }
 
 }  // namespace yad

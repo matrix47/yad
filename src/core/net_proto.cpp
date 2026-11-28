@@ -357,7 +357,17 @@ ParsedUrl ParsedUrl::parse(const std::string &raw, bool forWebSocket) {
 }
 
 std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip, bool keepAlive) {
-    std::string req = "GET " + url.path + " HTTP/1.1\r\n";
+    return buildHttpRequest("GET", url, acceptGzip, keepAlive);
+}
+
+std::string buildHttpRequest(const char *method,
+                             const ParsedUrl &url,
+                             bool acceptGzip,
+                             bool keepAlive,
+                             const std::string &extraHeaders,
+                             const std::string &body,
+                             const char *contentType) {
+    std::string req = std::string(method) + " " + url.path + " HTTP/1.1\r\n";
     req += "Host: " + url.host;
     if ((url.isTls && url.port != 443) || (!url.isTls && url.port != 80)) {
         req += ":" + std::to_string(url.port);
@@ -366,7 +376,14 @@ std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip, bool keep
         req += "\r\nAccept-Encoding: gzip";
     }
     req += keepAlive ? "\r\nConnection: keep-alive" : "\r\nConnection: close";
-    req += "\r\nUser-Agent: yad/1.0\r\n\r\n";
+    req += "\r\nUser-Agent: yad/1.0\r\n";
+    req += extraHeaders;
+    if (!body.empty() || std::string(method) == "POST") {
+        if (contentType) req += std::string("Content-Type: ") + contentType + "\r\n";
+        req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    req += "\r\n";
+    req += body;
     return req;
 }
 

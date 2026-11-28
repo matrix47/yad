@@ -110,6 +110,19 @@ public:
     };
     std::vector<ExporterDiag> exporterDiagnostics() const;
 
+    struct PhotoDiag {
+        bool enabled = false;
+        bool activeOnPage = false;
+        uint64_t okCount = 0;
+        uint64_t failCount = 0;
+        size_t lastBytes = 0;
+        uint32_t lastFetchMs = 0;   // search + download
+        uint32_t lastDecodeMs = 0;
+        int srcW = 0, srcH = 0, outW = 0, outH = 0;
+        std::string lastError;
+    };
+    PhotoDiag photoDiagnostics() const;
+
 private:
     struct ExporterJob {
         NodeExporterTarget target;
@@ -162,6 +175,37 @@ private:
         bool hasWarmedDelta = false;
     };
 
+    struct PhotoJob {
+        enum class Phase { Idle, Search, Fetch };
+        Phase phase = Phase::Idle;
+        bool enabled = false;
+        bool activeOnPage = false;
+        ParsedUrl base;
+        std::string apiKeyHeader;
+        std::unique_ptr<ITcpTlsStream> stream;
+        HttpResponseParser http;
+        ParsedUrl reqUrl;
+        std::string tx;
+        std::string body;
+        bool bodyOverflow = false;
+        uint64_t startMs = 0;
+        uint64_t deadlineMs = 0;
+        uint64_t nextAttemptMs = 0;
+        uint64_t shownAtMs = 0;
+        Image565 shown;
+        Image565 pending;
+        bool hasPending = false;
+        std::vector<std::string> candidates;  // asset ids from the last random search, already filtered
+        int consecutiveFails = 0;
+        PhotoDiag diag;
+    };
+
+    void setupPhoto();
+    void updatePhotoUsageForCurrentPage(uint64_t nowMs);
+    void stepPhoto(uint64_t nowMs);
+    void startPhotoRequest(uint64_t nowMs, bool search, const std::string &assetId = {});
+    void photoFailed(uint64_t nowMs, const std::string &err);
+    void onPhotoResponse(uint64_t nowMs);
     void setupExporters();
     void updateExporterUsageForCurrentPage(uint64_t nowMs);
     void setupHa();
@@ -189,6 +233,8 @@ private:
     uint64_t haNextReconnectMs_ = 0;
     uint64_t haNextPingMs_ = 0;
     uint32_t haReconnectDelayMs_ = 2000;
+
+    PhotoJob photo_;
 
     uint64_t localSeq_ = 0;
     uint64_t pageFrameSeq_ = 0;

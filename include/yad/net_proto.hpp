@@ -66,6 +66,15 @@ private:
 };
 
 std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip = false, bool keepAlive = true);
+// Generic request; extraHeaders are zero or more "Name: value\r\n" lines. A non-empty body gets a
+// Content-Length (and Content-Type when given).
+std::string buildHttpRequest(const char *method,
+                             const ParsedUrl &url,
+                             bool acceptGzip,
+                             bool keepAlive,
+                             const std::string &extraHeaders = {},
+                             const std::string &body = {},
+                             const char *contentType = nullptr);
 
 // Pure C++ RFC 6455 WebSocket client framer (upgrade handshake + masked TX + RX frames).
 class WebSocketFramer {
