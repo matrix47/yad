@@ -356,7 +356,25 @@ ParsedUrl ParsedUrl::parse(const std::string &raw, bool forWebSocket) {
     return out;
 }
 
-std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip, bool keepAlive) {
+std::string urlEncodeComponent(const std::string &s) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 3 / 2);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip, bool keepAlive,
+                                const std::string &extraHeaders) {
     std::string req = "GET " + url.path + " HTTP/1.1\r\n";
     req += "Host: " + url.host;
     if ((url.isTls && url.port != 443) || (!url.isTls && url.port != 80)) {
@@ -366,7 +384,9 @@ std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip, bool keep
         req += "\r\nAccept-Encoding: gzip";
     }
     req += keepAlive ? "\r\nConnection: keep-alive" : "\r\nConnection: close";
-    req += "\r\nUser-Agent: yad/1.0\r\n\r\n";
+    req += "\r\nUser-Agent: yad/1.0\r\n";
+    req += extraHeaders;
+    req += "\r\n";
     return req;
 }
 
@@ -616,7 +636,7 @@ void HttpResponseParser::finishEof(const std::function<void(const char *, size_t
 
 // ---------------- WebSocketFramer ----------------
 
-static std::string base64Encode(const uint8_t *data, size_t len) {
+std::string base64Encode(const uint8_t *data, size_t len) {
     static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     out.reserve(((len + 2) / 3) * 4);

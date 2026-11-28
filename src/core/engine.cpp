@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <numeric>
 
@@ -153,10 +154,17 @@ static bool columnTargetsExporter(const ColumnConfig &col,
     return isDefaultFallback || (!hasLocalSys && nameLower == "default");
 }
 
-static std::string buildCollectSuffix(const DashboardConfig &cfg,
-                                      const std::string &exporterName,
-                                      bool isDefaultFallback,
-                                      bool hasLocalSys) {
+namespace {
+struct CollectorNeeds {
+    bool cpu = false, cpuFreq = false, load = false, mem = false, fs = false;
+    bool hwmon = false, net = false, textfile = false, btrfs = false, systemd = false;
+};
+}  // namespace
+
+static CollectorNeeds computeCollectorNeeds(const DashboardConfig &cfg,
+                                            const std::string &exporterName,
+                                            bool isDefaultFallback,
+                                            bool hasLocalSys) {
     bool needCpu = false;
     bool needCpuFreq = false;
     bool needLoad = false;
@@ -213,6 +221,25 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
         needCpu = needMem = needHwmon = needNet = needTextfile = true;
     }
 
+    CollectorNeeds n;
+    n.cpu = needCpu;
+    n.cpuFreq = needCpuFreq;
+    n.load = needLoad;
+    n.mem = needMem;
+    n.fs = needFs;
+    n.hwmon = needHwmon;
+    n.net = needNet;
+    n.textfile = needTextfile;
+    n.btrfs = needBtrfs;
+    n.systemd = needSystemd;
+    return n;
+}
+
+// ?collect[]=... for a direct node_exporter scrape.
+static std::string buildCollectSuffix(const CollectorNeeds &n) {
+    const bool needCpu = n.cpu, needCpuFreq = n.cpuFreq, needLoad = n.load, needMem = n.mem, needFs = n.fs;
+    const bool needHwmon = n.hwmon, needNet = n.net, needTextfile = n.textfile, needBtrfs = n.btrfs;
+    const bool needSystemd = n.systemd;
     std::string qs = "?";
     auto add = [&](const char *name) {
         if (qs.size() > 1) qs += "&";
@@ -235,6 +262,82 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
     return qs;
 }
 
+// /federate?match[]=... selecting only the series NodeExporterParser actually reads, so Prometheus
+// returns a few KB instead of whole collectors. Series names mirror NodeExporterParser::processLine.
+static std::string buildFederatePath(const CollectorNeeds &n, const std::string &job, const std::string &instance) {
+    std::vector<std::string> names;
+    if (n.cpu) names.push_back("node_cpu_seconds_total");
+    if (n.cpuFreq) names.push_back("node_cpu_scaling_frequency_hertz");
+    if (n.load) names.push_back("node_load1");
+    if (n.mem) names.push_back("node_memory_(MemTotal|MemAvailable|SwapTotal|SwapFree)_bytes");
+    if (n.hwmon) {
+        names.push_back("node_hwmon_chip_names");
+        names.push_back("node_hwmon_temp_celsius");
+        names.push_back("node_hwmon_in_lcrit_alarm_volts");
+        names.push_back("node_thermal_zone_temp");
+    }
+    if (n.net) names.push_back("node_network_(up|receive_bytes_total|transmit_bytes_total)");
+    if (n.textfile) names.push_back("node_gpu_.+");
+    if (n.btrfs) names.push_back("node_btrfs_device_errors_total");
+
+    std::string base;
+    if (!job.empty()) base += "job=\"" + job + "\",";
+    base += "instance=\"" + instance + "\"";
+
+    std::string path = "/federate?";
+    auto addMatch = [&](const std::string &sel) {
+        if (path.back() != '?') path += "&";
+        path += "match%5B%5D=" + urlEncodeComponent(sel);
+    };
+    if (!names.empty()) {
+        std::string re;
+        for (const auto &nm : names) {
+            if (!re.empty()) re += "|";
+            re += nm;
+        }
+        addMatch("{" + base + ",__name__=~\"" + re + "\"}");
+    }
+    if (n.fs) addMatch("{" + base + ",__name__=~\"node_filesystem_(size|avail)_bytes\",mountpoint=\"/\"}");
+    if (n.systemd) addMatch("{" + base + ",__name__=\"node_systemd_units\",state=\"failed\"}");
+    return path;
+}
+
+// Default Prometheus `instance` label: host of the first URL up to the first '.', which matches
+// the common relabel `([^.]+)\..*:9100 -> instance`. IP literals are kept whole.
+static std::string defaultPromInstance(const NodeExporterTarget &t) {
+    if (t.urls.empty()) return t.name;
+    const ParsedUrl pu = ParsedUrl::parse(t.urls.front(), false);
+    if (!pu.valid) return t.name;
+    const std::string &h = pu.host;
+    const bool isIp = !h.empty() && (std::isdigit(static_cast<unsigned char>(h[0])) || h.find(':') != std::string::npos);
+    if (isIp) return h + ":" + std::to_string(pu.port);
+    const size_t dot = h.find('.');
+    return dot == std::string::npos ? h : h.substr(0, dot);
+}
+
+std::string YadEngine::resolvePromAuthHeader(const PrometheusConfig &pc) const {
+    if (pc.username.empty()) return {};
+    auto trimCopy = [](std::string s) {
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        size_t a = 0;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t')) ++a;
+        return s.substr(a);
+    };
+    std::string pw = pc.password;
+    if (pw.empty() && !pc.passwordEnv.empty()) pw = trimCopy(platform_.resolveEnv(pc.passwordEnv));
+    if (pw.empty() && !pc.passwordFile.empty()) {
+        std::string path = pc.passwordFile;
+        if (path.size() >= 2 && path[0] == '~' && path[1] == '/') {
+            const std::string home = platform_.resolveEnv("HOME");
+            if (!home.empty()) path = home + path.substr(1);
+        }
+        pw = trimCopy(platform_.readFileText(path));
+    }
+    const std::string cred = pc.username + ":" + pw;
+    return "Authorization: Basic " +
+           base64Encode(reinterpret_cast<const uint8_t *>(cred.data()), cred.size()) + "\r\n";
+}
+
 void YadEngine::setupExporters() {
     for (auto &ex : exporters_) {
         if (ex->stream) ex->stream->close();
@@ -244,11 +347,14 @@ void YadEngine::setupExporters() {
 
     for (size_t i = 0; i < config_.nodeExporters.size(); ++i) {
         const auto &t = config_.nodeExporters[i];
-        if (t.urls.empty()) continue;
+        const PrometheusConfig &pc = config_.prometheus;
+        const bool viaProm = !pc.url.empty() && (t.viaPrometheus == 1 || (t.viaPrometheus == -1 && pc.enabled));
+        if (t.urls.empty() && !(viaProm && !t.promInstance.empty())) continue;
         auto job = std::make_unique<ExporterJob>();
         job->target = t;
         const bool isDefaultFallback = (!localSys_ && i == 0);
-        const std::string collectQs = buildCollectSuffix(config_, t.name, isDefaultFallback, localSys_ != nullptr);
+        const CollectorNeeds needs = computeCollectorNeeds(config_, t.name, isDefaultFallback, localSys_ != nullptr);
+        const std::string collectQs = buildCollectSuffix(needs);
         job->filteredUrls.reserve(t.urls.size());
         for (const auto &u : t.urls) {
             const ParsedUrl pu = ParsedUrl::parse(u, false);
@@ -261,6 +367,19 @@ void YadEngine::setupExporters() {
             }
         }
         job->useFiltered = t.collectFilter;
+        if (viaProm) {
+            // One federate request replaces all of this target's direct URLs. If Prometheus answers
+            // HTTP 400 the usual fallback below switches to the (collect[]-filtered) direct URLs.
+            std::string base = pc.url;
+            while (!base.empty() && base.back() == '/') base.pop_back();
+            const std::string inst = t.promInstance.empty() ? defaultPromInstance(t) : t.promInstance;
+            job->directUrls = std::move(job->filteredUrls);
+            job->filteredUrls = {base + buildFederatePath(needs, pc.job, inst)};
+            job->viaPrometheus = true;
+            job->promAuthHeader = resolvePromAuthHeader(pc);
+            job->promTlsVerify = pc.tlsVerify;
+            job->useFiltered = true;
+        }
         const std::string pfx = (t.name.empty() || t.name == "default") ? std::string() : (t.name + ".");
         job->parser.setPrefix(pfx);
         exporters_.push_back(std::move(job));
@@ -338,6 +457,7 @@ std::vector<YadEngine::ExporterDiag> YadEngine::exporterDiagnostics() const {
         d.slowCollector = ex.lastSlowCollector;
         d.reusedKeepAlive = ex.lastReused;
         d.filtered = ex.useFiltered;
+        d.viaPrometheus = ex.viaPrometheus && ex.useFiltered;
         d.kaAbortCount = ex.kaAbortCount;
         d.slowPollCount = ex.slowPollCount;
         d.lastSlowPoll = ex.lastSlowPoll;
@@ -523,7 +643,8 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             ex.stream.reset();
         }
 
-        const auto &urls = ex.useFiltered ? ex.filteredUrls : ex.target.urls;
+        const auto &urls = ex.useFiltered ? ex.filteredUrls
+                                          : (ex.viaPrometheus ? ex.directUrls : ex.target.urls);
 
         if (!ex.stream) {
             if (finalizePollIfDone(i, ex, urls)) {
@@ -541,7 +662,9 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             }
             ex.http.reset();
             // Always request gzip: shrinks ~50-60 KB Prometheus scrapes down to ~7 KB (5 packets)!
-            ex.txPending = buildHttpGetRequest(ex.currentUrl, true, true);
+            const bool promReq = ex.viaPrometheus && ex.useFiltered;
+            ex.txPending = buildHttpGetRequest(ex.currentUrl, true, true,
+                                               promReq ? ex.promAuthHeader : std::string());
             ex.reqSentMs = 0;
             ex.firstByteMs = 0;
             const uint64_t timeoutMs = !ex.hasWarmedDelta ? 5500ULL : (ex.currentUrl.isTls ? 5500ULL : 4500ULL);
@@ -561,8 +684,9 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 ex.connStartMs = iterNowMs;
                 ex.connOpenMs = 0;
                 ex.stream = platform_.createStream();
+                const bool tlsVerify = promReq ? ex.promTlsVerify : ex.target.tlsVerify;
                 if (!ex.stream || !ex.stream->beginConnect(ex.currentUrl.host, ex.currentUrl.port,
-                                                           ex.currentUrl.isTls, ex.target.tlsVerify)) {
+                                                           ex.currentUrl.isTls, tlsVerify)) {
                     ex.lastError = ex.stream ? ex.stream->lastError() : "stream alloc";
                     ex.stream.reset();
                     ++ex.urlIndex;

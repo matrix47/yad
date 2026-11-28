@@ -2,6 +2,7 @@
 
 #include "yad/types.hpp"
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -119,6 +120,15 @@ private:
         bool valid = false;
     };
     std::unordered_map<std::string, PrevNet> prevNet_;
+
+    struct NetRate {
+        double rxBps = 0.0;
+        double txBps = 0.0;
+    };
+    std::unordered_map<std::string, NetRate> netRates_;
+    double lastCpuPct_ = 0.0;
+    int64_t curSampleTsMs_ = 0;   // newest sample timestamp seen this poll (0 = exporter sent none)
+    int64_t prevSampleTsMs_ = 0;
 };
 
 class HaProtocol {

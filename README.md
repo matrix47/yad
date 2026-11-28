@@ -16,6 +16,38 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 - Pure C++ HTTP/1.1 (`Content-Length` + `chunked`) & RFC 6455 WebSocket client over non-blocking TCP / `mbedtls3`
 - Multi-host named `node_exporters` (including `node_gpu_*` multi-GPU metrics) + Home Assistant WebSocket (`ws://`/`wss://`) + Linux `/proc`/NVML local fallback
 
+## Reading node metrics from Prometheus
+
+By default every `node_exporters` target is scraped directly (gzip + `collect[]` filtering). If a
+Prometheus server already scrapes those hosts, yad can read the same series from its `/federate`
+endpoint instead. The request asks only for the series yad uses, so a poll is ~2 KB on the wire
+instead of ~8 KB:
+
+```json
+"prometheus": {
+  "url": "http://prometheus.lan:9090",
+  "enabled": true,
+  "job": "node_exporter",
+  "username": "yad",
+  "password_env": "PROM_PASSWORD"
+},
+"node_exporters": {
+  "workstation": { "urls": ["http://workstation.lan:9100/metrics"], "poll_ms": 5000 },
+  "sbc1":        { "urls": ["http://sbc1.lan:9100/metrics"], "instance": "sbc1" },
+  "nas":         { "urls": ["http://nas.lan:9100/metrics"], "via_prometheus": false }
+}
+```
+
+- `enabled` is the global toggle; per-target `via_prometheus: true|false` overrides it.
+- `instance` is the Prometheus `instance` label. It defaults to the first URL's host up to the first
+  `.` (`sbc1.lan:9100` → `sbc1`), matching the usual `([^.]+)\..*:9100` relabel.
+  With `via_prometheus` on, a target may have just an `instance` and no `urls`.
+- Basic auth: `username` + `password`, or `password_env` (default `PROM_PASSWORD`), or
+  `password_file`. On ESP32 put `password` inline in the (git-ignored) `dashboard.json`.
+- Values change only when Prometheus scrapes, so set `poll_ms` near its `scrape_interval`. Rates
+  (CPU %, net) use Prometheus' sample timestamps, and the previous rate is held while a sample is unchanged.
+- If Prometheus answers HTTP 400, that target falls back to scraping its `urls` directly.
+
 ## Asset & Icon Pipeline
 All `.9.png` frames, SVG icons (`assets/icons/*.svg`), and Terminus bitmap glyphs are pre-baked into `src/core/generated_assets.cpp` by `tools/gen_assets.py` (using `rsvg-convert`, Python `Pillow`, and `terminus-font`).
 - **Runtime:** zero icon/font file or SVG library dependencies.

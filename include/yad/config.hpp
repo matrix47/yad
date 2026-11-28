@@ -128,6 +128,22 @@ struct NodeExporterTarget {
     int inactivePollMs = 0;  // 0 = pause polling when exporter isn't used on current page
     bool collectFilter = true;  // append ?collect[]=... when querying /metrics
     bool tlsVerify = true;
+    int viaPrometheus = -1;     // -1 = follow prometheus.enabled, 0 = always direct, 1 = always via Prometheus
+    std::string promInstance;   // Prometheus `instance` label; empty => first URL's host up to the first '.'
+};
+
+// Optional: read node_exporter series from a Prometheus server (/federate) instead of scraping
+// every exporter directly. One small, pre-filtered response per target; values refresh at the
+// Prometheus scrape interval rather than poll_ms.
+struct PrometheusConfig {
+    std::string url;             // e.g. "http://prometheus.lan:9090"
+    bool enabled = false;        // global toggle; per-target "via_prometheus" overrides
+    std::string job = "node_exporter";  // job label to match; empty => any job
+    bool tlsVerify = true;
+    std::string username;        // HTTP basic auth (optional)
+    std::string password;
+    std::string passwordEnv = "PROM_PASSWORD";
+    std::string passwordFile;
 };
 
 struct ColumnConfig {
@@ -162,6 +178,7 @@ struct DashboardConfig {
     int refreshMs = 1000;
     ThemeConfig theme;
     HomeAssistantConfig homeAssistant;
+    PrometheusConfig prometheus;
     std::vector<NodeExporterTarget> nodeExporters;
     std::vector<PageConfig> pages;
 

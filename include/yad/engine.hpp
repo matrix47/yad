@@ -104,6 +104,7 @@ public:
         std::string slowCollector;
         bool reusedKeepAlive = false;
         bool filtered = true;         // false => collect[] got HTTP 400, fell back to the full /metrics
+        bool viaPrometheus = false;   // series come from Prometheus /federate, not the exporter itself
         uint64_t kaAbortCount = 0;    // stalled keep-alive sockets abandoned + re-requested
         uint64_t slowPollCount = 0;   // polls slower than kSlowPollMs
         std::string lastSlowPoll;     // phase breakdown of the most recent slow poll
@@ -114,6 +115,7 @@ private:
     struct ExporterJob {
         NodeExporterTarget target;
         std::vector<std::string> filteredUrls;
+        std::vector<std::string> directUrls;  // via_prometheus: direct exporter URLs used after a 400 fallback
         NodeExporterParser parser;
         Snapshot staged;
         std::unique_ptr<ITcpTlsStream> stream;
@@ -158,6 +160,9 @@ private:
         bool reusedKeepAlive = false;
         bool anySuccess = false;
         bool useFiltered = true;
+        bool viaPrometheus = false;
+        bool promTlsVerify = true;
+        std::string promAuthHeader;
         bool usedOnCurrentPage = false;
         bool hasWarmedDelta = false;
     };
@@ -168,6 +173,7 @@ private:
     void stepExporters(uint64_t nowMs);
     void stepHa(uint64_t nowMs);
     std::string resolveHaToken(const HomeAssistantConfig &ha) const;
+    std::string resolvePromAuthHeader(const PrometheusConfig &pc) const;
 
     IPlatform &platform_;
     DashboardConfig config_;

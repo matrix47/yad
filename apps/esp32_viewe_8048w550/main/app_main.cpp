@@ -616,7 +616,7 @@ extern "C" void app_main(void) {
                     // srv = slowest collector on the host itself. ttfb >> srv => network/ESP, not the host.
                     for (const auto &d : diags) {
                         if (!d.activeOnPage) continue;
-                        ESP_LOGI(TAG, "[timing %s] total=%u conn=%u%s ttfb=%u srv=%d(%s) body=%u gz=%u ms %uB%s ka_abort=%llu%s%s",
+                        ESP_LOGI(TAG, "[timing %s] total=%u conn=%u%s ttfb=%u srv=%d(%s) body=%u gz=%u ms %uB%s%s ka_abort=%llu%s%s",
                                  d.name.c_str(),
                                  static_cast<unsigned>(d.lastDurationMs),
                                  static_cast<unsigned>(d.lastConnectMs),
@@ -627,7 +627,8 @@ extern "C" void app_main(void) {
                                  static_cast<unsigned>(d.lastBodyMs),
                                  static_cast<unsigned>(d.lastParseMs),
                                  static_cast<unsigned>(d.lastBytes),
-                                 d.filtered ? "" : " UNFILTERED(collect[] rejected)",
+                                 d.viaPrometheus ? " via=prom" : "",
+                                 d.filtered ? "" : " UNFILTERED(collect[]/federate rejected)",
                                  static_cast<unsigned long long>(d.kaAbortCount),
                                  d.lastError.empty() ? "" : " err=",
                                  d.lastError.c_str());

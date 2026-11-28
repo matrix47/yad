@@ -36,7 +36,9 @@ static bool extractLabel(std::string_view labels, std::string_view key, std::str
 static bool parsePromLine(std::string_view line,
                           std::string_view &outName,
                           std::string_view &outLabels,
-                          double &outVal) {
+                          double &outVal,
+                          int64_t &outTsMs) {
+    outTsMs = 0;
     size_t i = 0;
     while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
     if (i >= line.size() || line[i] == '#') return false;
@@ -78,11 +80,16 @@ static bool parsePromLine(std::string_view line,
     numBuf[rem] = '\0';
     char *end = nullptr;
     outVal = std::strtod(numBuf, &end);
-    return end != numBuf && std::isfinite(outVal);
+    if (end == numBuf || !std::isfinite(outVal)) return false;
+    // Optional sample timestamp (ms since epoch). node_exporter omits it; Prometheus /federate sends it.
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end >= '0' && *end <= '9') outTsMs = std::strtoll(end, nullptr, 10);
+    return true;
 }
 
 void NodeExporterParser::beginPoll() {
     lineBuf_.clear();
+    curSampleTsMs_ = 0;
     curSlowestSec_ = -1.0;
     curSlowestName_.clear();
     cpuTotalSum_ = 0.0;
@@ -158,7 +165,9 @@ void NodeExporterParser::processLine(std::string_view line) {
     std::string_view name;
     std::string_view labels;
     double val = 0.0;
-    if (!parsePromLine(line, name, labels, val)) return;
+    int64_t tsMs = 0;
+    if (!parsePromLine(line, name, labels, val, tsMs)) return;
+    if (tsMs > curSampleTsMs_) curSampleTsMs_ = tsMs;
 
     if (name == "node_scrape_collector_duration_seconds") {
         if (val > curSlowestSec_) {
@@ -311,6 +320,7 @@ void NodeExporterParser::processLine(std::string_view line) {
 }
 
 void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, double dtSec, Snapshot &out) const {
+    (void)dtSec;  // net rates are precomputed in endPoll (netRates_)
     out.set(pfx + "_seq", static_cast<double>(pollSeq_));
     if (sawCpu_) {
         out.set(pfx + "cpu.total", cpuPct);
@@ -413,10 +423,10 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         const std::string np = pfx + "net." + dev + ".";
         out.set(np + "up", ns.hasUp ? ns.up : true);
         double rxBps = 0.0, txBps = 0.0;
-        auto it = prevNet_.find(dev);
-        if (it != prevNet_.end() && it->second.valid) {
-            if (ns.hasRx && ns.rxBytes >= it->second.rxBytes) rxBps = (ns.rxBytes - it->second.rxBytes) / dtSec;
-            if (ns.hasTx && ns.txBytes >= it->second.txBytes) txBps = (ns.txBytes - it->second.txBytes) / dtSec;
+        auto it = netRates_.find(dev);
+        if (it != netRates_.end()) {
+            rxBps = it->second.rxBps;
+            txBps = it->second.txBps;
         }
         out.set(np + "rx_bps", rxBps);
         out.set(np + "tx_bps", txBps);
@@ -527,13 +537,22 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
     lastSlowestMs_ = (curSlowestSec_ >= 0.0) ? curSlowestSec_ * 1000.0 : -1.0;
     lastSlowestName_ = curSlowestName_;
 
+    // Samples relayed by Prometheus carry their scrape timestamp: use it as the rate time base, and
+    // when it hasn't advanced (polled faster than Prometheus scrapes) hold the previous rates
+    // instead of reporting a zero delta.
+    if (curSampleTsMs_ > 0) nowSec = static_cast<double>(curSampleTsMs_) / 1000.0;
+    const bool staleSample = curSampleTsMs_ > 0 && curSampleTsMs_ == prevSampleTsMs_;
+    prevSampleTsMs_ = curSampleTsMs_;
+
     const double dtSec = (prevTimeSec_ > 0.0 && nowSec > prevTimeSec_)
                              ? std::max(0.05, nowSec - prevTimeSec_)
                              : 1.0;
-    prevTimeSec_ = nowSec;
+    if (!staleSample) prevTimeSec_ = nowSec;
 
     double cpuPct = 0.0;
-    if (sawCpu_) {
+    if (sawCpu_ && staleSample) {
+        cpuPct = lastCpuPct_;
+    } else if (sawCpu_) {
         if (hasPrevCpu_ && cpuTotalSum_ > prevCpuTotal_) {
             const double dTotal = cpuTotalSum_ - prevCpuTotal_;
             const double dIdle = std::max(0.0, cpuIdleSum_ - prevCpuIdle_);
@@ -543,6 +562,19 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
         prevCpuTotal_ = cpuTotalSum_;
         prevCpuIdle_ = cpuIdleSum_;
         hasPrevCpu_ = true;
+        lastCpuPct_ = cpuPct;
+    }
+
+    if (!staleSample) {
+        for (const auto &[dev, ns] : curNet_) {
+            NetRate &r = netRates_[dev];
+            r = {};
+            auto it = prevNet_.find(dev);
+            if (it != prevNet_.end() && it->second.valid) {
+                if (ns.hasRx && ns.rxBytes >= it->second.rxBytes) r.rxBps = (ns.rxBytes - it->second.rxBytes) / dtSec;
+                if (ns.hasTx && ns.txBytes >= it->second.txBytes) r.txBps = (ns.txBytes - it->second.txBytes) / dtSec;
+            }
+        }
     }
 
     for (const auto &ht : hwmonTemps_) {
@@ -575,8 +607,10 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
         writeMetrics("", cpuPct, dtSec, out);
     }
 
-    for (const auto &[dev, ns] : curNet_) {
-        prevNet_[dev] = {ns.rxBytes, ns.txBytes, true};
+    if (!staleSample) {
+        for (const auto &[dev, ns] : curNet_) {
+            prevNet_[dev] = {ns.rxBytes, ns.txBytes, true};
+        }
     }
 }
 

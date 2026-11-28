@@ -65,7 +65,11 @@ private:
     size_t chunkRemaining_ = 0;
 };
 
-std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip = false, bool keepAlive = true);
+// extraHeaders: zero or more "Name: value\r\n" lines appended verbatim.
+std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip = false, bool keepAlive = true,
+                                const std::string &extraHeaders = {});
+std::string base64Encode(const uint8_t *data, size_t len);
+std::string urlEncodeComponent(const std::string &s);
 
 // Pure C++ RFC 6455 WebSocket client framer (upgrade handshake + masked TX + RX frames).
 class WebSocketFramer {

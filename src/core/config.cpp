@@ -219,6 +219,9 @@ static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> 
         t.inactivePollMs = (inact <= 0) ? 0 : std::max(250, inact);
         t.collectFilter = jsonBool(obj, "collect_filter", true);
         t.tlsVerify = jsonBool(obj, "tls_verify", true);
+        const cJSON *via = cJSON_GetObjectItemCaseSensitive(obj, "via_prometheus");
+        if (cJSON_IsBool(via)) t.viaPrometheus = cJSON_IsTrue(via) ? 1 : 0;
+        t.promInstance = jsonStr(obj, "instance");
     };
 
     // Legacy object form: { "poll_ms": 2000, "urls": [...] }
@@ -248,7 +251,8 @@ static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> 
             const cJSON *arr = cJSON_GetObjectItemCaseSensitive(child, "urls");
             if (cJSON_IsArray(arr)) pushUrlArray(arr, t.urls);
         }
-        if (!t.urls.empty()) out.push_back(std::move(t));
+        // A target with just an "instance" (no URLs) is valid when it is read via Prometheus.
+        if (!t.urls.empty() || !t.promInstance.empty()) out.push_back(std::move(t));
     }
 }
 
@@ -294,6 +298,22 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
         cfg.homeAssistant.token = jsonStr(ha, "token");
         cfg.homeAssistant.tokenEnv = jsonStr(ha, "token_env", cfg.homeAssistant.tokenEnv);
         cfg.homeAssistant.tokenFile = jsonStr(ha, "token_file", cfg.homeAssistant.tokenFile);
+    }
+
+    const cJSON *prom = cJSON_GetObjectItemCaseSensitive(root, "prometheus");
+    if (cJSON_IsString(prom) && prom->valuestring) {
+        cfg.prometheus.url = prom->valuestring;
+        cfg.prometheus.enabled = !cfg.prometheus.url.empty();
+    } else if (cJSON_IsObject(prom)) {
+        auto &pc = cfg.prometheus;
+        pc.url = jsonStr(prom, "url");
+        pc.enabled = jsonBool(prom, "enabled", !pc.url.empty());
+        pc.job = jsonStr(prom, "job", pc.job);
+        pc.tlsVerify = jsonBool(prom, "tls_verify", true);
+        pc.username = jsonStr(prom, "username");
+        pc.password = jsonStr(prom, "password");
+        pc.passwordEnv = jsonStr(prom, "password_env", pc.passwordEnv);
+        pc.passwordFile = jsonStr(prom, "password_file");
     }
 
     parseNodeExporters(cJSON_GetObjectItemCaseSensitive(root, "node_exporters"), cfg.nodeExporters);
