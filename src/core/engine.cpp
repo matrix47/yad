@@ -894,6 +894,7 @@ void YadEngine::beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSe
         }
     }
 
+    beginPhotoFrame(nowMs);
     haProto_.mergeIntoSnapshot(snapshot_);
     const std::time_t wallSec = (nowWallSec != 0) ? nowWallSec : platform_.nowWallSec();
     view_.prepareFrame(snapshot_, nowMs, wallSec);

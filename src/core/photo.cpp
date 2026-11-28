@@ -48,6 +48,8 @@ void YadEngine::setupPhoto() {
     photo_.hasPending = false;
     photo_.pending.clear();
     photo_.candidates.clear();
+    photo_.decodeQueued = false;
+    std::string().swap(photo_.body);
     photo_.consecutiveFails = 0;
     photo_.diag = {};
     view_.setPhotoSource(&photo_.shown);
@@ -111,6 +113,21 @@ void YadEngine::updatePhotoUsageForCurrentPage(uint64_t nowMs) {
 }
 
 YadEngine::PhotoDiag YadEngine::photoDiagnostics() const { return photo_.diag; }
+
+// Called at the start of every frame, before anything is drawn: the only place the shown photo
+// changes, so a frame never mixes two photos, and the only place the (slow) decode runs.
+void YadEngine::beginPhotoFrame(uint64_t nowMs) {
+    if (!photo_.enabled || !photo_.activeOnPage) return;
+    decodeQueuedPhoto();
+    const uint64_t interval = static_cast<uint64_t>(std::max(2000, config_.immich.intervalMs));
+    if (photo_.hasPending && (photo_.shown.empty() || photo_.shownAtMs == 0 || nowMs >= photo_.shownAtMs + interval)) {
+        photo_.shown = std::move(photo_.pending);
+        photo_.pending.clear();
+        photo_.hasPending = false;
+        photo_.shownAtMs = nowMs;
+        snapshot_.set("immich.status", "");
+    }
+}
 
 void YadEngine::startPhotoRequest(uint64_t nowMs, bool search, const std::string &assetId) {
     const ImmichConfig &ic = config_.immich;
@@ -234,6 +251,26 @@ void YadEngine::onPhotoResponse(uint64_t nowMs) {
         photo_.nextAttemptMs = nowMs;
         return;
     }
+    // Decoding blocks for up to ~1 s on an MCU. Apps call step() between display strips, so doing it
+    // here could freeze a half-sent frame; defer to the start of the next frame (beginFrame).
+    photo_.decodeQueued = true;
+}
+
+void YadEngine::decodeQueuedPhoto() {
+    if (!photo_.decodeQueued) return;
+    photo_.decodeQueued = false;
+    int boxW = 0, boxH = 0;
+    view_.photoBoxSize(boxW, boxH);
+    if (boxW <= 0 || boxH <= 0) {
+        boxW = view_.width();
+        boxH = view_.height();
+    }
+    int srcW = 0, srcH = 0;
+    if (!jpegDimensions(reinterpret_cast<const uint8_t *>(photo_.body.data()), photo_.body.size(), srcW, srcH)) {
+        std::string().swap(photo_.body);
+        photoFailed(platform_.nowMs(), "not a JPEG");
+        return;
+    }
     int outW = 0, outH = 0;
     // Never upscale; multiples of 8 keep hardware/SIMD decoders' scalers happy.
     fitContain(srcW, srcH, std::min(boxW, srcW), std::min(boxH, srcH), 8, outW, outH);
@@ -264,19 +301,10 @@ void YadEngine::stepPhoto(uint64_t nowMs) {
     if (!photo_.enabled || !photo_.activeOnPage) return;
     const uint64_t interval = static_cast<uint64_t>(std::max(2000, config_.immich.intervalMs));
 
-    // Swap in the prefetched photo when it's due (immediately if nothing is shown yet).
-    if (photo_.hasPending && (photo_.shown.empty() || photo_.shownAtMs == 0 || nowMs >= photo_.shownAtMs + interval)) {
-        photo_.shown = std::move(photo_.pending);
-        photo_.pending.clear();
-        photo_.hasPending = false;
-        photo_.shownAtMs = nowMs;
-        snapshot_.set("immich.status", "");
-    }
-
     if (photo_.phase == PhotoJob::Phase::Idle) {
         const bool due = photo_.shown.empty() || photo_.shownAtMs == 0 ||
                          nowMs + kPrefetchLeadMs >= photo_.shownAtMs + interval;
-        if (!photo_.hasPending && due && nowMs >= photo_.nextAttemptMs) {
+        if (!photo_.hasPending && !photo_.decodeQueued && due && nowMs >= photo_.nextAttemptMs) {
             if (!photo_.candidates.empty()) {
                 const std::string id = photo_.candidates.back();
                 photo_.candidates.pop_back();
