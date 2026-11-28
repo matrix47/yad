@@ -88,6 +88,7 @@ static void printUsage(const char *argv0) {
                  "  -f, --format <rgb32|rgb565> Pixel format (default rgb32)\n"
                  "  -n, --node-exporter <url>  Add/override node_exporter URL (repeatable)\n"
                  "      --no-local             Disable local /proc+NVML provider\n"
+                 "  -p, --page <index>         Initial page index (0-based, default 0)\n"
                  "      --wait-ms <ms>         Wait duration before --dump (default 350)\n"
                  "      --zoom <1..4>          Initial SDL window zoom (default 2)\n",
                  argv0);
@@ -122,6 +123,7 @@ int main(int argc, char *argv[]) {
     yad::PixelFormat format = yad::PixelFormat::RGB32;
     std::vector<std::string> cliExporters;
     bool noLocal = false;
+    int initialPage = 0;
     int waitMs = 350;
     int zoom = 2;
 
@@ -158,6 +160,8 @@ int main(int argc, char *argv[]) {
             cliExporters.emplace_back(needVal("-n"));
         } else if (arg == "--no-local") {
             noLocal = true;
+        } else if (arg == "-p" || arg == "--page") {
+            initialPage = std::max(0, std::atoi(needVal("-p")));
         } else if (arg == "--wait-ms") {
             waitMs = std::max(50, std::atoi(needVal("--wait-ms")));
         } else if (arg == "--zoom") {
@@ -184,6 +188,9 @@ int main(int argc, char *argv[]) {
     if (!loadEngineConfig(engine, configPath, cliExporters, err)) {
         std::fprintf(stderr, "Config error: %s\n", err.c_str());
         return 1;
+    }
+    if (initialPage > 0) {
+        engine.setPage(initialPage);
     }
 
     // Headless PNG dump mode
@@ -308,6 +315,19 @@ int main(int argc, char *argv[]) {
                 } else if (key >= SDLK_1 && key <= SDLK_4) {
                     zoom = static_cast<int>(key - SDLK_0);
                     SDL_SetWindowSize(window, width * zoom, height * zoom);
+                    updateTitle();
+                }
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                int winW = width, winH = height;
+                SDL_GetWindowSize(window, &winW, &winH);
+                const int rx = (winW > 0) ? static_cast<int>((ev.button.x * width) / winW) : static_cast<int>(ev.button.x);
+                const int ry = (winH > 0) ? static_cast<int>((ev.button.y * height) / winH) : static_cast<int>(ev.button.y);
+                if (engine.handleTap(rx, ry)) {
+                    const uint64_t nowWall = platform.nowWallMs();
+                    engine.getFrame(false, static_cast<std::time_t>(nowWall / 1000ULL));
+                    engine.step();
+                    nextRenderWallMs = yad::YadEngine::nextAlignedWallMs(
+                        nowWall, static_cast<uint64_t>(engine.getIntervalMs()));
                     updateTitle();
                 }
             }

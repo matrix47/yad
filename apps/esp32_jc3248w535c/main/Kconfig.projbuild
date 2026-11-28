@@ -1,0 +1,64 @@
+menu "YAD JC3248W535C Configuration"
+
+    config YAD_HOSTNAME
+        string "Device Hostname"
+        default "esp1"
+        help
+            DHCP/network hostname registered on the Wi-Fi station interface (overridden if dashboard.json sets "hostname").
+
+    config YAD_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "my-ssid"
+        help
+            2.4 GHz Wi-Fi network SSID for node_exporter / Home Assistant / NTP.
+
+    config YAD_WIFI_PASSWORD
+        string "Wi-Fi Password"
+        default "my-password"
+        help
+            Wi-Fi WPA2/WPA3 password (leave empty for open networks).
+
+    config YAD_HA_TOKEN
+        string "Home Assistant Long-Lived Token"
+        default ""
+        help
+            Optional Home Assistant long-lived access token (exposed to yad as HA_TOKEN).
+
+    config YAD_NTP_SERVER
+        string "NTP Server"
+        default "pool.ntp.org"
+        help
+            SNTP server hostname used to keep wall-clock time accurate.
+
+    config YAD_TZ_STRING
+        string "POSIX Timezone String"
+        default "CET-1CEST,M3.5.0,M10.5.0/3"
+        help
+            POSIX TZ rule passed to setenv("TZ", ..., 1) (e.g. "UTC0", "EST5EDT,M3.2.0,M11.1.0").
+
+    choice YAD_ORIENTATION
+        prompt "Display Orientation"
+        default YAD_ORIENTATION_PORTRAIT
+        help
+            JC3248W535C native panel is 320x480 portrait. Landscape rotates 90 degrees in software during DMA flush.
+
+        config YAD_ORIENTATION_PORTRAIT
+            bool "Portrait (320x480)"
+        config YAD_ORIENTATION_LANDSCAPE
+            bool "Landscape (480x320)"
+    endchoice
+
+    config YAD_SWAP_RGB565
+        bool "Byte-swap RGB565 pixels for QSPI LCD"
+        default y
+        help
+            Enable if colors appear swapped/scrambled on the AXS15231B QSPI panel.
+
+    config YAD_BACKLIGHT_PCT
+        int "Backlight Brightness (%)"
+        range 5 100
+        default 85
+        help
+            LEDC PWM duty cycle percentage for GPIO1 backlight.
+
+endmenu

@@ -266,6 +266,7 @@ bool DashboardConfig::loadFromJson(const std::string &jsonText, DashboardConfig 
         cfg.pluginName = jsonStr(po, "name", cfg.pluginName);
     }
 
+    cfg.hostname = jsonStr(root, "hostname");
     cfg.refreshMs = std::max(100, jsonInt(root, "refresh_ms", 1000));
 
     const cJSON *to = cJSON_GetObjectItemCaseSensitive(root, "theme");

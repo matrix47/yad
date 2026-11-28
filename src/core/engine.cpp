@@ -46,6 +46,17 @@ void YadEngine::setPage(int idx) {
     updateExporterUsageForCurrentPage();
 }
 
+bool YadEngine::hasPageSwitcher() const {
+    return view_.hasPageSwitcher();
+}
+
+bool YadEngine::handleTap(int x, int y) {
+    const int target = view_.hitTestPageSwitcher(x, y);
+    if (target < 0) return false;
+    setPage(target);
+    return true;
+}
+
 int YadEngine::getIntervalMs() const {
     if (!config_.pages.empty()) {
         const int idx = std::clamp(view_.currentPage(), 0, static_cast<int>(config_.pages.size()) - 1);
@@ -116,8 +127,13 @@ static bool columnTargetsExporter(const ColumnConfig &col,
                                   const std::string &exporterName,
                                   bool isDefaultFallback,
                                   bool hasLocalSys) {
-    if (col.cardType != "btop_bar" && col.cardType != "net_activity") return false;
+    const std::string ct = trimLower(col.cardType);
+    if (ct != "btop_bar" && ct != "net_activity" && ct != "ha_binary" && ct != "sensor_dot") return false;
     const ParamMap &p = col.cardParams;
+    if ((ct == "ha_binary" || ct == "sensor_dot") &&
+        !p.contains("node_exporter") && !p.contains("source_host") && p.getString("source").empty()) {
+        return false;
+    }
     std::string host = p.contains("node_exporter") ? p.getString("node_exporter") : p.getString("source_host");
     host = trimLower(host);
     const std::string nameLower = trimLower(exporterName);
@@ -132,38 +148,58 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
                                       bool isDefaultFallback,
                                       bool hasLocalSys) {
     bool needCpu = false;
+    bool needCpuFreq = false;
+    bool needLoad = false;
     bool needMem = false;
+    bool needFs = false;
     bool needHwmon = false;
     bool needNet = false;
     bool needTextfile = false;
+    bool needBtrfs = false;
+    bool needSystemd = false;
 
     for (const auto &page : cfg.pages) {
         for (const auto &row : page.rows) {
             for (const auto &col : row.columns) {
                 if (!columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys)) continue;
-                if (col.cardType == "net_activity") {
+                const std::string ct = trimLower(col.cardType);
+                if (ct == "net_activity") {
                     needNet = true;
-                } else if (col.cardType == "btop_bar") {
+                } else if (ct == "btop_bar") {
                     const std::string s = trimLower(col.cardParams.getString("source"));
                     const std::string d = trimLower(col.cardParams.getString("detail_source"));
                     if (s.rfind("cpu.", 0) == 0 || d.rfind("cpu.", 0) == 0) {
                         needCpu = true;
                         needHwmon = true;
                     }
+                    if (s.rfind("load.", 0) == 0 || d.rfind("load.", 0) == 0) {
+                        needLoad = true;
+                        needCpu = true;
+                        needCpuFreq = true;
+                    }
                     if (s.rfind("mem.", 0) == 0 || s.rfind("swap.", 0) == 0 ||
                         d.rfind("mem.", 0) == 0 || d.rfind("swap.", 0) == 0) {
                         needMem = true;
+                    }
+                    if (s.rfind("disk.", 0) == 0 || d.rfind("disk.", 0) == 0) {
+                        needFs = true;
                     }
                     if (s.rfind("gpu.", 0) == 0 || d.rfind("gpu.", 0) == 0) {
                         needTextfile = true;
                         needHwmon = true;
                     }
+                } else if (ct == "ha_binary" || ct == "sensor_dot") {
+                    const std::string s = trimLower(col.cardParams.getString("source"));
+                    if (s.rfind("health.volt", 0) == 0) needHwmon = true;
+                    if (s.rfind("health.btrfs", 0) == 0) needBtrfs = true;
+                    if (s.rfind("health.systemd", 0) == 0) needSystemd = true;
                 }
             }
         }
     }
 
-    if (!needCpu && !needMem && !needHwmon && !needNet && !needTextfile) {
+    if (!needCpu && !needCpuFreq && !needLoad && !needMem && !needFs &&
+        !needHwmon && !needNet && !needTextfile && !needBtrfs && !needSystemd) {
         needCpu = needMem = needHwmon = needNet = needTextfile = true;
     }
 
@@ -174,10 +210,18 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
         qs += name;
     };
     if (needCpu) add("cpu");
+    if (needCpuFreq) add("cpufreq");
+    if (needLoad) add("loadavg");
     if (needMem) add("meminfo");
+    if (needFs) add("filesystem");
     if (needHwmon) add("hwmon");
-    if (needNet) add("netdev");
+    if (needNet) {
+        add("netdev");
+        add("netclass");
+    }
     if (needTextfile) add("textfile");
+    if (needBtrfs) add("btrfs");
+    if (needSystemd) add("systemd");
     return qs;
 }
 
@@ -374,6 +418,13 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 ++ex.urlIndex;
                 continue;
             }
+            ex.requestDeadlineMs = nowMs + 8000ULL;
+        }
+
+        if (ex.requestDeadlineMs > 0 && nowMs >= ex.requestDeadlineMs) {
+            ex.stream.reset();
+            ++ex.urlIndex;
+            continue;
         }
 
         const auto st = ex.stream->pollConnect();
