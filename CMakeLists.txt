@@ -14,6 +14,7 @@ if(DEFINED ESP_PLATFORM)
             src/core/image.cpp
             src/core/generated_assets.cpp
             src/platforms/esp32/esp32_platform.cpp
+            src/platforms/esp32/esp32_wifi.cpp
         INCLUDE_DIRS
             include
             src/platforms/esp32
@@ -23,6 +24,11 @@ if(DEFINED ESP_PLATFORM)
             lwip
             esp_timer
             espressif__esp_new_jpeg
+        PRIV_REQUIRES
+            esp_wifi
+            esp_netif
+            esp_event
+            nvs_flash
     )
     return()
 endif()
