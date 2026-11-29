@@ -29,7 +29,8 @@ bool jpegDimensions(const uint8_t *data, size_t len, int &width, int &height, in
 // tables. APPn/COM segments are dropped. Returns false (with err) for unsupported inputs.
 bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err = nullptr);
 
-// True if the file is already strict baseline (SOF0, Huffman table ids 0/1 only).
+// True if the file is already strict baseline as baseline-only decoders expect it: SOF0, Huffman
+// table ids 0/1 only, first component on DC0/AC0 and the others on DC1/AC1.
 bool jpegIsStrictBaseline(const uint8_t *data, size_t len);
 
 // Largest size with the source aspect ratio that fits inside boxW x boxH, rounded down to `multiple`.

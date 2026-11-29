@@ -353,7 +353,15 @@ bool jpegIsStrictBaseline(const uint8_t *data, size_t len) {
                 j += 17 + cnt;
             }
         } else if (m == 0xDA) {
-            return sof0;
+            // Baseline-only decoders (esp_new_jpeg) also assume the canonical table assignment:
+            // first component DC0/AC0, the others DC1/AC1. Anything else gets re-encoded.
+            if (!sof0 || n < 1) return false;
+            const int ns = s[0];
+            if (n < static_cast<size_t>(1 + 2 * ns)) return false;
+            for (int k = 0; k < ns; ++k) {
+                if (s[2 + 2 * k] != (k == 0 ? 0x00 : 0x11)) return false;
+            }
+            return true;
         }
         i += 2 + L;
     }
