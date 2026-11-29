@@ -140,7 +140,15 @@ static bool inflateGzipBuffer(const uint8_t *src,
     }
     uint8_t *const win = s_win.data();
     size_t wpos = 0;
-    char outBuf[4096];
+    // ~9 KB of scratch (3 Huffman tables + output buffer) kept off the task stack: scrapes are
+    // inflated from engine.step(), which apps also call mid-frame on a 12-16 KB main stack.
+    // Like s_win, this makes the inflater single-threaded, which matches its only caller.
+    struct Scratch {
+        HuffTable lit, dist, code;
+        char out[4096];
+    };
+    static Scratch *s_scratch = new Scratch();
+    char *const outBuf = s_scratch->out;
     size_t outPos = 0;
     auto flushOut = [&]() {
         if (outPos > 0) {
@@ -152,7 +160,7 @@ static bool inflateGzipBuffer(const uint8_t *src,
         win[wpos] = b;
         wpos = (wpos + 1) & 32767u;
         outBuf[outPos++] = static_cast<char>(b);
-        if (outPos == sizeof(outBuf)) flushOut();
+        if (outPos == sizeof(s_scratch->out)) flushOut();
     };
 
     static const uint16_t kLenBase[29] = {
@@ -187,7 +195,8 @@ static bool inflateGzipBuffer(const uint8_t *src,
                 emitByte(static_cast<uint8_t>(b));
             }
         } else if (btype == 1 || btype == 2) {
-            HuffTable litHuff, distHuff;
+            HuffTable &litHuff = s_scratch->lit;
+            HuffTable &distHuff = s_scratch->dist;
             if (btype == 1) {
                 uint8_t lens[288];
                 for (int i = 0; i <= 143; ++i) lens[i] = 8;
@@ -210,7 +219,7 @@ static bool inflateGzipBuffer(const uint8_t *src,
                     if (!readBits(3, v)) return false;
                     clens[kCodeOrder[i]] = static_cast<uint8_t>(v);
                 }
-                HuffTable codeHuff;
+                HuffTable &codeHuff = s_scratch->code;
                 if (!buildHuff(codeHuff, clens, 19)) return false;
                 uint8_t lens[320] = {};
                 uint32_t idx = 0;
@@ -268,9 +277,11 @@ static bool inflateGzipBuffer(const uint8_t *src,
 
                     const size_t srcPos = (wpos - dist) & 32767u;
                     if (dist >= matchLen && wpos + matchLen <= 32768u && srcPos + matchLen <= 32768u &&
-                        outPos + matchLen < sizeof(outBuf)) {
-                        std::memcpy(win + wpos, win + srcPos, matchLen);
+                        outPos + matchLen < sizeof(s_scratch->out)) {
+                        // Read the source once into the output, then mirror it into the window: with
+                        // dist close to 32 KB the window source and destination ranges can overlap.
                         std::memcpy(outBuf + outPos, win + srcPos, matchLen);
+                        std::memcpy(win + wpos, outBuf + outPos, matchLen);
                         wpos = (wpos + matchLen) & 32767u;
                         outPos += matchLen;
                     } else {

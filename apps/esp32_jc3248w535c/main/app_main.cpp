@@ -6,23 +6,21 @@
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_err.h"
-#include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_axs15231b.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_touch.h"
 #include "esp_log.h"
-#include "esp_netif.h"
-#include "esp_netif_sntp.h"
 #include "esp_wifi.h"
+#include "esp32_app.hpp"
 #include "esp32_wifi.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "nvs_flash.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -275,17 +273,6 @@ static esp_lcd_touch_handle_t initTouchPanel() {
     return tp;
 }
 
-static void initWifiAndTime(const std::string &hostname) {
-    yad::esp32wifi::Options o;
-    o.hostname = hostname;
-    o.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
-                  {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};
-    o.ntpServer = CONFIG_YAD_NTP_SERVER;
-    o.tz = CONFIG_YAD_TZ_STRING;
-    o.logTag = TAG;
-    yad::esp32wifi::start(o);
-}
-
 static inline uint16_t formatRgb565(uint16_t px) {
 #if CONFIG_YAD_SWAP_RGB565
     return static_cast<uint16_t>((px >> 8) | (px << 8));
@@ -302,7 +289,7 @@ static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
                                uint16_t *dmaStripBuf) {
 #if CONFIG_YAD_ORIENTATION_LANDSCAPE
     const yad::Framebuffer &fb = engine.renderStrip(0, engine.height());
-    engine.step();
+    yad::esp32app::pumpStep(engine);
     const uint16_t *src = fb.data565();
     if (!src) return;
     const int fbW = fb.width();
@@ -326,7 +313,7 @@ static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
         }
         ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y0, kPanelW, y0 + h, dmaStripBuf));
         dmaInFlight = true;
-        if ((stripIdx & 3) == 3) engine.step();
+        if ((stripIdx & 3) == 3) yad::esp32app::pumpStep(engine);
     }
     if (dmaInFlight) {
         xSemaphoreTake(s_transDoneSem, portMAX_DELAY);
@@ -335,7 +322,7 @@ static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
     const int stepH = std::max(1, engine.stripHeight());
     if (stepH >= engine.height()) {
         const yad::Framebuffer &fb = engine.renderStrip(0, engine.height());
-        engine.step();
+        yad::esp32app::pumpStep(engine);
         const uint16_t *src = fb.data565();
         if (!src) return;
         for (int y0 = 0; y0 < kPanelH; y0 += kStripH) {
@@ -370,7 +357,7 @@ static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
         }
         ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y0, kPanelW, y0 + rows, dmaStripBuf));
         dmaInFlight = true;
-        if ((stripIdx & 3) == 3) engine.step();
+        if ((stripIdx & 3) == 3) yad::esp32app::pumpStep(engine);
     }
     if (dmaInFlight) {
         xSemaphoreTake(s_transDoneSem, portMAX_DELAY);
@@ -378,166 +365,67 @@ static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
 #endif
 }
 
-static bool parseEmbeddedConfig(yad::DashboardConfig &out, std::string *err) {
-    const auto *start = reinterpret_cast<const char *>(dashboard_json_start);
-    const auto *end = reinterpret_cast<const char *>(dashboard_json_end);
-    size_t len = (end > start) ? static_cast<size_t>(end - start) : 0;
-    while (len > 0 && start[len - 1] == '\0') {
-        --len;
-    }
-    return yad::DashboardConfig::loadFromJson(start, len, out, err);
-}
-
 }  // namespace
 
+#if CONFIG_YAD_ORIENTATION_LANDSCAPE
+constexpr int kRenderW = 480;
+constexpr int kRenderH = 320;
+#else
+constexpr int kRenderW = 320;
+constexpr int kRenderH = 480;
+#endif
+
+static esp_lcd_panel_handle_t s_panel = nullptr;
+static uint16_t *s_dmaStripBuf = nullptr;
+static esp_lcd_touch_handle_t s_touch = nullptr;
+
 extern "C" void app_main(void) {
-    static yad::Esp32Platform platform;
-    if (std::strlen(CONFIG_YAD_HA_TOKEN) > 0) {
-        platform.setToken(CONFIG_YAD_HA_TOKEN);
-    }
+    static yad::esp32app::Board b;
+    b.tag = TAG;
+    b.renderW = kRenderW;
+    b.renderH = kRenderH;
+    b.engineStripLines = kEngineStripH;
+    b.defaultHostname = CONFIG_YAD_HOSTNAME;
+    b.haToken = CONFIG_YAD_HA_TOKEN;
+    b.wifi.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
+                       {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};
+    b.wifi.ntpServer = CONFIG_YAD_NTP_SERVER;
+    b.wifi.tz = CONFIG_YAD_TZ_STRING;
 
+    b.initDisplay = [] {
+        s_panel = initDisplayPanel();
+        s_dmaStripBuf = static_cast<uint16_t *>(
+            heap_caps_malloc(kPanelW * kStripH * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        assert(s_dmaStripBuf != nullptr);
+        // Clear GRAM to black once before enabling touch so no power-on snow flashes
+        // and the AXS15231B TDDI scan is active before probing I2C 0x3B.
+        std::fill_n(s_dmaStripBuf, kPanelW * kStripH, uint16_t{0});
+        for (int y0 = 0; y0 < kPanelH; y0 += kStripH) {
+            const int h = std::min(kStripH, kPanelH - y0);
+            ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y0, kPanelW, y0 + h, s_dmaStripBuf));
+            xSemaphoreTake(s_transDoneSem, portMAX_DELAY);
+        }
+    };
+    b.initInput = [] {
+        s_touch = initTouchPanel();
+        return s_touch != nullptr;
+    };
+    b.readTouch = [](bool &pressed, int &x, int &y) {
+        if (esp_lcd_touch_read_data(s_touch) != ESP_OK) return false;
+        esp_lcd_touch_point_data_t pt = {};
+        uint8_t cnt = 0;
+        pressed = (esp_lcd_touch_get_data(s_touch, &pt, &cnt, 1) == ESP_OK) && cnt > 0;
 #if CONFIG_YAD_ORIENTATION_LANDSCAPE
-    constexpr int kRenderW = 480;
-    constexpr int kRenderH = 320;
+        x = static_cast<int>(pt.y);
+        y = (kRenderH - 1) - static_cast<int>(pt.x);
 #else
-    constexpr int kRenderW = 320;
-    constexpr int kRenderH = 480;
+        x = static_cast<int>(pt.x);
+        y = static_cast<int>(pt.y);
 #endif
+        return true;
+    };
+    b.flushFrame = [](yad::YadEngine &engine) { flushPreparedFrame(s_panel, engine, s_dmaStripBuf); };
 
-    static yad::YadEngine engine(platform, kRenderW, kRenderH, yad::PixelFormat::RGB565, kEngineStripH);
-
-    std::string hostname = CONFIG_YAD_HOSTNAME;
-    {
-        yad::DashboardConfig dashCfg;
-        std::string cfgErr;
-        if (!parseEmbeddedConfig(dashCfg, &cfgErr)) {
-            ESP_LOGE(TAG, "Failed to parse embedded dashboard.json: %s", cfgErr.c_str());
-        } else {
-            if (!dashCfg.hostname.empty()) hostname = dashCfg.hostname;
-            engine.setConfig(std::move(dashCfg));
-            ESP_LOGI(TAG, "Dashboard config loaded (%d pages, %d exporters)",
-                     engine.pageCount(), static_cast<int>(engine.exporterCount()));
-        }
-    }
-
-    initWifiAndTime(hostname);
-
-    esp_lcd_panel_handle_t panel = initDisplayPanel();
-
-    auto *dmaStripBuf = static_cast<uint16_t *>(
-        heap_caps_malloc(kPanelW * kStripH * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    assert(dmaStripBuf != nullptr);
-
-    // Clear GRAM to black once before enabling touch so no power-on snow flashes
-    // and the AXS15231B TDDI scan is active before probing I2C 0x3B.
-    std::fill_n(dmaStripBuf, kPanelW * kStripH, uint16_t{0});
-    for (int y0 = 0; y0 < kPanelH; y0 += kStripH) {
-        const int h = std::min(kStripH, kPanelH - y0);
-        ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y0, kPanelW, y0 + h, dmaStripBuf));
-        xSemaphoreTake(s_transDoneSem, portMAX_DELAY);
-    }
-
-    esp_lcd_touch_handle_t touch = initTouchPanel();
-    ESP_LOGI(TAG, "Touch status: %s", touch ? "ok" : "disabled");
-
-    // Hard 1 Hz render metronome (1000 ms); wall-clock ticks +1s on every scheduled render
-    // and resyncs automatically when SNTP jumps.
-    constexpr uint64_t kRenderPeriodMs = 1000;
-    uint64_t nextRenderMs = platform.nowMs();
-    std::time_t renderWallSec = 0;
-    uint64_t nextTouchPollMs = 0;
-    uint64_t lastTouchMs = 0;
-    uint32_t frameCount = 0;
-    int touchErrStreak = 0;
-
-    while (true) {
-        const uint64_t nowMs = platform.nowMs();
-        if (yad::esp32wifi::hasIp()) {
-            engine.step(nowMs);
-        }
-
-        bool forceRender = false;
-
-        if (touch != nullptr && nowMs >= nextTouchPollMs) {
-            if (esp_lcd_touch_read_data(touch) == ESP_OK) {
-                touchErrStreak = 0;
-                nextTouchPollMs = nowMs + 25;
-                esp_lcd_touch_point_data_t pt = {};
-                uint8_t cnt = 0;
-                const bool pressed = (esp_lcd_touch_get_data(touch, &pt, &cnt, 1) == ESP_OK) && cnt > 0;
-                if (pressed && (nowMs - lastTouchMs) >= 260) {
-                    lastTouchMs = nowMs;
-#if CONFIG_YAD_ORIENTATION_LANDSCAPE
-                    const int rx = static_cast<int>(pt.y);
-                    const int ry = (kRenderH - 1) - static_cast<int>(pt.x);
-#else
-                    const int rx = static_cast<int>(pt.x);
-                    const int ry = static_cast<int>(pt.y);
-#endif
-                    ESP_LOGI(TAG, "Touch tap at (%d, %d)", rx, ry);
-                    if (engine.handleTap(rx, ry)) {
-                        forceRender = true;
-                    } else if (!engine.hasPageSwitcher() && engine.pageCount() > 1) {
-                        if (rx < kRenderW / 2) engine.prevPage();
-                        else engine.nextPage();
-                        forceRender = true;
-                    }
-                }
-            } else {
-                ++touchErrStreak;
-                nextTouchPollMs = nowMs + (touchErrStreak >= 5 ? 1000 : 100);
-            }
-        }
-
-        const uint64_t frameNowMs = platform.nowMs();
-        const bool scheduledTick = (frameNowMs >= nextRenderMs);
-
-        if (forceRender || scheduledTick) {
-            if (scheduledTick) {
-                const std::time_t sysWall = platform.nowWallSec();
-                if (renderWallSec == 0 || std::llabs(static_cast<long long>(sysWall - (renderWallSec + 1))) > 1) {
-                    renderWallSec = sysWall;
-                } else {
-                    renderWallSec += 1;
-                }
-                nextRenderMs += kRenderPeriodMs;
-                if (frameNowMs >= nextRenderMs + kRenderPeriodMs) {
-                    nextRenderMs = frameNowMs + kRenderPeriodMs;
-                }
-            } else if (renderWallSec == 0) {
-                renderWallSec = platform.nowWallSec();
-            }
-
-            engine.beginFrame(frameNowMs, renderWallSec, scheduledTick);
-            flushPreparedFrame(panel, engine, dmaStripBuf);
-            const uint64_t renderMs = platform.nowMs() - frameNowMs;
-
-            if (scheduledTick) {
-                ++frameCount;
-                if (frameCount == 1) {
-                    ESP_LOGI(TAG, "First frame flushed (%dx%d strip=%d, render_ms=%llu, ha=%d)",
-                             engine.width(), engine.height(), engine.stripHeight(),
-                             static_cast<unsigned long long>(renderMs), engine.haConnected() ? 1 : 0);
-                    ESP_LOGI(TAG, "Heap: internal free=%u largest=%u | psram free=%u",
-                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
-                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
-                }
-                static uint64_t lastPhotoLogMs = 0;
-                if (const auto pd = engine.photoDiagnostics();
-                    pd.enabled && pd.activeOnPage && frameNowMs - lastPhotoLogMs >= 10000) {
-                    lastPhotoLogMs = frameNowMs;
-                    ESP_LOGI(TAG, "[photo] ok=%llu fail=%llu %dx%d->%dx%d %uB fetch=%u decode=%u ms psram_free=%u%s%s",
-                             static_cast<unsigned long long>(pd.okCount),
-                             static_cast<unsigned long long>(pd.failCount), pd.srcW, pd.srcH, pd.outW, pd.outH,
-                             static_cast<unsigned>(pd.lastBytes), static_cast<unsigned>(pd.lastFetchMs),
-                             static_cast<unsigned>(pd.lastDecodeMs),
-                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
-                             pd.lastError.empty() ? "" : " err=", pd.lastError.c_str());
-                }
-            }
-        }
-
-        vTaskDelay(pdMS_TO_TICKS((yad::esp32wifi::hasIp() && engine.hasActiveWork()) ? 1 : 10));
-    }
+    yad::esp32app::run(b, reinterpret_cast<const char *>(dashboard_json_start),
+                       static_cast<size_t>(dashboard_json_end - dashboard_json_start));
 }

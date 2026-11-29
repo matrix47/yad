@@ -1,0 +1,282 @@
+#include "esp32_app.hpp"
+
+#ifdef ESP_PLATFORM
+#include "esp32_platform.hpp"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <vector>
+
+namespace yad {
+namespace esp32app {
+
+void pumpStep(YadEngine &engine) {
+    if (esp32wifi::hasIp()) engine.step();
+}
+
+namespace {
+
+struct ChartCadenceTracker {
+    uint64_t lastSeenPollCount = 0;
+    uint64_t lastSeenFailCount = 0;
+    uint64_t lastSeenSlowCount = 0;
+    uint64_t lastChartFrameMs = 0;
+    uint32_t updatesOnPage = 0;
+};
+
+class Diagnostics {
+public:
+    Diagnostics(const char *tag, YadEngine &engine) : tag_(tag), engine_(engine) {
+        trackers_.resize(engine.exporterCount());
+    }
+
+    void onPageChanged(int page) {
+        const auto diags = engine_.exporterDiagnostics();
+        for (size_t i = 0; i < trackers_.size() && i < diags.size(); ++i) {
+            trackers_[i].lastSeenPollCount = diags[i].pollCount;
+            trackers_[i].lastChartFrameMs = 0;
+            trackers_[i].updatesOnPage = 0;
+        }
+        ESP_LOGI(tag_, "Switched to page %d/%d", page + 1, engine_.pageCount());
+    }
+
+    void onScheduledFrame(uint64_t frameNowMs, uint64_t renderMs) {
+        ++frameCount_;
+        if (frameCount_ == 1) {
+            ESP_LOGI(tag_, "First frame flushed (%dx%d strip=%d, render_ms=%llu, ha=%d)",
+                     engine_.width(), engine_.height(), engine_.stripHeight(),
+                     static_cast<unsigned long long>(renderMs), engine_.haConnected() ? 1 : 0);
+            ESP_LOGI(tag_, "Heap: internal free=%u largest=%u | psram free=%u",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+        }
+
+        const bool haNow = engine_.haConnected();
+        if (haNow != lastHaConnected_ || (!haNow && engine_.haError() != lastHaErr_)) {
+            lastHaConnected_ = haNow;
+            lastHaErr_ = engine_.haError();
+            ESP_LOGI(tag_, "[ha] connected=%d status=%s", haNow ? 1 : 0, lastHaErr_.c_str());
+        }
+
+        const auto diags = engine_.exporterDiagnostics();
+        for (size_t i = 0; i < diags.size() && i < trackers_.size(); ++i) {
+            const auto &d = diags[i];
+            auto &tr = trackers_[i];
+            if (d.failCount != tr.lastSeenFailCount) {
+                tr.lastSeenFailCount = d.failCount;
+                ESP_LOGW(tag_, "[fail %s] fails=%llu dur=%u ms err=%s", d.name.c_str(),
+                         static_cast<unsigned long long>(d.failCount), static_cast<unsigned>(d.lastDurationMs),
+                         d.lastError.c_str());
+            }
+            if (d.slowPollCount != tr.lastSeenSlowCount) {
+                tr.lastSeenSlowCount = d.slowPollCount;
+                ESP_LOGW(tag_, "[slow %s] #%llu %s", d.name.c_str(),
+                         static_cast<unsigned long long>(d.slowPollCount), d.lastSlowPoll.c_str());
+            }
+            if (!d.activeOnPage || d.pollCount == tr.lastSeenPollCount) continue;
+            const uint64_t chartDt = (tr.lastChartFrameMs > 0) ? (frameNowMs - tr.lastChartFrameMs) : 0;
+            const uint64_t ageMs = (frameNowMs >= d.lastCompleteMs) ? (frameNowMs - d.lastCompleteMs) : 0;
+            tr.lastSeenPollCount = d.pollCount;
+            tr.lastChartFrameMs = frameNowMs;
+            ++tr.updatesOnPage;
+            if (tr.updatesOnPage <= 3) {
+                ESP_LOGI(tag_, "[poll %s] #%llu scrape=%u ms (gz=%u ms, %u B) ready_lead=%llu ms chart_dt=%llu ms",
+                         d.name.c_str(), static_cast<unsigned long long>(d.pollCount),
+                         static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastParseMs),
+                         static_cast<unsigned>(d.lastBytes), static_cast<unsigned long long>(ageMs),
+                         static_cast<unsigned long long>(chartDt));
+            } else if (chartDt < 1500 || chartDt > 2500 || d.lastDurationMs > 800) {
+                ESP_LOGW(tag_, "[cadence %s] chart_dt=%llu ms scrape=%u ms (gz=%u ms, max=%u ms, fails=%llu) ready_lead=%llu ms render=%llu ms",
+                         d.name.c_str(), static_cast<unsigned long long>(chartDt),
+                         static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastParseMs),
+                         static_cast<unsigned>(d.maxDurationMs), static_cast<unsigned long long>(d.failCount),
+                         static_cast<unsigned long long>(ageMs), static_cast<unsigned long long>(renderMs));
+            }
+        }
+
+        if (frameNowMs - lastDiagLogMs_ < 10000) return;
+        lastDiagLogMs_ = frameNowMs;
+        std::string summary;
+        for (const auto &d : diags) {
+            if (!d.activeOnPage) continue;
+            char item[80];
+            std::snprintf(item, sizeof(item), " %s=%u(gz%u)/%ums(f=%llu)", d.name.c_str(),
+                          static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastParseMs),
+                          static_cast<unsigned>(d.maxDurationMs), static_cast<unsigned long long>(d.failCount));
+            summary += item;
+        }
+        // Live link quality: if a stall coincides with rssi dropping (or ch/bssid changing),
+        // it's the radio, not the code or the hosts.
+        wifi_ap_record_t apInfo = {};
+        const bool haveAp = (esp_wifi_sta_get_ap_info(&apInfo) == ESP_OK);
+        ESP_LOGI(tag_, "[wifi] ssid=%s rssi=%d ch=%d bssid=%02x:%02x:%02x:%02x:%02x:%02x",
+                 esp32wifi::currentSsid(), haveAp ? static_cast<int>(apInfo.rssi) : 0, haveAp ? apInfo.primary : 0,
+                 apInfo.bssid[0], apInfo.bssid[1], apInfo.bssid[2], apInfo.bssid[3], apInfo.bssid[4], apInfo.bssid[5]);
+        // stack_free: lowest free main-task stack seen so far (bytes); deep scrape/inflate/photo paths
+        // run from engine.step(), also mid-frame, so keep an eye on it.
+        ESP_LOGI(tag_, "[diag p%d] render=%llu ms ha=%d sram=%u/%u stack_free=%u |%s", engine_.currentPage() + 1,
+                 static_cast<unsigned long long>(renderMs), engine_.haConnected() ? 1 : 0,
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), summary.c_str());
+        if (const auto pd = engine_.photoDiagnostics(); pd.enabled && pd.activeOnPage) {
+            ESP_LOGI(tag_, "[photo] ok=%llu fail=%llu %dx%d->%dx%d %uB fetch=%u decode=%u ms psram_free=%u%s%s",
+                     static_cast<unsigned long long>(pd.okCount), static_cast<unsigned long long>(pd.failCount),
+                     pd.srcW, pd.srcH, pd.outW, pd.outH, static_cast<unsigned>(pd.lastBytes),
+                     static_cast<unsigned>(pd.lastFetchMs), static_cast<unsigned>(pd.lastDecodeMs),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                     pd.lastError.empty() ? "" : " err=", pd.lastError.c_str());
+        }
+        // Where the scrape time goes: conn (0 = keep-alive), ttfb = request->first byte,
+        // srv = slowest collector on the host itself. ttfb >> srv => network/ESP, not the host.
+        for (const auto &d : diags) {
+            if (!d.activeOnPage) continue;
+            ESP_LOGI(tag_, "[timing %s] total=%u conn=%u%s ttfb=%u srv=%d(%s) body=%u gz=%u ms %uB%s ka_abort=%llu%s%s",
+                     d.name.c_str(), static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastConnectMs),
+                     d.reusedKeepAlive ? "(ka)" : "", static_cast<unsigned>(d.lastTtfbMs),
+                     static_cast<int>(d.serverMs), d.slowCollector.empty() ? "-" : d.slowCollector.c_str(),
+                     static_cast<unsigned>(d.lastBodyMs), static_cast<unsigned>(d.lastParseMs),
+                     static_cast<unsigned>(d.lastBytes), d.filtered ? "" : " UNFILTERED(collect[] rejected)",
+                     static_cast<unsigned long long>(d.kaAbortCount), d.lastError.empty() ? "" : " err=",
+                     d.lastError.c_str());
+        }
+    }
+
+private:
+    const char *tag_;
+    YadEngine &engine_;
+    std::vector<ChartCadenceTracker> trackers_;
+    uint32_t frameCount_ = 0;
+    uint64_t lastDiagLogMs_ = 0;
+    bool lastHaConnected_ = false;
+    std::string lastHaErr_;
+};
+
+}  // namespace
+
+void run(Board &b, const char *dashboardJson, size_t dashboardLen) {
+    const char *TAG = b.tag;
+    if (b.displayBeforeWifi && b.initDisplay) b.initDisplay();
+
+    static Esp32Platform platform;
+    if (b.haToken && std::strlen(b.haToken) > 0) platform.setToken(b.haToken);
+
+    // Heap-allocated once: the engine is large and app_main's stack is small.
+    static YadEngine *enginePtr =
+        new YadEngine(platform, b.renderW, b.renderH, PixelFormat::RGB565, b.engineStripLines);
+    YadEngine &engine = *enginePtr;
+
+    std::string hostname = b.defaultHostname ? b.defaultHostname : "";
+    {
+        while (dashboardLen > 0 && dashboardJson[dashboardLen - 1] == '\0') --dashboardLen;
+        DashboardConfig dashCfg;
+        std::string cfgErr;
+        if (!DashboardConfig::loadFromJson(dashboardJson, dashboardLen, dashCfg, &cfgErr)) {
+            ESP_LOGE(TAG, "Failed to parse embedded dashboard.json: %s", cfgErr.c_str());
+        } else {
+            if (!dashCfg.hostname.empty()) hostname = dashCfg.hostname;
+            engine.setConfig(std::move(dashCfg));
+            ESP_LOGI(TAG, "Dashboard config loaded (%d pages, %d exporters)", engine.pageCount(),
+                     static_cast<int>(engine.exporterCount()));
+        }
+    }
+
+    b.wifi.hostname = hostname;
+    b.wifi.logTag = TAG;
+    esp32wifi::start(b.wifi);
+
+    if (!b.displayBeforeWifi && b.initDisplay) b.initDisplay();
+    const bool hasInput = b.initInput ? b.initInput() : false;
+    ESP_LOGI(TAG, "Input status: %s", hasInput ? "ok" : "disabled");
+
+    Diagnostics diag(TAG, engine);
+
+    // Hard 1 Hz render metronome; wall-clock ticks +1 s on every scheduled render and resyncs
+    // automatically when SNTP jumps.
+    constexpr uint64_t kRenderPeriodMs = 1000;
+    uint64_t nextRenderMs = platform.nowMs();
+    std::time_t renderWallSec = 0;
+    uint64_t nextTouchPollMs = 0;
+    uint64_t lastTouchMs = 0;
+    int touchErrStreak = 0;
+    int lastPage = engine.currentPage();
+
+    while (true) {
+        const uint64_t nowMs = platform.nowMs();
+        if (esp32wifi::hasIp()) engine.step(nowMs);
+
+        bool forceRender = false;
+
+        if (hasInput && b.readTouch && nowMs >= nextTouchPollMs) {
+            bool pressed = false;
+            int x = 0, y = 0;
+            if (b.readTouch(pressed, x, y)) {
+                touchErrStreak = 0;
+                nextTouchPollMs = nowMs + 25;
+                if (pressed && (nowMs - lastTouchMs) >= 260) {
+                    lastTouchMs = nowMs;
+                    ESP_LOGI(TAG, "Touch tap at (%d, %d)", x, y);
+                    if (engine.handleTap(x, y)) {
+                        forceRender = true;
+                    } else if (!engine.hasPageSwitcher() && engine.pageCount() > 1) {
+                        if (x < b.renderW / 2) engine.prevPage();
+                        else engine.nextPage();
+                        forceRender = true;
+                    }
+                }
+            } else {
+                ++touchErrStreak;
+                nextTouchPollMs = nowMs + (touchErrStreak >= 5 ? 1000 : 100);
+            }
+        }
+        if (hasInput && b.pollButton) {
+            const Nav nav = b.pollButton(nowMs);
+            if (nav == Nav::Next) engine.nextPage();
+            if (nav == Nav::Prev) engine.prevPage();
+            if (nav != Nav::None) forceRender = true;
+        }
+
+        if (engine.currentPage() != lastPage) {
+            lastPage = engine.currentPage();
+            diag.onPageChanged(lastPage);
+        }
+
+        const uint64_t frameNowMs = platform.nowMs();
+        const bool scheduledTick = (frameNowMs >= nextRenderMs);
+        if (forceRender || scheduledTick) {
+            if (scheduledTick) {
+                const std::time_t sysWall = platform.nowWallSec();
+                if (renderWallSec == 0 || std::llabs(static_cast<long long>(sysWall - (renderWallSec + 1))) > 1) {
+                    renderWallSec = sysWall;
+                } else {
+                    renderWallSec += 1;
+                }
+                nextRenderMs += kRenderPeriodMs;
+                if (frameNowMs >= nextRenderMs + kRenderPeriodMs) nextRenderMs = frameNowMs + kRenderPeriodMs;
+            } else if (renderWallSec == 0) {
+                renderWallSec = platform.nowWallSec();
+            }
+
+            engine.beginFrame(frameNowMs, renderWallSec, scheduledTick);
+            b.flushFrame(engine);
+            const uint64_t renderMs = platform.nowMs() - frameNowMs;
+            if (scheduledTick) diag.onScheduledFrame(frameNowMs, renderMs);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS((esp32wifi::hasIp() && engine.hasActiveWork()) ? 1 : b.idleDelayMs));
+    }
+}
+
+}  // namespace esp32app
+}  // namespace yad
+#endif

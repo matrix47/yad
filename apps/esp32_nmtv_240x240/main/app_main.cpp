@@ -6,19 +6,16 @@
 #include "driver/spi_master.h"
 #include "driver/touch_pad.h"
 #include "esp_err.h"
-#include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
-#include "esp_netif.h"
-#include "esp_netif_sntp.h"
 #include "esp_wifi.h"
+#include "esp32_app.hpp"
 #include "esp32_wifi.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "nvs_flash.h"
 
 #include <algorithm>
 #include <cassert>
@@ -170,23 +167,7 @@ static bool initTouchButton() {
     return true;
 }
 
-static void initWifiAndTime(const std::string &hostname) {
-    yad::esp32wifi::Options o;
-    o.hostname = hostname;
-    o.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
-                  {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};
-    o.ntpServer = CONFIG_YAD_NTP_SERVER;
-    o.tz = CONFIG_YAD_TZ_STRING;
-    o.logTag = TAG;
-    yad::esp32wifi::start(o);
-}
-
-static void renderAndFlushStrips(esp_lcd_panel_handle_t panel,
-                                 yad::YadEngine &engine,
-                                 uint16_t *dmaBuf,
-                                 bool sampleSensors,
-                                 std::time_t nowWallSec) {
-    engine.beginFrame(sampleSensors, nowWallSec);
+static void flushFrame(esp_lcd_panel_handle_t panel, yad::YadEngine &engine, uint16_t *dmaBuf) {
     for (int y0 = 0; y0 < kPanelH; y0 += kStripLines) {
         const yad::Framebuffer &strip = engine.renderStrip(y0, kStripLines);
         const int rows = strip.stripHeight();
@@ -198,136 +179,71 @@ static void renderAndFlushStrips(esp_lcd_panel_handle_t panel,
         }
         ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y0, kPanelW, y0 + rows, dmaBuf));
         // Keep sockets serviced mid-frame (same as esp1/esp2) so responses never wait out a render.
-        if ((y0 / kStripLines) % 4 == 3) engine.step();
+        if ((y0 / kStripLines) % 4 == 3) yad::esp32app::pumpStep(engine);
     }
-}
-
-static bool parseEmbeddedConfig(yad::DashboardConfig &out, std::string *err) {
-    const auto *start = reinterpret_cast<const char *>(dashboard_json_start);
-    const auto *end = reinterpret_cast<const char *>(dashboard_json_end);
-    size_t len = (end > start) ? static_cast<size_t>(end - start) : 0;
-    while (len > 0 && start[len - 1] == '\0') {
-        --len;
-    }
-    return yad::DashboardConfig::loadFromJson(start, len, out, err);
 }
 
 }  // namespace
 
+static esp_lcd_panel_handle_t s_panel = nullptr;
+static uint16_t *s_dmaBuf = nullptr;
+
 extern "C" void app_main(void) {
-    esp_lcd_panel_handle_t panel = initDisplayPanel();
+    static yad::esp32app::Board b;
+    b.tag = TAG;
+    b.renderW = kPanelW;
+    b.renderH = kPanelH;
+    // Strip-mode engine: only 240 * kStripLines * 2 bytes of internal SRAM.
+    b.engineStripLines = kStripLines;
+    b.defaultHostname = CONFIG_YAD_HOSTNAME;
+    b.haToken = CONFIG_YAD_HA_TOKEN;
+    b.wifi.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
+                       {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};
+    b.wifi.ntpServer = CONFIG_YAD_NTP_SERVER;
+    b.wifi.tz = CONFIG_YAD_TZ_STRING;
+    b.displayBeforeWifi = true;  // grab the DMA strip buffer before Wi-Fi takes internal SRAM (no PSRAM)
+    b.idleDelayMs = 20;
 
-    // Single DMA-capable strip swap buffer (only 3.8 KB at 8 lines, or 480 B at 1 line!)
-    auto *dmaBuf = static_cast<uint16_t *>(
-        heap_caps_malloc(kPanelW * kStripLines * sizeof(uint16_t), MALLOC_CAP_DMA));
-    assert(dmaBuf != nullptr);
-    std::fill_n(dmaBuf, kPanelW * kStripLines, uint16_t{0});
-    for (int y0 = 0; y0 < kPanelH; y0 += kStripLines) {
-        const int y1 = std::min(kPanelH, y0 + kStripLines);
-        ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y0, kPanelW, y1, dmaBuf));
-    }
-
-    yad::Esp32Platform platform;
-    if (std::strlen(CONFIG_YAD_HA_TOKEN) > 0) {
-        platform.setToken(CONFIG_YAD_HA_TOKEN);
-    }
-
-    // Strip-mode YadEngine: allocates only 240 * kStripLines * 2 bytes in internal SRAM!
-    yad::YadEngine engine(platform, kPanelW, kPanelH, yad::PixelFormat::RGB565, kStripLines);
-
-    std::string hostname = CONFIG_YAD_HOSTNAME;
-    {
-        yad::DashboardConfig dashCfg;
-        std::string cfgErr;
-        if (!parseEmbeddedConfig(dashCfg, &cfgErr)) {
-            ESP_LOGE(TAG, "Failed to parse embedded dashboard.json: %s", cfgErr.c_str());
-        } else {
-            if (!dashCfg.hostname.empty()) hostname = dashCfg.hostname;
-            engine.setConfig(std::move(dashCfg));
-            ESP_LOGI(TAG, "Dashboard config loaded (%d pages, %d exporters)",
-                     engine.pageCount(), static_cast<int>(engine.exporterCount()));
+    b.initDisplay = [] {
+        s_panel = initDisplayPanel();
+        // Single DMA-capable strip swap buffer (3.8 KB at 8 lines, 480 B at 1 line).
+        s_dmaBuf = static_cast<uint16_t *>(heap_caps_malloc(kPanelW * kStripLines * sizeof(uint16_t), MALLOC_CAP_DMA));
+        assert(s_dmaBuf != nullptr);
+        std::fill_n(s_dmaBuf, kPanelW * kStripLines, uint16_t{0});
+        for (int y0 = 0; y0 < kPanelH; y0 += kStripLines) {
+            const int y1 = std::min(kPanelH, y0 + kStripLines);
+            ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y0, kPanelW, y1, s_dmaBuf));
         }
-    }
-
-    initWifiAndTime(hostname);
-    const bool hasTouch = initTouchButton();
-
-    constexpr uint64_t kRenderPeriodMs = 1000;
-    uint64_t nextRenderMs = platform.nowMs();
-    std::time_t renderWallSec = 0;
-    uint64_t nextTouchPollMs = 0;
-    uint64_t pressStartMs = 0;
-    bool isPressed = false;
-    bool longHandled = false;
-    uint32_t frameCount = 0;
-
-    while (true) {
-        const uint64_t nowMs = platform.nowMs();
-        engine.step(nowMs);
-
-        bool forceRender = false;
-
-        if (hasTouch && nowMs >= nextTouchPollMs) {
-            nextTouchPollMs = nowMs + 35;
-            uint16_t val = 0;
-            if (touch_pad_read_filtered(kTouchPad, &val) == ESP_OK && s_touchBaseline > 0) {
-                const uint16_t pressThresh = static_cast<uint16_t>((s_touchBaseline * 78u) / 100u);
-                const uint16_t releaseThresh = static_cast<uint16_t>((s_touchBaseline * 88u) / 100u);
-                if (!isPressed && val < pressThresh) {
-                    isPressed = true;
-                    longHandled = false;
-                    pressStartMs = nowMs;
-                } else if (isPressed) {
-                    if (!longHandled && (nowMs - pressStartMs) >= 650) {
-                        longHandled = true;
-                        engine.prevPage();
-                        forceRender = true;
-                        ESP_LOGI(TAG, "Touch long-press -> page %d/%d", engine.currentPage() + 1, engine.pageCount());
-                    }
-                    if (val > releaseThresh) {
-                        if (!longHandled && (nowMs - pressStartMs) >= 40) {
-                            engine.nextPage();
-                            forceRender = true;
-                            ESP_LOGI(TAG, "Touch tap -> page %d/%d", engine.currentPage() + 1, engine.pageCount());
-                        }
-                        isPressed = false;
-                    }
-                }
+    };
+    b.initInput = [] { return initTouchButton(); };
+    // Top touch button: tap = next page, long-press (0.65 s) = previous page.
+    b.pollButton = [](uint64_t nowMs) {
+        static uint64_t nextPollMs = 0, pressStartMs = 0;
+        static bool isPressed = false, longHandled = false;
+        if (nowMs < nextPollMs) return yad::esp32app::Nav::None;
+        nextPollMs = nowMs + 35;
+        uint16_t val = 0;
+        if (touch_pad_read_filtered(kTouchPad, &val) != ESP_OK || s_touchBaseline == 0) return yad::esp32app::Nav::None;
+        const uint16_t pressThresh = static_cast<uint16_t>((s_touchBaseline * 78u) / 100u);
+        const uint16_t releaseThresh = static_cast<uint16_t>((s_touchBaseline * 88u) / 100u);
+        if (!isPressed && val < pressThresh) {
+            isPressed = true;
+            longHandled = false;
+            pressStartMs = nowMs;
+        } else if (isPressed) {
+            if (!longHandled && (nowMs - pressStartMs) >= 650) {
+                longHandled = true;
+                return yad::esp32app::Nav::Prev;
+            }
+            if (val > releaseThresh) {
+                isPressed = false;
+                if (!longHandled && (nowMs - pressStartMs) >= 40) return yad::esp32app::Nav::Next;
             }
         }
+        return yad::esp32app::Nav::None;
+    };
+    b.flushFrame = [](yad::YadEngine &engine) { flushFrame(s_panel, engine, s_dmaBuf); };
 
-        const uint64_t frameNowMs = platform.nowMs();
-        const bool scheduledTick = (frameNowMs >= nextRenderMs);
-
-        if (forceRender || scheduledTick) {
-            if (scheduledTick) {
-                const std::time_t sysWall = platform.nowWallSec();
-                if (renderWallSec == 0 || std::llabs(static_cast<long long>(sysWall - (renderWallSec + 1))) > 1) {
-                    renderWallSec = sysWall;
-                } else {
-                    renderWallSec += 1;
-                }
-                nextRenderMs += kRenderPeriodMs;
-                if (frameNowMs >= nextRenderMs + kRenderPeriodMs) {
-                    nextRenderMs = frameNowMs + kRenderPeriodMs;
-                }
-            } else if (renderWallSec == 0) {
-                renderWallSec = platform.nowWallSec();
-            }
-
-            renderAndFlushStrips(panel, engine, dmaBuf, scheduledTick, renderWallSec);
-            if (scheduledTick) {
-                ++frameCount;
-                if (frameCount == 1) {
-                    ESP_LOGI(TAG, "First frame flushed (%dx%d strip=%d, ha=%d) | internal free=%u largest=%u",
-                             engine.width(), engine.height(), engine.stripHeight(),
-                             engine.haConnected() ? 1 : 0,
-                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-                }
-            }
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(engine.hasActiveWork() ? 1 : 20));
-    }
+    yad::esp32app::run(b, reinterpret_cast<const char *>(dashboard_json_start),
+                       static_cast<size_t>(dashboard_json_end - dashboard_json_start));
 }
