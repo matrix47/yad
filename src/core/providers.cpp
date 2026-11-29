@@ -435,6 +435,14 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         }
         out.set(np + "rx_bps", rxBps);
         out.set(np + "tx_bps", txBps);
+        if (dev == autoNetDev_) {
+            // "auto" alias: the host's main physical interface, for cards that don't know its name.
+            const std::string ap = pfx + "net.auto.";
+            out.set(ap + "up", ns.hasUp ? ns.up : true);
+            out.set(ap + "rx_bps", rxBps);
+            out.set(ap + "tx_bps", txBps);
+            out.set(ap + "iface", dev);
+        }
     }
 
     if (!curGpus_.empty()) {
@@ -533,6 +541,36 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     }
 }
 
+static bool isVirtualNetDevice(const std::string &d) {
+    static const char *const kPrefixes[] = {"lo", "docker", "veth", "br-", "virbr", "wg", "tun", "tap",
+                                            "vmnet", "vboxnet", "zt", "tailscale", "cni", "flannel",
+                                            "cali", "dummy", "ifb", "sit", "ip6tnl", "gre", "podman", "lxc"};
+    for (const char *p : kPrefixes) {
+        if (d.rfind(p, 0) == 0) return true;
+    }
+    return false;
+}
+
+void NodeExporterParser::pickAutoNetDevice() {
+    // Keep the current choice while it exists and is up, so the card doesn't hop between NICs.
+    auto cur = curNet_.find(autoNetDev_);
+    if (cur != curNet_.end() && (!cur->second.hasUp || cur->second.up)) return;
+    std::string best;
+    double bestBytes = -1.0;
+    bool bestUp = false;
+    for (const auto &[dev, ns] : curNet_) {
+        if (isVirtualNetDevice(dev)) continue;
+        const bool up = !ns.hasUp || ns.up;
+        const double bytes = ns.rxBytes + ns.txBytes;
+        if ((up && !bestUp) || (up == bestUp && bytes > bestBytes)) {
+            best = dev;
+            bestBytes = bytes;
+            bestUp = up;
+        }
+    }
+    if (!best.empty()) autoNetDev_ = best;
+}
+
 void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnprefixed) {
     if (!lineBuf_.empty()) {
         if (lineBuf_.back() == '\r') lineBuf_.pop_back();
@@ -596,6 +634,7 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
         cpuTempC_ = thermalZoneCpuTempC_;
     }
 
+    pickAutoNetDevice();
     ++pollSeq_;
     writeMetrics(prefix_, cpuPct, dtSec, out);
     if (alsoWriteUnprefixed && !prefix_.empty()) {

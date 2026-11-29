@@ -34,6 +34,8 @@ in the header when the card is short). Options in `card_params`:
   (recovers once a burst scrolls off); `linear` scales to `max_mbps`.
 - `max_mbps`: link speed for the top of the scale (default 1000). `log_min_bps`: bottom (default 1000).
 - `style`: `graph` (default) or `bars` for the previous current-rate bars.
+- `iface`: interface name, or `auto` for the host's main physical interface (the busiest one that
+  is up, ignoring `lo`, Docker/bridge/veth, WireGuard/tun/tap and similar virtual devices).
 
 ## Immich photo frame page
 
