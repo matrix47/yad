@@ -12,7 +12,7 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 ## Features
 - Pure C++17 `RGB32` (`0xFFRRGGBB`) and `RGB565` software framebuffer
 - Shared JSON layout schema (`pages`, `rows`, `columns`, `card_type`, `ninepatch`, `theme`)
-- Built-in cards: `clock`, `weather`, `btop_bar`, `net_activity`, `ha_binary`/`sensor_dot`, `ha_sensor`, `placeholder`
+- Built-in cards: `clock`, `weather`, `btop_bar`, `net_activity`, `disk_activity`, `ha_binary`/`sensor_dot`, `ha_sensor`, `placeholder`
 - Pure C++ HTTP/1.1 (`Content-Length` + `chunked`) & RFC 6455 WebSocket client over non-blocking TCP / `mbedtls3`
 - Multi-host named `node_exporters` (including `node_gpu_*` multi-GPU metrics) + Home Assistant WebSocket (`ws://`/`wss://`) + Linux `/proc`/NVML local fallback
 
@@ -36,6 +36,22 @@ in the header when the card is short). Options in `card_params`:
 - `style`: `graph` (default) or `bars` for the previous current-rate bars.
 - `iface`: interface name, or `auto` for the host's main physical interface (the busiest one that
   is up, ignoring `lo`, Docker/bridge/veth, WireGuard/tun/tap and similar virtual devices).
+
+## Disks
+
+`disk_activity` cards are `net_activity` graphs for a disk: reads (green, `R`) grow up, writes
+(blue, `W`) grow down. All the options above apply, except:
+
+- `disk`: the disk's udev serial (`ID_SERIAL_SHORT`, as in `udevadm info -q property /dev/sdb` or
+  node_exporter's `node_disk_info{serial=...}`), which survives `sdX` renumbering. A kernel name
+  such as `sdb` or `nvme0n1` also works.
+- `max_mbs`: top of the scale in MB/s. By default this comes from the disk type:
+  300 MB/s for an HDD, 600 MB/s for a SATA SSD, 4000 MB/s for NVMe. `log_min_bps` defaults to 4096.
+
+Both the local provider and node_exporter (`diskstats` + `filesystem` collectors) publish, under
+`disk.<serial>.` and `disk.<kernel name>.`: `rd_bps`, `wr_bps`, `max_bps`, and the space used across all
+of the disk's mounted partitions as `used_pct`, `used_gb`, `total_gb` and `detail` (`152/450G`), for
+`btop_bar` cards with `"show_graph": false`.
 
 ## Immich photo frame page
 

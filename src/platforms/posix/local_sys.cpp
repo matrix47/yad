@@ -1,6 +1,8 @@
 #include "yad/posix_platform.hpp"
+#include "yad/providers.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +12,9 @@
 #include <dlfcn.h>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unordered_set>
 #include <unordered_map>
 #include <vector>
 
@@ -85,6 +90,8 @@ public:
         sampleMemory(out);
         sampleGpu(out);
         sampleNetwork(out, dtSec);
+        sampleDisks(out);
+        sampleDiskIo(out, dtSec);
     }
 
 private:
@@ -265,6 +272,133 @@ private:
         out.set("gpu.mem_detail", "N/A");
     }
 
+    // Map a block device name (partition or whole disk) to its whole-disk name.
+    static std::string parentDiskOf(const std::string &dev) {
+        const std::string sys = "/sys/class/block/" + dev;
+        struct stat sb {};
+        if (::stat((sys + "/partition").c_str(), &sb) != 0) return dev;  // already a disk
+        char resolved[PATH_MAX];
+        if (!::realpath(sys.c_str(), resolved)) return dev;
+        std::string path = resolved;
+        path.resize(path.find_last_of('/'));
+        return path.substr(path.find_last_of('/') + 1);
+    }
+
+    // udev's ID_SERIAL_SHORT for a disk -- the same value node_exporter reports as
+    // node_disk_info{serial=...}, so configs can use one stable key for local and remote hosts.
+    static std::string udevSerialOf(const std::string &disk) {
+        const std::string mm = readFirstLine("/sys/class/block/" + disk + "/dev");
+        if (mm.empty()) return {};
+        std::ifstream ifs("/run/udev/data/b" + mm);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (line.rfind("E:ID_SERIAL_SHORT=", 0) == 0) return line.substr(18);
+        }
+        return {};
+    }
+
+    // Whole disks under /sys/block with their udev serial and rotational flag. Refreshed with
+    // the slow disk-usage pass so hotplugged disks show up within a few seconds.
+    void refreshDiskMeta() {
+        diskMeta_.clear();
+        DIR *dir = ::opendir("/sys/block");
+        if (!dir) return;
+        while (struct dirent *ent = ::readdir(dir)) {
+            const std::string dev = ent->d_name;
+            if (dev[0] == '.' || dev.rfind("loop", 0) == 0 || dev.rfind("ram", 0) == 0 ||
+                dev.rfind("zram", 0) == 0 || dev.rfind("sr", 0) == 0) {
+                continue;
+            }
+            DiskMeta m;
+            m.serial = udevSerialOf(dev);
+            m.rotational = readFirstLine("/sys/block/" + dev + "/queue/rotational") == "1";
+            diskMeta_[dev] = std::move(m);
+        }
+        ::closedir(dir);
+    }
+
+    // Throughput per whole disk: disk.<dev|serial>.{rd_bps,wr_bps,max_bps}. /sys/block/<dev>/stat
+    // fields 3 and 7 are sectors read/written, always in 512-byte units.
+    void sampleDiskIo(Snapshot &out, double dtSec) {
+        for (const auto &[dev, meta] : diskMeta_) {
+            std::istringstream iss(readFirstLine("/sys/block/" + dev + "/stat"));
+            uint64_t f[7] = {};
+            for (auto &v : f) iss >> v;
+            if (!iss) continue;
+            const uint64_t rd = f[2] * 512ull, wr = f[6] * 512ull;
+            double rdBps = 0.0, wrBps = 0.0;
+            auto it = prevDiskIo_.find(dev);
+            if (it != prevDiskIo_.end()) {
+                if (rd >= it->second.rx) rdBps = (rd - it->second.rx) / dtSec;
+                if (wr >= it->second.tx) wrBps = (wr - it->second.tx) / dtSec;
+            }
+            prevDiskIo_[dev] = {rd, wr};
+            const double maxBps = diskMaxBpsHint(dev, meta.rotational);
+            for (const std::string *name : {&dev, meta.serial.empty() ? nullptr : &meta.serial}) {
+                if (!name) continue;
+                const std::string pfx = "disk." + *name + ".";
+                out.set(pfx + "rd_bps", rdBps);
+                out.set(pfx + "wr_bps", wrBps);
+                out.set(pfx + "max_bps", maxBps);
+            }
+        }
+    }
+
+    // Filesystem usage per whole disk: disk.<dev>.{used_pct,used_gb,total_gb,detail}
+    // (all mounted partitions of the disk summed), the same under disk.<udev serial>.
+    // for stable naming, plus disk.* for "/" to match the node_exporter keys. Usage moves slowly, so only re-stat every few seconds.
+    void sampleDisks(Snapshot &out) {
+        const auto now = std::chrono::steady_clock::now();
+        if (hasDiskSample_ && now - lastDiskTime_ < std::chrono::seconds(5)) {
+            for (const auto &kv : diskCache_) writeDiskUsage(out, kv.first, kv.second.used, kv.second.total);
+            return;
+        }
+        lastDiskTime_ = now;
+        hasDiskSample_ = true;
+        diskCache_.clear();
+        refreshDiskMeta();
+
+        std::ifstream ifs("/proc/self/mounts");
+        if (!ifs.is_open()) return;
+        std::unordered_set<std::string> seenFs;  // btrfs subvolumes etc. share one fs
+        std::string line;
+        while (std::getline(ifs, line)) {
+            std::istringstream iss(line);
+            std::string src, mnt;
+            if (!(iss >> src >> mnt)) continue;
+            if (src.rfind("/dev/", 0) != 0) continue;
+            // /proc/mounts escapes spaces etc. as octal (\040)
+            std::string mp;
+            for (size_t i = 0; i < mnt.size(); ++i) {
+                if (mnt[i] == '\\' && i + 3 < mnt.size()) {
+                    mp.push_back(static_cast<char>(std::strtol(mnt.substr(i + 1, 3).c_str(), nullptr, 8)));
+                    i += 3;
+                } else {
+                    mp.push_back(mnt[i]);
+                }
+            }
+            char resolved[PATH_MAX];
+            const std::string devPath = ::realpath(src.c_str(), resolved) ? std::string(resolved) : src;
+            const std::string dev = devPath.substr(devPath.find_last_of('/') + 1);
+            struct statvfs vfs {};
+            if (::statvfs(mp.c_str(), &vfs) != 0 || vfs.f_blocks == 0) continue;
+            const double total = double(vfs.f_blocks) * vfs.f_frsize;
+            const double used = double(vfs.f_blocks - vfs.f_bfree) * vfs.f_frsize;
+            if (mp == "/") diskCache_["disk."] = {used, total};
+            if (!seenFs.insert(dev).second) continue;
+            const std::string disk = parentDiskOf(dev);
+            auto meta = diskMeta_.find(disk);
+            const std::string serial = (meta != diskMeta_.end()) ? meta->second.serial : std::string();
+            for (const std::string &name : {disk, serial}) {
+                if (name.empty()) continue;
+                auto &d = diskCache_["disk." + name + "."];
+                d.used += used;
+                d.total += total;
+            }
+        }
+        for (const auto &kv : diskCache_) writeDiskUsage(out, kv.first, kv.second.used, kv.second.total);
+    }
+
     void sampleNetwork(Snapshot &out, double dtSec) {
         DIR *dir = ::opendir("/sys/class/net");
         if (!dir) return;
@@ -301,6 +435,13 @@ private:
     struct NetPrev { uint64_t rx = 0; uint64_t tx = 0; };
     std::unordered_map<std::string, NetPrev> prevNet_;
     std::chrono::steady_clock::time_point lastNetTime_;
+    struct DiskUsage { double used = 0.0; double total = 0.0; };
+    struct DiskMeta { std::string serial; bool rotational = false; };
+    std::unordered_map<std::string, DiskMeta> diskMeta_;
+    std::unordered_map<std::string, NetPrev> prevDiskIo_;  // rx = read bytes, tx = written bytes
+    std::unordered_map<std::string, DiskUsage> diskCache_;
+    std::chrono::steady_clock::time_point lastDiskTime_;
+    bool hasDiskSample_ = false;
 
     void *nvmlHandle_ = nullptr;
     bool nvmlAttempted_ = false;

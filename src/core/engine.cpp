@@ -151,7 +151,10 @@ static bool columnTargetsExporter(const ColumnConfig &col,
                                   bool isDefaultFallback,
                                   bool hasLocalSys) {
     const std::string ct = trimLower(col.cardType);
-    if (ct != "btop_bar" && ct != "net_activity" && ct != "ha_binary" && ct != "sensor_dot") return false;
+    if (ct != "btop_bar" && ct != "net_activity" && ct != "disk_activity" && ct != "ha_binary" &&
+        ct != "sensor_dot") {
+        return false;
+    }
     const ParamMap &p = col.cardParams;
     if ((ct == "ha_binary" || ct == "sensor_dot") &&
         !p.contains("node_exporter") && !p.contains("source_host") && p.getString("source").empty()) {
@@ -175,6 +178,7 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
     bool needLoad = false;
     bool needMem = false;
     bool needFs = false;
+    bool needDiskInfo = false;
     bool needHwmon = false;
     bool needNet = false;
     bool needTextfile = false;
@@ -188,6 +192,8 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
                 const std::string ct = trimLower(col.cardType);
                 if (ct == "net_activity") {
                     needNet = true;
+                } else if (ct == "disk_activity") {
+                    needDiskInfo = true;  // diskstats: byte counters + node_disk_info serial/rotational
                 } else if (ct == "btop_bar") {
                     const std::string s = trimLower(col.cardParams.getString("source"));
                     const std::string d = trimLower(col.cardParams.getString("detail_source"));
@@ -206,6 +212,11 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
                     }
                     if (s.rfind("disk.", 0) == 0 || d.rfind("disk.", 0) == 0) {
                         needFs = true;
+                        // disk.<serial>.* needs node_disk_info (diskstats) to map serial -> device
+                        auto perDisk = [](const std::string &k) {
+                            return k.rfind("disk.", 0) == 0 && k.find('.', 5) != std::string::npos;
+                        };
+                        if (perDisk(s) || perDisk(d)) needDiskInfo = true;
                     }
                     if (s.rfind("gpu.", 0) == 0 || d.rfind("gpu.", 0) == 0) {
                         needTextfile = true;
@@ -221,7 +232,7 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
         }
     }
 
-    if (!needCpu && !needCpuFreq && !needLoad && !needMem && !needFs &&
+    if (!needCpu && !needCpuFreq && !needLoad && !needMem && !needFs && !needDiskInfo &&
         !needHwmon && !needNet && !needTextfile && !needBtrfs && !needSystemd) {
         needCpu = needMem = needHwmon = needNet = needTextfile = true;
     }
@@ -237,6 +248,7 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
     if (needLoad) add("loadavg");
     if (needMem) add("meminfo");
     if (needFs) add("filesystem");
+    if (needDiskInfo) add("diskstats");
     if (needHwmon) add("hwmon");
     if (needNet) {
         add("netdev");

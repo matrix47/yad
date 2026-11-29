@@ -59,6 +59,21 @@ static Color btopThermalColor10(int pct10) {
     return lerpColor1024(orange, red, ((pct10 - 800) * 1024) / 200);
 }
 
+// net/disk_activity intensity ramps, by permille of the card's scale. Download/read reuses the
+// btop green->yellow->orange->red; upload/write runs blue->violet->magenta so the two halves stay
+// distinguishable at every level.
+static Color activityRxColor10(int pm) { return btopThermalColor10(pm); }
+static Color activityTxColor10(int pm) {
+    constexpr Color blue    = {0x00, 0xa5, 0xdb, 255, true};
+    constexpr Color violet  = {0x8e, 0x5c, 0xf6, 255, true};
+    constexpr Color magenta = {0xe8, 0x4f, 0xe0, 255, true};
+    constexpr Color pink    = {0xff, 0x3b, 0x8e, 255, true};
+    pm = std::clamp(pm, 0, 1000);
+    if (pm < 500) return lerpColor1024(blue, violet, (pm * 1024) / 500);
+    if (pm < 800) return lerpColor1024(violet, magenta, ((pm - 500) * 1024) / 300);
+    return lerpColor1024(magenta, pink, ((pm - 800) * 1024) / 200);
+}
+
 static std::string formatRate(double bps) {
     char buf[32];
     if (bps >= 1024.0 * 1024.0 * 1024.0) std::snprintf(buf, sizeof(buf), "%.1fG", bps / (1024.0 * 1024.0 * 1024.0));
@@ -246,6 +261,9 @@ struct DashboardView::CardState {
     std::vector<float> rxHist;      // net_activity: raw bytes/s per poll
     std::vector<float> txHist;
     double autoPeakBps = 128.0 * 1024.0;
+    double scaleMaxBps = 125e6;     // net/disk_activity: top of the linear/log graph scale
+    bool diskMode = false;          // disk_activity: read/write instead of rx/tx
+    double barsScaleMaxBps = 128.0 * 1024.0;  // "bars" style: fixed max or decaying auto peak
     double lastSeq = -1.0;
     bool hasSeq = false;
     int scrollOffset = 0;
@@ -394,6 +412,10 @@ void DashboardView::rebuildPage() {
             else if (t == "weather") st->kind = CardState::Kind::Weather;
             else if (t == "btop_bar") st->kind = CardState::Kind::BtopBar;
             else if (t == "net_activity") st->kind = CardState::Kind::NetActivity;
+            else if (t == "disk_activity") {
+                st->kind = CardState::Kind::NetActivity;
+                st->diskMode = true;
+            }
             else if (t == "ha_binary" || t == "sensor_dot") st->kind = CardState::Kind::SensorDot;
             else if (t == "ha_sensor") st->kind = CardState::Kind::HaSensor;
             else if (t == "page_switcher" || t == "page_bar") st->kind = CardState::Kind::PageSwitcher;
@@ -511,16 +533,29 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
 
             case CardState::Kind::NetActivity: {
                 if (r.w < 40 || r.h < 24) break;
-                const std::string iface = p.getString("iface", "eth0");
-                const double maxMbps = p.getDouble("max_mbps", 0.0);
-                const double maxBps = (maxMbps > 0.0) ? ((maxMbps * 1000.0 * 1000.0) / 8.0) : 0.0;
-                const std::string prefix = resolveMetricKey(p, "net." + iface + ".");
-                st.cachedBool = snapshot.getBool(prefix + "up", false);
-                const double rxBps = snapshot.getDouble(prefix + "rx_bps", 0.0);
-                const double txBps = snapshot.getDouble(prefix + "tx_bps", 0.0);
+                // disk_activity reuses this card: read plays rx, write plays tx.
+                const std::string prefix = st.diskMode
+                                               ? resolveMetricKey(p, "disk." + p.getString("disk", "auto") + ".")
+                                               : resolveMetricKey(p, "net." + p.getString("iface", "eth0") + ".");
+                const std::string rxKey = prefix + (st.diskMode ? "rd_bps" : "rx_bps");
+                const std::string txKey = prefix + (st.diskMode ? "wr_bps" : "tx_bps");
+                // Scale top: net "max_mbps" is Mbit/s; disk "max_mbs" is MB/s, else the provider's
+                // per-device hint (HDD / SATA SSD / NVMe), else 1 Gbit/s.
+                double maxBps = 0.0;
+                if (st.diskMode) {
+                    const double maxMBs = p.getDouble("max_mbs", 0.0);
+                    maxBps = (maxMBs > 0.0) ? maxMBs * 1e6 : snapshot.getDouble(prefix + "max_bps", 0.0);
+                } else {
+                    const double maxMbps = p.getDouble("max_mbps", 0.0);
+                    maxBps = (maxMbps > 0.0) ? (maxMbps * 1e6 / 8.0) : 0.0;
+                }
+                st.scaleMaxBps = (maxBps > 0.0) ? maxBps : 125e6;
+                st.cachedBool = st.diskMode || snapshot.getBool(prefix + "up", false);
+                const double rxBps = snapshot.getDouble(rxKey, 0.0);
+                const double txBps = snapshot.getDouble(txKey, 0.0);
                 st.cachedText = formatRate(rxBps);
                 st.cachedSubText = formatRate(txBps);
-                if (consumeMetricSample(snapshot, p, prefix + "rx_bps", st.hasSeq, st.lastSeq)) {
+                if (consumeMetricSample(snapshot, p, rxKey, st.hasSeq, st.lastSeq)) {
                     const double curMax = std::max(rxBps, txBps);
                     st.autoPeakBps = std::max(128.0 * 1024.0, std::max(curMax, st.autoPeakBps * 0.92));
                     // One graph column per poll; keep exactly as many samples as fit across the card.
@@ -531,6 +566,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     while (st.txHist.size() > cap) st.txHist.erase(st.txHist.begin());
                 }
                 const double scaleMax = (maxBps > 0.0) ? maxBps : st.autoPeakBps;
+                st.barsScaleMaxBps = scaleMax;
                 st.cachedRxPermille = std::clamp(static_cast<int>((rxBps / scaleMax) * 1000.0 + 0.5), 0, 1000);
                 st.cachedTxPermille = std::clamp(static_cast<int>((txBps / scaleMax) * 1000.0 + 0.5), 0, 1000);
                 break;
@@ -816,15 +852,12 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
 
             case CardState::Kind::NetActivity: {
                 if (r.w < 40 || r.h < 24) break;
-                const std::string iface = p.getString("iface", "eth0");
-                const std::string label = p.getString("label", iface);
-                const std::string iconName = p.getString("icon", "lan");
+                const std::string label = p.getString("label", st.diskMode ? p.getString("disk") : p.getString("iface", "eth0"));
+                const std::string iconName = p.getString("icon", st.diskMode ? "" : "lan");
                 const int fontSize = std::max(6, p.getInt("font_size", theme.fontSize));
 
                 const int headerH = std::max(14, fontSize + 2);
                 const BitmapFont *rf = findBitmapFont(fontSize, false);
-                const Color rxCol = Color::rgba(0x2e, 0xd5, 0x73);
-                const Color txCol = Color::rgba(0x00, 0xa5, 0xdb);
                 const std::string style = toLower(p.getString("style", "graph"));
                 const int bodyY = r.y + headerH + 2;
                 const int graphH = r.bottom() - bodyY + 1;
@@ -832,8 +865,45 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                 const bool graphStyle = (style != "bars" && graphH >= 12);
                 // Short graphs can't hold two corner labels without hiding the data: put rates in the header.
                 const bool ratesInHeader = graphStyle && graphH < 2 * textH + 10;
-                const std::string rxTxt = "\u2193" + st.cachedText;
-                const std::string txTxt = "\u2191" + st.cachedSubText;
+                const std::string rxTxt = (st.diskMode ? "R" : "\u2193") + st.cachedText;
+                const std::string txTxt = (st.diskMode ? "W" : "\u2191") + st.cachedSubText;
+                const double scaleMaxForBars = st.barsScaleMaxBps;
+
+                const std::string scale = toLower(p.getString("scale", "log"));
+                const double linkBps = st.scaleMaxBps;
+                const double logMin = std::max(1.0, p.getDouble("log_min_bps", st.diskMode ? 4096.0 : 1000.0));
+                const double logMax = std::max(logMin * 10.0, linkBps);
+                const double lMin = std::log10(logMin), lSpan = std::log10(logMax) - lMin;
+
+                const int colW = 2, colStep = 3;
+                const int maxCols = std::max(1, r.w / colStep);
+                const int n = static_cast<int>(std::min(st.rxHist.size(), st.txHist.size()));
+                const int start = std::max(0, n - maxCols);
+
+                // "window": per-direction max over what is on screen, so a burst stops
+                // dominating as soon as it scrolls off. Floor keeps idle noise from filling it.
+                double winRx = 1024.0, winTx = 1024.0;
+                if (scale == "window") {
+                    for (int i = start; i < n; ++i) {
+                        winRx = std::max(winRx, static_cast<double>(st.rxHist[i]));
+                        winTx = std::max(winTx, static_cast<double>(st.txHist[i]));
+                    }
+                }
+                auto frac = [&](double v, double winMax) -> double {
+                    if (v <= 0.0) return 0.0;
+                    if (scale == "window") return std::clamp(v / winMax, 0.0, 1.0);
+                    if (scale == "linear") return std::clamp(v / linkBps, 0.0, 1.0);
+                    return std::clamp((std::log10(v) - lMin) / lSpan, 0.0, 1.0);  // log
+                };
+                // Colour by intensity on the same scale the graph uses (bars style: linear to max).
+                auto pmOf = [&](double v, double winMax) {
+                    const double f = (style == "bars") ? (v / std::max(1.0, scaleMaxForBars)) : frac(v, winMax);
+                    return std::clamp(static_cast<int>(f * 1000.0 + 0.5), 0, 1000);
+                };
+                const double curRx = st.rxHist.empty() ? 0.0 : st.rxHist.back();
+                const double curTx = st.txHist.empty() ? 0.0 : st.txHist.back();
+                const Color rxNowCol = activityRxColor10(pmOf(curRx, winRx));
+                const Color txNowCol = activityTxColor10(pmOf(curTx, winTx));
 
                 if (stripY1 > r.y && stripY0 < r.y + headerH) {
                     int x = r.x;
@@ -843,14 +913,14 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                             x += ic->size + 4;
                         }
                     }
-                    int labelRight = r.right() - 11;  // leave room for the state dot
+                    int labelRight = st.diskMode ? r.right() : r.right() - 11;  // leave room for the state dot
                     if (ratesInHeader && rf) {
                         const int txW = fb_.measureText(*rf, txTxt);
                         const int rxW = fb_.measureText(*rf, rxTxt);
                         const int txX = labelRight - txW + 1;
                         const int rxX = txX - 4 - rxW;
-                        fb_.drawText({txX, r.y, txW, headerH}, *rf, txTxt, txCol, AlignLeft | AlignVCenter);
-                        fb_.drawText({rxX, r.y, rxW, headerH}, *rf, rxTxt, rxCol, AlignLeft | AlignVCenter);
+                        fb_.drawText({txX, r.y, txW, headerH}, *rf, txTxt, txNowCol, AlignLeft | AlignVCenter);
+                        fb_.drawText({rxX, r.y, rxW, headerH}, *rf, rxTxt, rxNowCol, AlignLeft | AlignVCenter);
                         labelRight = rxX - 4;
                     }
                     if (const BitmapFont *lf = findBitmapFont(fontSize, true)) {
@@ -861,7 +931,7 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                     }
 
                     const Color stateColor = st.cachedBool ? Color::rgba(0x34, 0xc7, 0x59) : Color::rgba(0xff, 0x3b, 0x30);
-                    fb_.fillCircle(static_cast<float>(r.right() - 4),
+                    if (!st.diskMode) fb_.fillCircle(static_cast<float>(r.right() - 4),
                                    static_cast<float>(r.y) + headerH / 2.0f,
                                    3.0f, stateColor);
                 }
@@ -877,33 +947,6 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                     const int halfUp = midY - g.y;      // rows available above the centre line
                     const int halfDown = g.bottom() - midY;
 
-                    const std::string scale = toLower(p.getString("scale", "log"));
-                    const double maxMbps = p.getDouble("max_mbps", 0.0);
-                    const double linkBps = (maxMbps > 0.0) ? (maxMbps * 1e6 / 8.0) : 125e6;  // default 1 Gbit/s
-                    const double logMin = std::max(1.0, p.getDouble("log_min_bps", 1000.0));
-                    const double logMax = std::max(logMin * 10.0, linkBps);
-                    const double lMin = std::log10(logMin), lSpan = std::log10(logMax) - lMin;
-
-                    const int colW = 2, colStep = 3;
-                    const int maxCols = std::max(1, g.w / colStep);
-                    const int n = static_cast<int>(std::min(st.rxHist.size(), st.txHist.size()));
-                    const int start = std::max(0, n - maxCols);
-
-                    // "window": per-direction max over what is on screen, so a burst stops
-                    // dominating as soon as it scrolls off. Floor keeps idle noise from filling it.
-                    double winRx = 1024.0, winTx = 1024.0;
-                    if (scale == "window") {
-                        for (int i = start; i < n; ++i) {
-                            winRx = std::max(winRx, static_cast<double>(st.rxHist[i]));
-                            winTx = std::max(winTx, static_cast<double>(st.txHist[i]));
-                        }
-                    }
-                    auto frac = [&](double v, double winMax) -> double {
-                        if (v <= 0.0) return 0.0;
-                        if (scale == "window") return std::clamp(v / winMax, 0.0, 1.0);
-                        if (scale == "linear") return std::clamp(v / linkBps, 0.0, 1.0);
-                        return std::clamp((std::log10(v) - lMin) / lSpan, 0.0, 1.0);  // log
-                    };
 
                     // Faint decade lines (log) / quarter lines (linear scales), mirrored.
                     const Color gridCol = Color::rgba(40, 52, 66, 200);
@@ -936,8 +979,8 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                         int hd = static_cast<int>(ft * halfDown + 0.5);
                         if (st.rxHist[i] > 0.0f && hu == 0 && fr > 0.0) hu = 1;
                         if (st.txHist[i] > 0.0f && hd == 0 && ft > 0.0) hd = 1;
-                        if (hu > 0) fb_.fillRect({gx, midY - hu + 1, colW, hu}, rxCol);
-                        if (hd > 0) fb_.fillRect({gx, midY + 1, colW, hd}, txCol);
+                        if (hu > 0) fb_.fillRect({gx, midY - hu + 1, colW, hu}, activityRxColor10(static_cast<int>(fr * 1000.0 + 0.5)));
+                        if (hd > 0) fb_.fillRect({gx, midY + 1, colW, hd}, activityTxColor10(static_cast<int>(ft * 1000.0 + 0.5)));
                     }
 
                     // Current rates in the corners, on a dark backing so they read over the graph.
@@ -950,13 +993,13 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                             fb_.fillRect(box, Color::rgba(10, 15, 22, 200));
                             fb_.drawText(box, *rf, txt, c, AlignRight | AlignVCenter);
                         };
-                        label(rxTxt, g.y + 1, rxCol);
-                        label(txTxt, g.bottom() - th, txCol);
+                        label(rxTxt, g.y + 1, rxNowCol);
+                        label(txTxt, g.bottom() - th, txNowCol);
                     }
                     break;
                 }
 
-                auto drawSegRow = [&](const Rect &rowRect, const std::string &glyph, const std::string &rateText, int ratioPermille, Color barCol) {
+                auto drawSegRow = [&](const Rect &rowRect, const std::string &glyph, const std::string &rateText, int ratioPermille, Color (*ramp)(int)) {
                     if (!rf || stripY1 <= rowRect.y || stripY0 >= rowRect.y + rowRect.h) return;
                     const int prefixW = std::max(10, fb_.measureText(*rf, glyph) + 2);
                     const int rateW = std::max(40, fb_.measureText(*rf, rateText) + 2);
@@ -965,7 +1008,7 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                     const int barH = 6;
                     const int barY = rowRect.y + (rowRect.h - barH) / 2;
 
-                    fb_.drawText({rowRect.x, rowRect.y, prefixW, rowRect.h}, *rf, glyph, barCol, AlignLeft | AlignVCenter);
+                    fb_.drawText({rowRect.x, rowRect.y, prefixW, rowRect.h}, *rf, glyph, ramp(ratioPermille), AlignLeft | AlignVCenter);
 
                     if (stripY1 > barY && stripY0 < barY + barH) {
                         const int segW = 2, segStep = 3;
@@ -973,14 +1016,15 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                         const int litCount = std::clamp((ratioPermille * segCount + 500) / 1000, 0, segCount);
                         const Color track = Color::rgba(30, 41, 54);
                         for (int i = 0; i < segCount; ++i) {
-                            fb_.fillRect({barX + i * segStep, barY, segW, barH}, i < litCount ? barCol : track);
+                            fb_.fillRect({barX + i * segStep, barY, segW, barH},
+                                         i < litCount ? ramp(((i + 1) * 1000) / segCount) : track);
                         }
                     }
                     fb_.drawText({rowRect.right() - rateW + 1, rowRect.y, rateW, rowRect.h}, *rf, rateText, theme.foreground, AlignRight | AlignVCenter);
                 };
 
-                drawSegRow({r.x, bodyY, r.w, rowH}, "↓", st.cachedText, st.cachedRxPermille, rxCol);
-                drawSegRow({r.x, bodyY + rowH, r.w, r.bottom() - (bodyY + rowH) + 1}, "↑", st.cachedSubText, st.cachedTxPermille, txCol);
+                drawSegRow({r.x, bodyY, r.w, rowH}, st.diskMode ? "R" : "↓", st.cachedText, st.cachedRxPermille, activityRxColor10);
+                drawSegRow({r.x, bodyY + rowH, r.w, r.bottom() - (bodyY + rowH) + 1}, st.diskMode ? "W" : "↑", st.cachedSubText, st.cachedTxPermille, activityTxColor10);
                 break;
             }
 
