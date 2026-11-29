@@ -15,6 +15,8 @@ public:
     // Optional prefix, e.g. "nas." so metrics become "nas.cpu.total", "nas.net.eth0.rx_bps", etc.
     void setPrefix(const std::string &prefix) { prefix_ = prefix; }
     const std::string &prefix() const { return prefix_; }
+    // Frequency to show with load when the exporter reports none (CPUs without frequency scaling).
+    void setFallbackCpuFreqHz(double hz) { fallbackCpuFreqHz_ = hz; }
 
     void beginPoll();
     void feed(const char *data, size_t len);
@@ -45,6 +47,7 @@ private:
     double load1_ = 0.0;
     bool sawLoad_ = false;
     double maxCpuFreqHz_ = -1.0;
+    double fallbackCpuFreqHz_ = 0.0;
 
     double memTotalBytes_ = 0.0;
     double memAvailBytes_ = 0.0;
@@ -61,6 +64,7 @@ private:
     double thermalZoneCpuTempC_ = -1.0;
     int cpuTempPriority_ = 99;
     std::unordered_map<std::string, std::string> hwmonChipNames_;
+    std::unordered_map<std::string, std::string> hwmonLabels_;  // "chip/sensor" -> node_hwmon_sensor_label
     struct HwmonTempSample {
         std::string chip;
         std::string sensor;

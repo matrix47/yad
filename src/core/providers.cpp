@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -105,6 +106,7 @@ void NodeExporterParser::beginPoll() {
     thermalZoneCpuTempC_ = -1.0;
     cpuTempPriority_ = 99;
     hwmonChipNames_.clear();
+    hwmonLabels_.clear();
     hwmonTemps_.clear();
     sawVoltAlarm_ = false;
     voltAlarm_ = false;
@@ -212,6 +214,18 @@ void NodeExporterParser::processLine(std::string_view line) {
         std::string_view chip, chipName;
         if (extractLabel(labels, "chip", chip) && extractLabel(labels, "chip_name", chipName)) {
             hwmonChipNames_[std::string(chip)] = std::string(chipName);
+        }
+        return;
+    }
+
+    if (name == "node_hwmon_sensor_label") {
+        std::string_view chip, sensor, lbl;
+        if (extractLabel(labels, "chip", chip) && extractLabel(labels, "sensor", sensor) &&
+            extractLabel(labels, "label", lbl)) {
+            std::string key(chip);
+            key += '/';
+            key.append(sensor.data(), sensor.size());
+            hwmonLabels_[key] = std::string(lbl);
         }
         return;
     }
@@ -332,8 +346,9 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         out.set(pfx + "load.1m", load1_);
         out.set(pfx + "load.pct", loadPct);
         char buf[48];
-        if (maxCpuFreqHz_ >= 1e8) {
-            std::snprintf(buf, sizeof(buf), "%.2f %.1fG", load1_, maxCpuFreqHz_ / 1e9);
+        const double freqHz = (maxCpuFreqHz_ >= 1e8) ? maxCpuFreqHz_ : fallbackCpuFreqHz_;
+        if (freqHz >= 1e8) {
+            std::snprintf(buf, sizeof(buf), "%.2f %.1fG", load1_, freqHz / 1e9);
         } else {
             std::snprintf(buf, sizeof(buf), "%.2f", load1_);
         }
@@ -554,6 +569,18 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
         else if (resolved.find("zenpower") != std::string::npos) prio = 2;
         else if (resolved.find("cpu_thermal") != std::string::npos || resolved.find("rp1_adc") != std::string::npos) prio = 2;
         else if (resolved.find("acpitz") != std::string::npos) prio = 3;
+        if (prio == 99) {
+            // Unknown chip (e.g. a vendor board driver like zyxel_sensors): trust a sensor labelled as the CPU.
+            auto lit = hwmonLabels_.find(ht.chip + "/" + ht.sensor);
+            if (lit != hwmonLabels_.end()) {
+                std::string l = lit->second;
+                for (char &ch : l) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (l == "cpu" || l.rfind("cpu ", 0) == 0 || l.rfind("package id", 0) == 0 ||
+                    l == "tctl" || l == "tdie" || l == "soc") {
+                    prio = 4;
+                }
+            }
+        }
         if (prio < 99 && (prio < cpuTempPriority_ ||
                           (prio == cpuTempPriority_ && (cpuTempC_ < 0.0 || ht.sensor == "temp0" || ht.sensor == "temp1")))) {
             if (prio < cpuTempPriority_ || cpuTempC_ < 0.0 || ht.sensor == "temp0") {

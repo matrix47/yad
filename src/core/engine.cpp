@@ -276,6 +276,7 @@ void YadEngine::setupExporters() {
         job->useFiltered = t.collectFilter;
         const std::string pfx = (t.name.empty() || t.name == "default") ? std::string() : (t.name + ".");
         job->parser.setPrefix(pfx);
+        job->parser.setFallbackCpuFreqHz(t.cpuFreqGhz * 1e9);
         exporters_.push_back(std::move(job));
     }
     updateExporterUsageForCurrentPage(platform_.nowMs());

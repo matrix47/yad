@@ -128,6 +128,7 @@ struct NodeExporterTarget {
     int inactivePollMs = 0;  // 0 = pause polling when exporter isn't used on current page
     bool collectFilter = true;  // append ?collect[]=... when querying /metrics
     bool tlsVerify = true;
+    double cpuFreqGhz = 0.0;    // shown with load when the host reports no CPU frequency (fixed-clock CPUs)
 };
 
 struct ColumnConfig {

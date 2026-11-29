@@ -219,6 +219,9 @@ static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> 
         t.inactivePollMs = (inact <= 0) ? 0 : std::max(250, inact);
         t.collectFilter = jsonBool(obj, "collect_filter", true);
         t.tlsVerify = jsonBool(obj, "tls_verify", true);
+        if (const cJSON *f = cJSON_GetObjectItemCaseSensitive(obj, "cpu_freq_ghz"); cJSON_IsNumber(f) && f->valuedouble > 0.0) {
+            t.cpuFreqGhz = f->valuedouble;
+        }
     };
 
     // Legacy object form: { "poll_ms": 2000, "urls": [...] }
