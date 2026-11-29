@@ -15,6 +15,7 @@
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_wifi.h"
+#include "esp32_wifi.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -53,7 +54,6 @@ constexpr gpio_num_t kPinBl     = GPIO_NUM_19;
 constexpr gpio_num_t kPinLcdPwr = GPIO_NUM_21;  // Active-LOW TFT rail switch on NM-TV-154
 constexpr touch_pad_t kTouchPad = TOUCH_PAD_NUM9;  // GPIO 32
 
-static bool s_sntpStarted = false;
 static uint16_t s_touchBaseline = 0;
 
 static void initBacklight(int pct) {
@@ -170,75 +170,15 @@ static bool initTouchButton() {
     return true;
 }
 
-static void wifiEventHandler(void * /*arg*/,
-                             esp_event_base_t eventBase,
-                             int32_t eventId,
-                             void *eventData) {
-    if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
-    } else if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "Wi-Fi disconnected; reconnecting...");
-        esp_wifi_connect();
-    } else if (eventBase == IP_EVENT && eventId == IP_EVENT_STA_GOT_IP) {
-        auto *ev = static_cast<ip_event_got_ip_t *>(eventData);
-        ESP_LOGI(TAG, "Wi-Fi IP: " IPSTR, IP2STR(&ev->ip_info.ip));
-        if (!s_sntpStarted) {
-            esp_sntp_config_t sntpCfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_YAD_NTP_SERVER);
-            if (esp_netif_sntp_init(&sntpCfg) == ESP_OK) {
-                s_sntpStarted = true;
-                ESP_LOGI(TAG, "SNTP started (%s)", CONFIG_YAD_NTP_SERVER);
-            }
-        }
-    }
-}
-
 static void initWifiAndTime(const std::string &hostname) {
-    setenv("TZ", CONFIG_YAD_TZ_STRING, 1);
-    tzset();
-
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
-
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_t *staNetif = esp_netif_create_default_wifi_sta();
-    if (staNetif != nullptr && !hostname.empty()) {
-        ESP_ERROR_CHECK(esp_netif_set_hostname(staNetif, hostname.c_str()));
-        ESP_LOGI(TAG, "Hostname set to: %s", hostname.c_str());
-    }
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifiEventHandler, nullptr, nullptr));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifiEventHandler, nullptr, nullptr));
-
-    wifi_config_t wifiCfg = {};
-    std::strncpy(reinterpret_cast<char *>(wifiCfg.sta.ssid),
-                 CONFIG_YAD_WIFI_SSID, sizeof(wifiCfg.sta.ssid) - 1);
-    std::strncpy(reinterpret_cast<char *>(wifiCfg.sta.password),
-                 CONFIG_YAD_WIFI_PASSWORD, sizeof(wifiCfg.sta.password) - 1);
-    wifiCfg.sta.threshold.authmode =
-        (std::strlen(CONFIG_YAD_WIFI_PASSWORD) == 0) ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    // Several APs broadcast this SSID. The default fast scan joins the first match it hears;
-    // scan every channel and take the strongest instead (costs ~2 s at boot).
-    wifiCfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-    wifiCfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiCfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-
-    if (std::strcmp(CONFIG_YAD_WIFI_SSID, "my-ssid") == 0 || std::strlen(CONFIG_YAD_WIFI_SSID) == 0) {
-        ESP_LOGW(TAG, "Wi-Fi SSID is not configured; set it in `idf.py menuconfig` -> YAD NM-TV Configuration");
-    }
+    yad::esp32wifi::Options o;
+    o.hostname = hostname;
+    o.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
+                  {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};
+    o.ntpServer = CONFIG_YAD_NTP_SERVER;
+    o.tz = CONFIG_YAD_TZ_STRING;
+    o.logTag = TAG;
+    yad::esp32wifi::start(o);
 }
 
 static void renderAndFlushStrips(esp_lcd_panel_handle_t panel,
