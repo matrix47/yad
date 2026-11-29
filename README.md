@@ -16,6 +16,13 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 - Pure C++ HTTP/1.1 (`Content-Length` + `chunked`) & RFC 6455 WebSocket client over non-blocking TCP / `mbedtls3`
 - Multi-host named `node_exporters` (including `node_gpu_*` multi-GPU metrics) + Home Assistant WebSocket (`ws://`/`wss://`) + Linux `/proc`/NVML local fallback
 
+## Fixed-clock CPUs
+
+The LOAD detail shows load plus CPU frequency (`0.59 1.2G`) when the host exports
+`node_cpu_scaling_frequency_hertz`. CPUs without frequency scaling export nothing; set the clock
+per host instead, e.g. `"tank": { "urls": [...], "cpu_freq_ghz": 1.8 }`. A reported frequency
+always wins.
+
 ## Network history graphs
 
 `net_activity` cards draw a mirrored history graph: download (green) grows up from the centre
