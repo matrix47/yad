@@ -18,6 +18,19 @@ menu "YAD JC3248W535C Configuration"
         help
             Wi-Fi WPA2/WPA3 password (leave empty for open networks).
 
+    config YAD_WIFI_SSID2
+        string "Fallback Wi-Fi SSID (optional)"
+        default ""
+        help
+            Second network. After 3 failed attempts on one network the firmware switches to the
+            other and keeps alternating. Leave empty to use only the first network.
+
+    config YAD_WIFI_PASSWORD2
+        string "Fallback Wi-Fi Password"
+        default ""
+        help
+            Password for the fallback network (leave empty for open networks).
+
     config YAD_HA_TOKEN
         string "Home Assistant Long-Lived Token"
         default ""
