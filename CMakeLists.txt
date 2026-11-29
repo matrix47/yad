@@ -15,6 +15,7 @@ if(DEFINED ESP_PLATFORM)
             src/core/generated_assets.cpp
             src/platforms/esp32/esp32_platform.cpp
             src/platforms/esp32/esp32_wifi.cpp
+            src/platforms/esp32/esp32_app.cpp
         INCLUDE_DIRS
             include
             src/platforms/esp32
