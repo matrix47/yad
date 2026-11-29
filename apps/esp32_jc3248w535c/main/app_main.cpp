@@ -276,6 +276,32 @@ static esp_lcd_touch_handle_t initTouchPanel() {
     return tp;
 }
 
+struct WifiNet {
+    const char *ssid;
+    const char *password;
+};
+static const WifiNet kWifiNets[] = {
+    {CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
+    {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2},
+};
+static int wifiNetCount() { return (std::strlen(CONFIG_YAD_WIFI_SSID2) > 0) ? 2 : 1; }
+static int s_wifiNet = 0;
+static int s_wifiFails = 0;
+constexpr int kWifiFailsBeforeSwitch = 3;
+
+static void applyWifiNet(int idx) {
+    const WifiNet &n = kWifiNets[idx];
+    wifi_config_t wifiCfg = {};
+    std::strncpy(reinterpret_cast<char *>(wifiCfg.sta.ssid), n.ssid, sizeof(wifiCfg.sta.ssid) - 1);
+    std::strncpy(reinterpret_cast<char *>(wifiCfg.sta.password), n.password, sizeof(wifiCfg.sta.password) - 1);
+    wifiCfg.sta.threshold.authmode = (std::strlen(n.password) == 0) ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    // Several APs may broadcast the SSID. The default fast scan joins the first match it hears;
+    // scan every channel and take the strongest instead (costs ~2 s per attempt).
+    wifiCfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifiCfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiCfg));
+}
+
 static void wifiEventHandler(void * /*arg*/,
                              esp_event_base_t eventBase,
                              int32_t eventId,
@@ -284,12 +310,22 @@ static void wifiEventHandler(void * /*arg*/,
         esp_wifi_connect();
     } else if (eventBase == WIFI_EVENT && eventId == WIFI_EVENT_STA_DISCONNECTED) {
         s_wifiHasIp = false;
-        ESP_LOGW(TAG, "Wi-Fi disconnected; reconnecting...");
+        const auto *dc = static_cast<const wifi_event_sta_disconnected_t *>(eventData);
+        ++s_wifiFails;
+        ESP_LOGW(TAG, "Wi-Fi \"%s\" disconnected (reason %d, attempt %d); reconnecting...",
+                 kWifiNets[s_wifiNet].ssid, dc ? static_cast<int>(dc->reason) : -1, s_wifiFails);
+        if (wifiNetCount() > 1 && s_wifiFails >= kWifiFailsBeforeSwitch) {
+            s_wifiNet = (s_wifiNet + 1) % wifiNetCount();
+            s_wifiFails = 0;
+            ESP_LOGW(TAG, "Wi-Fi: switching to \"%s\"", kWifiNets[s_wifiNet].ssid);
+            applyWifiNet(s_wifiNet);
+        }
         esp_wifi_connect();
     } else if (eventBase == IP_EVENT && eventId == IP_EVENT_STA_GOT_IP) {
         auto *ev = static_cast<ip_event_got_ip_t *>(eventData);
         s_wifiHasIp = true;
-        ESP_LOGI(TAG, "Wi-Fi IP: " IPSTR, IP2STR(&ev->ip_info.ip));
+        s_wifiFails = 0;
+        ESP_LOGI(TAG, "Wi-Fi IP: " IPSTR " on \"%s\"", IP2STR(&ev->ip_info.ip), kWifiNets[s_wifiNet].ssid);
         if (!s_sntpStarted) {
             esp_sntp_config_t sntpCfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_YAD_NTP_SERVER);
             if (esp_netif_sntp_init(&sntpCfg) == ESP_OK) {
@@ -327,20 +363,8 @@ static void initWifiAndTime(const std::string &hostname) {
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         IP_EVENT, IP_EVENT_STA_GOT_IP, &wifiEventHandler, nullptr, nullptr));
 
-    wifi_config_t wifiCfg = {};
-    std::strncpy(reinterpret_cast<char *>(wifiCfg.sta.ssid),
-                 CONFIG_YAD_WIFI_SSID, sizeof(wifiCfg.sta.ssid) - 1);
-    std::strncpy(reinterpret_cast<char *>(wifiCfg.sta.password),
-                 CONFIG_YAD_WIFI_PASSWORD, sizeof(wifiCfg.sta.password) - 1);
-    wifiCfg.sta.threshold.authmode =
-        (std::strlen(CONFIG_YAD_WIFI_PASSWORD) == 0) ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    // Several APs broadcast this SSID. The default fast scan joins the first match it hears;
-    // scan every channel and take the strongest instead (costs ~2 s at boot).
-    wifiCfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-    wifiCfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifiCfg));
+    applyWifiNet(0);
     ESP_ERROR_CHECK(esp_wifi_start());
     // USB-powered display: disable modem power-save so DNS/HTTP polls don't stall on DTIM beacons.
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
