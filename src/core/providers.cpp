@@ -15,6 +15,43 @@
 
 namespace yad {
 
+void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, double totalBytes) {
+    if (totalBytes <= 0.0) return;
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    const double usedGb = std::max(0.0, usedBytes) / kGiB;
+    const double totalGb = totalBytes / kGiB;
+    out.set(pfx + "used_pct", std::clamp((100.0 * usedBytes) / totalBytes, 0.0, 100.0));
+    out.set(pfx + "used_gb", usedGb);
+    out.set(pfx + "total_gb", totalGb);
+    char buf[32];
+    if (totalGb >= 1000.0) std::snprintf(buf, sizeof(buf), "%.1f/%.1fT", usedGb / 1024.0, totalGb / 1024.0);
+    else if (totalGb >= 100.0) std::snprintf(buf, sizeof(buf), "%.0f/%.0fG", usedGb, totalGb);
+    else if (totalGb >= 10.0) std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
+    else std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", usedGb, totalGb);
+    out.set(pfx + "detail", buf);
+}
+
+std::string diskOfPartition(std::string_view dev) {
+    size_t end = dev.size();
+    while (end > 0 && std::isdigit(static_cast<unsigned char>(dev[end - 1]))) --end;
+    if (end == dev.size() || end == 0) return std::string(dev);  // no partition number
+    // nvme0n1p3 / mmcblk0p1 / loop0p1: the disk name itself ends in a digit, partitions add "pN"
+    if (dev[end - 1] == 'p' && end >= 2 && std::isdigit(static_cast<unsigned char>(dev[end - 2]))) {
+        return std::string(dev.substr(0, end - 1));
+    }
+    // nvme0n1, mmcblk0, md127, dm-0 ... are whole devices already; sdb1 / vda2 / hdc1 are partitions
+    for (std::string_view whole : {"nvme", "mmcblk", "loop", "md", "dm-", "nbd", "zram", "sr"}) {
+        if (dev.substr(0, whole.size()) == whole) return std::string(dev);
+    }
+    return std::string(dev.substr(0, end));
+}
+
+double diskMaxBpsHint(std::string_view dev, bool rotational) {
+    if (rotational) return 300e6;
+    if (dev.substr(0, 4) == "nvme") return 4000e6;
+    return 600e6;
+}
+
 static bool extractLabel(std::string_view labels, std::string_view key, std::string_view &outVal) {
     size_t searchFrom = 0;
     while (searchFrom < labels.size()) {
@@ -102,6 +139,10 @@ void NodeExporterParser::beginPoll() {
     fsRootAvailBytes_ = 0.0;
     sawFsRootSize_ = false;
     sawFsRootAvail_ = false;
+    curFs_.clear();
+    diskSerial_.clear();
+    diskRotational_.clear();
+    curDiskIo_.clear();
     cpuTempC_ = -1.0;
     thermalZoneCpuTempC_ = -1.0;
     cpuTempPriority_ = 99;
@@ -193,7 +234,35 @@ void NodeExporterParser::processLine(std::string_view line) {
     if (name == "node_memory_SwapTotal_bytes") { sawMem_ = true; swapTotalBytes_ = val; return; }
     if (name == "node_memory_SwapFree_bytes") { sawMem_ = true; swapFreeBytes_ = val; return; }
 
-    if (name == "node_filesystem_size_bytes" || name == "node_filesystem_avail_bytes") {
+    if (name == "node_disk_info") {
+        std::string_view dev, serial, rot;
+        if (!extractLabel(labels, "device", dev)) return;
+        if (extractLabel(labels, "serial", serial) && !serial.empty()) {
+            diskSerial_[std::string(dev)] = std::string(serial);
+        }
+        if (extractLabel(labels, "rotational", rot)) diskRotational_[std::string(dev)] = (rot == "1");
+        return;
+    }
+
+    if (name == "node_disk_read_bytes_total" || name == "node_disk_written_bytes_total") {
+        std::string_view dev;
+        if (!extractLabel(labels, "device", dev)) return;
+        auto &io = curDiskIo_[std::string(dev)];
+        if (name == "node_disk_read_bytes_total") io.rdBytes = val;
+        else io.wrBytes = val;
+        return;
+    }
+
+    if (name == "node_filesystem_size_bytes" || name == "node_filesystem_avail_bytes" ||
+        name == "node_filesystem_free_bytes") {
+        std::string_view dev;
+        // Per-partition sizes; btrfs subvolumes repeat the same device, which just overwrites.
+        if (extractLabel(labels, "device", dev) && dev.substr(0, 5) == "/dev/") {
+            auto &fs = curFs_[std::string(dev.substr(5))];
+            if (name == "node_filesystem_size_bytes") fs.sizeBytes = val;
+            else if (name == "node_filesystem_free_bytes") fs.freeBytes = val;
+        }
+        if (name == "node_filesystem_free_bytes") return;
         std::string_view mp, fstype;
         if (extractLabel(labels, "mountpoint", mp) && mp == "/") {
             extractLabel(labels, "fstype", fstype);
@@ -396,22 +465,46 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     }
 
     if (sawFsRootSize_ && sawFsRootAvail_ && fsRootSizeBytes_ > 0.0) {
-        const double usedBytes = std::max(0.0, fsRootSizeBytes_ - fsRootAvailBytes_);
-        const double pct = (100.0 * usedBytes) / fsRootSizeBytes_;
-        const double usedGb = usedBytes / (1024.0 * 1024.0 * 1024.0);
-        const double totalGb = fsRootSizeBytes_ / (1024.0 * 1024.0 * 1024.0);
-        out.set(pfx + "disk.used_pct", pct);
-        out.set(pfx + "disk.used_gb", usedGb);
-        out.set(pfx + "disk.total_gb", totalGb);
-        char buf[32];
-        if (totalGb >= 100.0) {
-            std::snprintf(buf, sizeof(buf), "%.0f/%.0fG", usedGb, totalGb);
-        } else if (totalGb >= 10.0) {
-            std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-        } else {
-            std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", usedGb, totalGb);
+        writeDiskUsage(out, pfx + "disk.", fsRootSizeBytes_ - fsRootAvailBytes_, fsRootSizeBytes_);
+    }
+
+    // Per whole disk, all mounted partitions summed: disk.<kernel name>.* and, when the
+    // exporter has node_disk_info, the stable disk.<serial>.* (udev ID_SERIAL_SHORT).
+    {
+        std::unordered_map<std::string, std::pair<double, double>> disks;  // used, total
+        for (const auto &[part, fs] : curFs_) {
+            if (fs.sizeBytes <= 0.0 || fs.freeBytes < 0.0) continue;
+            auto &d = disks[diskOfPartition(part)];
+            d.first += fs.sizeBytes - fs.freeBytes;
+            d.second += fs.sizeBytes;
         }
-        out.set(pfx + "disk.detail", buf);
+        for (const auto &[disk, ut] : disks) {
+            writeDiskUsage(out, pfx + "disk." + disk + ".", ut.first, ut.second);
+            auto it = diskSerial_.find(disk);
+            if (it != diskSerial_.end()) writeDiskUsage(out, pfx + "disk." + it->second + ".", ut.first, ut.second);
+        }
+    }
+
+    // Per-disk throughput: disk.<kernel name|serial>.{rd_bps,wr_bps,max_bps}
+    for (const auto &[disk, io] : curDiskIo_) {
+        double rd = 0.0, wr = 0.0;
+        auto prev = prevDiskIo_.find(disk);
+        if (prev != prevDiskIo_.end()) {
+            if (io.rdBytes >= 0.0 && prev->second.rdBytes >= 0.0 && io.rdBytes >= prev->second.rdBytes)
+                rd = (io.rdBytes - prev->second.rdBytes) / dtSec;
+            if (io.wrBytes >= 0.0 && prev->second.wrBytes >= 0.0 && io.wrBytes >= prev->second.wrBytes)
+                wr = (io.wrBytes - prev->second.wrBytes) / dtSec;
+        }
+        auto rot = diskRotational_.find(disk);
+        const double maxBps = diskMaxBpsHint(disk, rot != diskRotational_.end() && rot->second);
+        auto ser = diskSerial_.find(disk);
+        for (const std::string *name : {&disk, ser != diskSerial_.end() ? &ser->second : nullptr}) {
+            if (!name) continue;
+            const std::string dp = pfx + "disk." + *name + ".";
+            out.set(dp + "rd_bps", rd);
+            out.set(dp + "wr_bps", wr);
+            out.set(dp + "max_bps", maxBps);
+        }
     }
 
     if (sawVoltAlarm_) {
@@ -643,6 +736,9 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
 
     for (const auto &[dev, ns] : curNet_) {
         prevNet_[dev] = {ns.rxBytes, ns.txBytes, true};
+    }
+    for (const auto &[dev, io] : curDiskIo_) {
+        prevDiskIo_[dev] = io;
     }
 }
 

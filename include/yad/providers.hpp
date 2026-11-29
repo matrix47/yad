@@ -10,6 +10,14 @@
 
 namespace yad {
 
+// Disk usage keys shared by the local and node_exporter providers:
+// <pfx>used_pct, used_gb, total_gb and detail ("152/447G", "1.6/14.5T").
+void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, double totalBytes);
+// Whole-disk kernel name for a partition name: sdb1 -> sdb, nvme0n1p3 -> nvme0n1, mmcblk0p1 -> mmcblk0.
+std::string diskOfPartition(std::string_view dev);
+// Default top of the disk_activity graph scale (bytes/s): HDD 300 MB/s, SATA SSD 600 MB/s, NVMe 4 GB/s.
+double diskMaxBpsHint(std::string_view dev, bool rotational);
+
 class NodeExporterParser {
 public:
     // Optional prefix, e.g. "nas." so metrics become "nas.cpu.total", "nas.net.eth0.rx_bps", etc.
@@ -59,6 +67,19 @@ private:
     double fsRootAvailBytes_ = 0.0;
     bool sawFsRootSize_ = false;
     bool sawFsRootAvail_ = false;
+    struct FsSample {
+        double sizeBytes = -1.0;
+        double freeBytes = -1.0;
+    };
+    std::unordered_map<std::string, FsSample> curFs_;          // partition (sdb1) -> sizes
+    std::unordered_map<std::string, std::string> diskSerial_;  // disk (sdb) -> udev ID_SERIAL_SHORT
+    std::unordered_map<std::string, bool> diskRotational_;      // disk (sdb) -> node_disk_info rotational
+    struct DiskIo {
+        double rdBytes = -1.0;
+        double wrBytes = -1.0;
+    };
+    std::unordered_map<std::string, DiskIo> curDiskIo_;   // disk (sdb) -> byte counters this poll
+    std::unordered_map<std::string, DiskIo> prevDiskIo_;
 
     double cpuTempC_ = -1.0;
     double thermalZoneCpuTempC_ = -1.0;
