@@ -16,6 +16,18 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 - Pure C++ HTTP/1.1 (`Content-Length` + `chunked`) & RFC 6455 WebSocket client over non-blocking TCP / `mbedtls3`
 - Multi-host named `node_exporters` (including `node_gpu_*` multi-GPU metrics) + Home Assistant WebSocket (`ws://`/`wss://`) + Linux `/proc`/NVML local fallback
 
+## Network history graphs
+
+`net_activity` cards draw a mirrored history graph: download (green) grows up from the centre
+line, upload (blue) grows down, one column per poll, with the current rates in the corners (or
+in the header when the card is short). Options in `card_params`:
+
+- `scale`: `log` (default) maps 1 KB/s … link speed to equal steps per factor of 10, so a burst
+  never flattens the rest; `window` scales each direction to the largest value still on screen
+  (recovers once a burst scrolls off); `linear` scales to `max_mbps`.
+- `max_mbps`: link speed for the top of the scale (default 1000). `log_min_bps`: bottom (default 1000).
+- `style`: `graph` (default) or `bars` for the previous current-rate bars.
+
 ## Immich photo frame page
 
 A `photo` card shows a random photo from an [Immich](https://immich.app) server, fitted with
