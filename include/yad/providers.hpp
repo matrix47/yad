@@ -123,6 +123,8 @@ private:
         bool valid = false;
     };
     std::unordered_map<std::string, PrevNet> prevNet_;
+    std::string autoNetDev_;  // device aliased as "net.auto.*"
+    void pickAutoNetDevice();
 };
 
 class HaProtocol {
