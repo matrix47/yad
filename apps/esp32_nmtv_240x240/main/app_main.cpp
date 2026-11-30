@@ -42,11 +42,13 @@ constexpr int kPanelH = 240;
 constexpr int kStripLines = CONFIG_YAD_STRIP_LINES;
 
 constexpr spi_host_device_t kSpiHost = SPI2_HOST;
-constexpr int kPinSclk   = GPIO_NUM_18;
-constexpr int kPinMosi   = GPIO_NUM_23;
-constexpr int kPinCs     = GPIO_NUM_5;
-constexpr int kPinDc     = GPIO_NUM_16;
-constexpr int kPinRst    = GPIO_NUM_17;
+// Pins read from the NM-TV-154 factory firmware (NMMiner "NMTV154" board class):
+// HSPI begin(sck=14, mosi=13) @ 40 MHz, DC=2, CS=15, no reset line, BL=19 (LEDC).
+constexpr int kPinSclk   = GPIO_NUM_14;
+constexpr int kPinMosi   = GPIO_NUM_13;
+constexpr int kPinCs     = GPIO_NUM_15;
+constexpr int kPinDc     = GPIO_NUM_2;
+constexpr int kPinRst    = -1;  // not wired; esp_lcd falls back to a software reset (SWRESET)
 constexpr gpio_num_t kPinBl     = GPIO_NUM_19;
 constexpr gpio_num_t kPinLcdPwr = GPIO_NUM_21;  // Active-LOW TFT rail switch on NM-TV-154
 constexpr touch_pad_t kTouchPad = TOUCH_PAD_NUM9;  // GPIO 32
@@ -86,7 +88,7 @@ static esp_lcd_panel_handle_t initDisplayPanel() {
     pwrCfg.mode = GPIO_MODE_OUTPUT;
     ESP_ERROR_CHECK(gpio_config(&pwrCfg));
     gpio_set_level(kPinLcdPwr, 0);
-    vTaskDelay(pdMS_TO_TICKS(25));
+    vTaskDelay(pdMS_TO_TICKS(50));
 
     spi_bus_config_t busCfg = {};
     busCfg.sclk_io_num = kPinSclk;

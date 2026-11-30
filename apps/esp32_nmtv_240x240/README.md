@@ -4,8 +4,10 @@ Standalone ESP-IDF (>= 5.2) firmware running `yad` on the **NMMiner NM-TV-154 / 
 
 Uses `libyad`'s **scanline / strip renderer** (`CONFIG_YAD_STRIP_LINES=8` by default = `3.8 KB` internal SRAM; set to `1` for pure `480 B` single-line rendering) so Wi-Fi, `node_exporter` polling, and Home Assistant TLS 1.3 WebSocket all fit comfortably in internal SRAM without PSRAM.
 
+Without PSRAM the engine scrapes `node_exporter` **without gzip**: the gzip path needs a 32 KB window, ~9 KB of tables and a buffer per compressed body, which does not fit next to Wi-Fi and the Home Assistant TLS session. Plain-text scrapes (~50-60 KB each) stream through the parser unbuffered.
+
 ## Pinout (`NM-TV-154`)
-- **SPI2 (`ST7789` `240×240`):** `SCLK=GPIO18`, `MOSI=GPIO23`, `CS=GPIO5`, `DC=GPIO16`, `RST=GPIO17`
+- **SPI2/HSPI (`ST7789` `240×240`, 40 MHz):** `SCLK=GPIO14`, `MOSI=GPIO13`, `CS=GPIO15`, `DC=GPIO2`, no `RST` line (software reset). Read from the factory NMMiner firmware's `NMTV154` board class.
 - **Power & Backlight:** `LCD_PWR=GPIO21` (active-low), `BL=GPIO19` (LEDC PWM, active-low default)
 - **Top Touch Button (`T9`):** `GPIO32` — **tap** = next page, **long-press (0.65s)** = previous page
 

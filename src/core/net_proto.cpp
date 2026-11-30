@@ -8,6 +8,9 @@
 #ifdef YAD_HAS_ZLIB
 #include <zlib.h>
 #endif
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 
 namespace yad {
 
@@ -485,10 +488,12 @@ void HttpResponseParser::emitBody(const char *data,
         state_ = State::Error;
         return;
     }
+#if defined(CONFIG_SPIRAM)
     if (gzRawBuf_.capacity() < 20480u) {
         // Reserve >16 KB so ESP32-S3 allocates gzRawBuf_ in PSRAM rather than internal SRAM.
         gzRawBuf_.reserve(20480u);
     }
+#endif
     gzRawBuf_.append(data, len);
 #endif
 }
