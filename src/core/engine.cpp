@@ -6,11 +6,24 @@
 #include <cJSON.h>
 #endif
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <numeric>
 
 namespace yad {
+
+// gzip shrinks ~50-60 KB Prometheus scrapes to ~7 KB, but the ESP inflater buffers each
+// compressed body and keeps a 32 KB window + 9 KB of tables. Without PSRAM (plain ESP32) that
+// SRAM is worth more than the bandwidth: plain-text bodies stream through the parser unbuffered.
+#if defined(ESP_PLATFORM) && !defined(CONFIG_SPIRAM)
+static constexpr bool kScrapeGzip = false;
+#else
+static constexpr bool kScrapeGzip = true;
+#endif
 
 YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat format, int stripHeight)
     : platform_(platform), view_(width, height, format, stripHeight) {
@@ -566,8 +579,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 continue;
             }
             ex.http.reset();
-            // Always request gzip: shrinks ~50-60 KB Prometheus scrapes down to ~7 KB (5 packets)!
-            ex.txPending = buildHttpGetRequest(ex.currentUrl, true, true);
+            ex.txPending = buildHttpGetRequest(ex.currentUrl, kScrapeGzip, true);
             ex.reqSentMs = 0;
             ex.firstByteMs = 0;
             const uint64_t timeoutMs = !ex.hasWarmedDelta ? 5500ULL : (ex.currentUrl.isTls ? 5500ULL : 4500ULL);
