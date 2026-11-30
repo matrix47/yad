@@ -197,6 +197,8 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
     bool needTextfile = false;
     bool needBtrfs = false;
     bool needSystemd = false;
+    bool needUptime = false;  // sys.uptime: node_boot_time_seconds (stat) + node_time_seconds (time)
+    bool needMd = false;      // health.md*: mdadm
 
     for (const auto &page : cfg.pages) {
         for (const auto &row : page.rows) {
@@ -235,18 +237,22 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
                         needTextfile = true;
                         needHwmon = true;
                     }
+                    if (s.rfind("sys.", 0) == 0 || d.rfind("sys.", 0) == 0) needUptime = true;
+                    if (s.rfind("health.md", 0) == 0 || d.rfind("health.md", 0) == 0) needMd = true;
+                    if (s.rfind("drives.", 0) == 0 || d.rfind("drives.", 0) == 0) needHwmon = true;
                 } else if (ct == "ha_binary" || ct == "sensor_dot") {
                     const std::string s = trimLower(col.cardParams.getString("source"));
                     if (s.rfind("health.volt", 0) == 0) needHwmon = true;
                     if (s.rfind("health.btrfs", 0) == 0) needBtrfs = true;
                     if (s.rfind("health.systemd", 0) == 0) needSystemd = true;
+                    if (s.rfind("health.md", 0) == 0) needMd = true;
                 }
             }
         }
     }
 
     if (!needCpu && !needCpuFreq && !needLoad && !needMem && !needFs && !needDiskInfo &&
-        !needHwmon && !needNet && !needTextfile && !needBtrfs && !needSystemd) {
+        !needHwmon && !needNet && !needTextfile && !needBtrfs && !needSystemd && !needUptime && !needMd) {
         needCpu = needMem = needHwmon = needNet = needTextfile = true;
     }
 
@@ -270,7 +276,60 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
     if (needTextfile) add("textfile");
     if (needBtrfs) add("btrfs");
     if (needSystemd) add("systemd");
+    if (needUptime) {
+        add("stat");
+        add("time");
+    }
+    if (needMd) add("mdadm");
     return qs;
+}
+
+// Keys (and key prefixes) the cards targeting this exporter read. Returns false when some card's
+// needs are unknown, in which case nothing is filtered.
+static bool buildExporterInterest(const DashboardConfig &cfg, const std::string &exporterName,
+                                  bool isDefaultFallback, bool hasLocalSys, const std::string &pfx,
+                                  KeyFilter &out) {
+    out = KeyFilter{};
+    std::string cp = pfx;  // key prefix of the column being scanned
+    auto addExact = [&](const std::string &raw) {
+        if (raw.empty()) return;
+        const std::string k = cp + raw;
+        if (std::find(out.exact.begin(), out.exact.end(), k) == out.exact.end()) out.exact.push_back(k);
+    };
+    auto addPrefix = [&](const std::string &raw) {
+        const std::string k = cp + raw;
+        if (std::find(out.prefixes.begin(), out.prefixes.end(), k) == out.prefixes.end()) out.prefixes.push_back(k);
+    };
+    auto stripHost = [&](std::string k) {
+        if (!cp.empty() && k.compare(0, cp.size(), cp) == 0) k.erase(0, cp.size());
+        return k;
+    };
+    addExact("_seq");
+    for (const auto &page : cfg.pages) {
+        for (const auto &row : page.rows) {
+            for (const auto &col : row.columns) {
+                if (!columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys)) continue;
+                const std::string ct = trimLower(col.cardType);
+                const ParamMap &p = col.cardParams;
+                // Cards naming a host read "<host>.<key>"; host-less cards (default fallback) read "<key>".
+                const std::string host = trimLower(p.contains("node_exporter") ? p.getString("node_exporter")
+                                                                              : p.getString("source_host"));
+                cp = (host.empty() || host == "local") ? std::string() : pfx;
+                if (cp.empty()) addExact("_seq");
+                if (ct == "btop_bar" || ct == "ha_binary" || ct == "sensor_dot") {
+                    addExact(stripHost(p.getString("source")));
+                    addExact(stripHost(p.getString("detail_source")));
+                } else if (ct == "net_activity") {
+                    addPrefix("net." + p.getString("iface", "eth0") + ".");
+                } else if (ct == "disk_activity") {
+                    addPrefix("disk." + p.getString("disk", "auto") + ".");
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 void YadEngine::setupExporters() {
@@ -301,6 +360,10 @@ void YadEngine::setupExporters() {
         job->useFiltered = t.collectFilter;
         const std::string pfx = (t.name.empty() || t.name == "default") ? std::string() : (t.name + ".");
         job->parser.setPrefix(pfx);
+        if (!pfx.empty() &&
+            buildExporterInterest(config_, t.name, isDefaultFallback, localSys_ != nullptr, pfx, job->interest)) {
+            job->staged.setFilter(&job->interest);
+        }
         job->parser.setFallbackCpuFreqHz(t.cpuFreqGhz * 1e9);
         exporters_.push_back(std::move(job));
     }
@@ -336,6 +399,20 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
         } else {
             ex.scheduled = false;
             ex.hasPendingResult = false;  // drop stale staged data from the page we left
+            if (ex.usedOnCurrentPage || ex.hasWarmedDelta) {
+                // Release everything this host's parsing holds (disk/net/hwmon maps, buffers): on a
+                // board without PSRAM, six visited hosts would otherwise keep ~10 KB each. Coming
+                // back re-runs the baseline + quick delta poll, so rates are live again within ~0.5 s.
+                const std::string pfx = ex.parser.prefix();
+                ex.parser = NodeExporterParser();
+                ex.parser.setPrefix(pfx);
+                ex.parser.setFallbackCpuFreqHz(ex.target.cpuFreqGhz * 1e9);
+                ex.hasWarmedDelta = false;
+                ex.staged = Snapshot();
+                if (!ex.interest.exact.empty() || !ex.interest.prefixes.empty()) ex.staged.setFilter(&ex.interest);
+                ex.http.releaseBuffers();
+                std::string().swap(ex.txPending);
+            }
             if (ex.active) {
                 if (ex.stream) {
                     ex.stream->close();
@@ -486,7 +563,10 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 // First baseline sample: commit static metrics & counter baseline immediately,
                 // and chain one quick +350 ms delta poll so Frame #2 has live CPU% and Net rates!
                 const bool defaultFallback = (!localSys_ && idx == 0);
-                ex.parser.endPoll(doneMs / 1000.0, snapshot_, defaultFallback);
+                ex.staged.clear();
+                ex.parser.endPoll(doneMs / 1000.0, ex.staged, defaultFallback);  // filtered like every poll
+                for (const auto &kv : ex.staged.entries()) snapshot_.setIfChanged(kv.first, kv.second);
+                ex.staged.clear();
                 ex.hasWarmedDelta = true;
                 ++ex.pollCount;
                 ex.scheduled = true;

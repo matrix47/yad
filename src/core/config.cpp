@@ -123,6 +123,25 @@ static bool jsonBool(const cJSON *obj, const char *key, bool fallback = false) {
     return fallback;
 }
 
+static ParamMap parseParamMap(const cJSON *obj);
+
+// Identical card_params objects (same keys and values in the same order) share one ParamMap.
+static ParamMap internParams(const cJSON *obj, std::vector<std::pair<std::string, ParamMap>> &cache) {
+    std::string keyText;
+    if (obj) {
+        if (char *txt = cJSON_PrintUnformatted(obj)) {
+            keyText = txt;
+            cJSON_free(txt);
+        }
+    }
+    for (const auto &kv : cache) {
+        if (kv.first == keyText) return kv.second;
+    }
+    ParamMap pm = parseParamMap(obj);
+    cache.emplace_back(std::move(keyText), pm);
+    return pm;
+}
+
 static ParamMap parseParamMap(const cJSON *obj) {
     ParamMap pm;
     if (!obj || !cJSON_IsObject(obj)) return pm;
@@ -149,7 +168,9 @@ static ParamMap parseParamMap(const cJSON *obj) {
     return pm;
 }
 
-static std::vector<RowConfig> parseRows(const cJSON *rowsArr) {
+using ParamCache = std::vector<std::pair<std::string, ParamMap>>;
+
+static std::vector<RowConfig> parseRows(const cJSON *rowsArr, ParamCache &paramCache) {
     std::vector<RowConfig> rows;
     if (!rowsArr || !cJSON_IsArray(rowsArr)) return rows;
     const int rowCount = cJSON_GetArraySize(rowsArr);
@@ -182,7 +203,7 @@ static std::vector<RowConfig> parseRows(const cJSON *rowsArr) {
                 const std::string bgHex = jsonStr(co, "background", "");
                 if (!bgHex.empty()) col.background = Color::fromHex(bgHex);
                 col.cardType = jsonStr(co, "card_type", "spacer");
-                col.cardParams = parseParamMap(cJSON_GetObjectItemCaseSensitive(co, "card_params"));
+                col.cardParams = internParams(cJSON_GetObjectItemCaseSensitive(co, "card_params"), paramCache);
                 row.columns.push_back(std::move(col));
             }
         }
@@ -327,6 +348,7 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
 
     parseNodeExporters(cJSON_GetObjectItemCaseSensitive(root, "node_exporters"), cfg.nodeExporters);
 
+    ParamCache paramCache;
     const cJSON *pagesArr = cJSON_GetObjectItemCaseSensitive(root, "pages");
     if (cJSON_IsArray(pagesArr)) {
         const int n = cJSON_GetArraySize(pagesArr);
@@ -339,7 +361,7 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
             page.refreshMs = (pr > 0) ? std::max(100, pr) : 0;
             page.tapAction = jsonStr(pObj, "tap_action");
             page.fullscreen = jsonBool(pObj, "fullscreen", false);
-            page.rows = parseRows(cJSON_GetObjectItemCaseSensitive(pObj, "rows"));
+            page.rows = parseRows(cJSON_GetObjectItemCaseSensitive(pObj, "rows"), paramCache);
             cfg.pages.push_back(std::move(page));
         }
     } else {
@@ -347,7 +369,7 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
         if (cJSON_IsArray(rowsArr)) {
             PageConfig page;
             page.name = "Main";
-            page.rows = parseRows(rowsArr);
+            page.rows = parseRows(rowsArr, paramCache);
             cfg.pages.push_back(std::move(page));
         }
     }

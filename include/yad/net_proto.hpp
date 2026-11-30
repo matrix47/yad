@@ -30,6 +30,8 @@ public:
     HttpResponseParser &operator=(const HttpResponseParser &) = delete;
 
     void reset();
+    // reset() plus freeing the header/line buffer it keeps for reuse (for an idle connection).
+    void releaseBuffers();
     State feed(const char *data, size_t len, const std::function<void(const char *, size_t)> &onBodyChunk);
     void finishEof(const std::function<void(const char *, size_t)> &onBodyChunk = {});
 

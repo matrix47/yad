@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 #include <unordered_map>
 
 namespace yad {
@@ -189,12 +190,31 @@ struct SnapshotValue {
     bool operator!=(const SnapshotValue &o) const { return !(*this == o); }
 };
 
+// Keys a consumer reads: exact keys plus key prefixes. Lets a producer skip the (many) metrics
+// no card displays, which keeps the store small on boards without PSRAM.
+struct KeyFilter {
+    std::vector<std::string> exact;
+    std::vector<std::string> prefixes;
+    bool allows(const std::string &key) const {
+        for (const auto &e : exact) {
+            if (key == e) return true;
+        }
+        for (const auto &pre : prefixes) {
+            if (key.compare(0, pre.size(), pre) == 0) return true;
+        }
+        return false;
+    }
+};
+
 class Snapshot {
 public:
-    void set(const std::string &key, double v) { map_[key] = SnapshotValue::fromDouble(v); }
-    void set(const std::string &key, bool v) { map_[key] = SnapshotValue::fromBool(v); }
-    void set(const std::string &key, const std::string &v) { map_[key] = SnapshotValue::fromString(v); }
-    void set(const std::string &key, const char *v) { map_[key] = SnapshotValue::fromString(v ? v : ""); }
+    // Optional: set() then ignores keys the filter does not allow (the filter must outlive this).
+    void setFilter(const KeyFilter *filter) { filter_ = filter; }
+
+    void set(const std::string &key, double v) { if (keep(key)) map_[key] = SnapshotValue::fromDouble(v); }
+    void set(const std::string &key, bool v) { if (keep(key)) map_[key] = SnapshotValue::fromBool(v); }
+    void set(const std::string &key, const std::string &v) { if (keep(key)) map_[key] = SnapshotValue::fromString(v); }
+    void set(const std::string &key, const char *v) { if (keep(key)) map_[key] = SnapshotValue::fromString(v ? v : ""); }
 
     bool setIfChanged(const std::string &key, const SnapshotValue &val) {
         auto it = map_.find(key);
@@ -230,7 +250,10 @@ public:
     const std::unordered_map<std::string, SnapshotValue> &entries() const { return map_; }
 
 private:
+    bool keep(const std::string &key) const { return !filter_ || filter_->allows(key); }
+
     std::unordered_map<std::string, SnapshotValue> map_;
+    const KeyFilter *filter_ = nullptr;
 };
 
 }  // namespace yad

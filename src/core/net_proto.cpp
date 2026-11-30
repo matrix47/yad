@@ -441,6 +441,11 @@ void HttpResponseParser::reset() {
     chunkRemaining_ = 0;
 }
 
+void HttpResponseParser::releaseBuffers() {
+    reset();
+    std::string().swap(buf_);
+}
+
 void HttpResponseParser::emitBody(const char *data,
                                   size_t len,
                                   const std::function<void(const char *, size_t)> &onBodyChunk) {
