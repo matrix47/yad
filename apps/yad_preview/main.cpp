@@ -209,8 +209,16 @@ int main(int argc, char *argv[]) {
     // Headless PNG dump mode
     if (!dumpPath.empty()) {
         const uint64_t tStart = platform.nowMs();
-        engine.beginFrame(true);
+        // Run the device's frame cycle (prepare + render every refresh interval) while waiting, so
+        // history graphs fill up the way they do on hardware.
+        uint64_t nextFrameMs = tStart;
         while ((platform.nowMs() - tStart) < static_cast<uint64_t>(waitMs)) {
+            if (platform.nowMs() >= nextFrameMs) {
+                nextFrameMs += static_cast<uint64_t>(engine.getIntervalMs());
+                engine.beginFrame(true);
+                const int stepH = std::max(1, engine.stripHeight());
+                for (int y0 = 0; y0 < engine.height(); y0 += stepH) engine.renderStrip(y0, stepH);
+            }
             engine.step();
             usleep(10000);
         }
