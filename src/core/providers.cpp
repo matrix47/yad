@@ -155,6 +155,11 @@ void NodeExporterParser::beginPoll() {
     btrfsErrors_ = 0.0;
     sawSystemdFailed_ = false;
     systemdFailed_ = 0.0;
+    sawMd_ = false;
+    mdDegraded_ = mdFailed_ = mdActive_ = mdRequired_ = 0.0;
+    bootTimeSec_ = -1.0;
+    scrapeTimeSec_ = -1.0;
+    driveTempMaxC_ = -1.0;
     curNet_.clear();
     gpuUtilPct_ = -1.0;
     gpuTempC_ = -1.0;
@@ -339,6 +344,20 @@ void NodeExporterParser::processLine(std::string_view line) {
         return;
     }
 
+    if (name == "node_md_degraded") { sawMd_ = true; mdDegraded_ += val; return; }
+    if (name == "node_md_disks_required") { sawMd_ = true; mdRequired_ += val; return; }
+    if (name == "node_md_disks") {
+        std::string_view state;
+        if (extractLabel(labels, "state", state)) {
+            sawMd_ = true;
+            if (state == "active") mdActive_ += val;
+            else if (state == "failed") mdFailed_ += val;
+        }
+        return;
+    }
+    if (name == "node_boot_time_seconds") { bootTimeSec_ = val; return; }
+    if (name == "node_time_seconds") { scrapeTimeSec_ = val; return; }
+
     if (name == "node_network_up" || name == "node_network_receive_bytes_total" ||
         name == "node_network_transmit_bytes_total") {
         std::string_view dev;
@@ -516,6 +535,26 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     if (sawSystemdFailed_) {
         out.set(pfx + "health.systemd_ok", systemdFailed_ < 0.5);
     }
+    char hb[32];
+    if (sawMd_) {
+        // OK = no array degraded and no failed member; detail "5/5" = active/required members.
+        out.set(pfx + "health.md_ok", mdDegraded_ < 0.5 && mdFailed_ < 0.5);
+        std::snprintf(hb, sizeof(hb), "%.0f/%.0f", mdActive_, mdRequired_);
+        out.set(pfx + "health.md", hb);
+    }
+    if (bootTimeSec_ > 0.0 && scrapeTimeSec_ > bootTimeSec_) {
+        const long up = static_cast<long>(scrapeTimeSec_ - bootTimeSec_);
+        out.set(pfx + "sys.uptime_s", static_cast<double>(up));
+        if (up >= 86400) std::snprintf(hb, sizeof(hb), "%ldd%ldh", up / 86400, (up % 86400) / 3600);
+        else if (up >= 3600) std::snprintf(hb, sizeof(hb), "%ldh%02ldm", up / 3600, (up % 3600) / 60);
+        else std::snprintf(hb, sizeof(hb), "%ldm", up / 60);
+        out.set(pfx + "sys.uptime", hb);
+    }
+    if (driveTempMaxC_ >= 0.0) {
+        out.set(pfx + "drives.temp_max", driveTempMaxC_);
+        std::snprintf(hb, sizeof(hb), "%.0f\xC2\xB0" "C", driveTempMaxC_);
+        out.set(pfx + "drives.temp_detail", hb);
+    }
 
     for (const auto &[dev, ns] : curNet_) {
         const std::string np = pfx + "net." + dev + ".";
@@ -541,6 +580,9 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     if (!curGpus_.empty()) {
         for (const auto &[idx, g] : curGpus_) {
             const std::string gp = pfx + "gpu." + idx + ".";
+            // Built locally (not read back from `out`): a filtered Snapshot may drop the per-GPU keys.
+            std::string detail, memDetail, powerDetail;
+            double memPct = -1.0;
             if (!g.model.empty()) out.set(gp + "model", g.model);
             out.set(gp + "suspended", g.suspended != 0);
             if (g.utilPct >= 0.0) {
@@ -554,16 +596,19 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
                 } else {
                     std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(std::llround(g.utilPct)));
                 }
-                out.set(gp + "detail", buf);
+                detail = buf;
+                out.set(gp + "detail", detail);
             }
             if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {
                 const double pct = (100.0 * g.memUsedBytes) / g.memTotalBytes;
                 const double usedGb = g.memUsedBytes / (1024.0 * 1024.0 * 1024.0);
                 const double totalGb = g.memTotalBytes / (1024.0 * 1024.0 * 1024.0);
+                memPct = pct;
                 out.set(gp + "mem_pct", pct);
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-                out.set(gp + "mem_detail", buf);
+                memDetail = buf;
+                out.set(gp + "mem_detail", memDetail);
             }
             if (g.powerW >= 0.0) {
                 out.set(gp + "power_w", g.powerW);
@@ -575,7 +620,8 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
                 } else {
                     std::snprintf(buf, sizeof(buf), "%.0fW", g.powerW);
                 }
-                out.set(gp + "power_detail", buf);
+                powerDetail = buf;
+                out.set(gp + "power_detail", powerDetail);
             }
             if (g.memUtilPct >= 0.0) out.set(gp + "mem_util", g.memUtilPct);
             if (g.encPct >= 0.0) out.set(gp + "enc_pct", g.encPct);
@@ -586,16 +632,16 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
                 if (!g.model.empty()) out.set(pfx + "gpu.model", g.model);
                 if (g.utilPct >= 0.0) {
                     out.set(pfx + "gpu.util", g.utilPct);
-                    out.set(pfx + "gpu.detail", out.getString(gp + "detail"));
+                    out.set(pfx + "gpu.detail", detail);
                 }
                 if (g.tempC >= 0.0) out.set(pfx + "gpu.temp", g.tempC);
                 if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {
-                    out.set(pfx + "gpu.mem_pct", out.getDouble(gp + "mem_pct"));
-                    out.set(pfx + "gpu.mem_detail", out.getString(gp + "mem_detail"));
+                    out.set(pfx + "gpu.mem_pct", memPct);
+                    out.set(pfx + "gpu.mem_detail", memDetail);
                 }
                 if (g.powerW >= 0.0) {
                     out.set(pfx + "gpu.power_w", g.powerW);
-                    out.set(pfx + "gpu.power_detail", out.getString(gp + "power_detail"));
+                    out.set(pfx + "gpu.power_detail", powerDetail);
                 }
             }
         }
@@ -719,6 +765,7 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
                 cpuTempC_ = ht.val;
             }
         }
+        if (resolved == "drivetemp" && ht.val > driveTempMaxC_) driveTempMaxC_ = ht.val;
         if (gpuTempC_ < 0.0 && resolved.find("amdgpu") != std::string::npos && ht.sensor == "temp1") {
             gpuTempC_ = ht.val;
         }

@@ -99,6 +99,15 @@ private:
     double btrfsErrors_ = 0.0;
     bool sawSystemdFailed_ = false;
     double systemdFailed_ = 0.0;
+    // Linux md RAID (node_md_*), summed over all arrays.
+    bool sawMd_ = false;
+    double mdDegraded_ = 0.0;
+    double mdFailed_ = 0.0;
+    double mdActive_ = 0.0;
+    double mdRequired_ = 0.0;
+    double bootTimeSec_ = -1.0;
+    double scrapeTimeSec_ = -1.0;   // node_time_seconds: the host's clock at scrape time
+    double driveTempMaxC_ = -1.0;   // hottest drivetemp sensor
 
     struct NetSample {
         double rxBytes = 0.0;

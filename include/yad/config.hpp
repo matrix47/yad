@@ -2,6 +2,7 @@
 
 #include "yad/types.hpp"
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -56,21 +57,29 @@ struct ParamValue {
     }
 };
 
+// Card parameters. Copies share one immutable entry list (copy-on-write), so identical
+// card_params repeated across pages (a header/footer row on every page) cost memory once;
+// that matters on boards without PSRAM.
 class ParamMap {
 public:
-    void reserve(size_t n) { entries_.reserve(n); }
-    void shrinkToFit() { entries_.shrink_to_fit(); }
+    using Entries = std::vector<std::pair<std::string, ParamValue>>;
+
+    void reserve(size_t n) { mut().reserve(n); }
+    void shrinkToFit() { if (entries_ && entries_.use_count() == 1) entries_->shrink_to_fit(); }
 
     bool contains(std::string_view key) const { return find(key) != nullptr; }
+    size_t size() const { return entries_ ? entries_->size() : 0; }
+    const Entries *entries() const { return entries_.get(); }
 
     void set(const std::string &key, ParamValue v) {
-        for (auto &kv : entries_) {
+        Entries &e = mut();
+        for (auto &kv : e) {
             if (kv.first == key) {
                 kv.second = std::move(v);
                 return;
             }
         }
-        entries_.emplace_back(key, std::move(v));
+        e.emplace_back(key, std::move(v));
     }
 
     std::string getString(std::string_view key, const std::string &fallback = {}) const {
@@ -91,14 +100,20 @@ public:
     }
 
 private:
+    Entries &mut() {
+        if (!entries_) entries_ = std::make_shared<Entries>();
+        else if (entries_.use_count() > 1) entries_ = std::make_shared<Entries>(*entries_);
+        return *entries_;
+    }
     const ParamValue *find(std::string_view key) const {
-        for (const auto &kv : entries_) {
+        if (!entries_) return nullptr;
+        for (const auto &kv : *entries_) {
             if (kv.first == key) return &kv.second;
         }
         return nullptr;
     }
 
-    std::vector<std::pair<std::string, ParamValue>> entries_;
+    std::shared_ptr<Entries> entries_;
 };
 
 struct ThemeConfig {

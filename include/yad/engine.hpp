@@ -129,6 +129,7 @@ private:
         std::vector<std::string> filteredUrls;
         NodeExporterParser parser;
         Snapshot staged;
+        KeyFilter interest;  // keys this exporter's cards read; staged only keeps these
         std::unique_ptr<ITcpTlsStream> stream;
         std::unique_ptr<ITcpTlsStream> keepAliveStream;
         std::string keepAliveUrl;

@@ -53,6 +53,22 @@ Both the local provider and node_exporter (`diskstats` + `filesystem` collectors
 of the disk's mounted partitions as `used_pct`, `used_gb`, `total_gb` and `detail` (`152/450G`), for
 `btop_bar` cards with `"show_graph": false`.
 
+## Host status sources
+
+Besides `cpu.*`, `load.*`, `mem.*`, `swap.*`, `gpu.*`, `net.*` and `disk.*`, node_exporter hosts publish:
+
+- `sys.uptime` (`3d22h`, `19h32m`) and `sys.uptime_s`, from `node_boot_time_seconds` and `node_time_seconds`.
+- `health.md_ok` (no md RAID array degraded and no failed member) and `health.md` (`5/5` active/required
+  members), from the `mdadm` collector.
+- `drives.temp_max` and `drives.temp_detail` (`36°C`): the hottest `drivetemp` sensor, e.g. a `btop_bar`
+  with `"max_value": 60`.
+- `health.btrfs_ok`, `health.systemd_ok`, `health.volt_ok` as before. The `systemd` collector is large
+  (80-150 KB per scrape) unless node_exporter runs with `--collector.systemd.unit-include`.
+
+A text-only line is a `btop_bar` with `"show_graph": false, "show_bar": false` and the text in
+`detail_source`. The engine only asks node_exporter for the collectors the cards need (`collect[]`) and
+only keeps the keys some card reads, so unused disks and interfaces cost nothing.
+
 ## Immich photo frame page
 
 A `photo` card shows a random photo from an [Immich](https://immich.app) server, fitted with
