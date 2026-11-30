@@ -5,6 +5,7 @@
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "driver/touch_pad.h"
+#include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
@@ -15,6 +16,7 @@
 #include "esp32_app.hpp"
 #include "esp32_wifi.hpp"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include <algorithm>
@@ -81,6 +83,41 @@ static void initBacklight(int pct) {
     ESP_ERROR_CHECK(ledc_channel_config(&chCfg));
 }
 
+// DMA strip swap buffers. esp_lcd_panel_draw_bitmap() only queues the SPI transfer, so a buffer
+// must not be rewritten until its on_color_trans_done fires; s_freeBufs counts buffers not in
+// flight. With two buffers the next strip renders while the previous one is still being sent.
+static uint16_t *s_dmaBufs[2] = {nullptr, nullptr};
+static int s_dmaBufCount = 0;
+static int s_dmaBufNext = 0;
+static SemaphoreHandle_t s_freeBufs = nullptr;
+
+static bool IRAM_ATTR onColorTransDone(esp_lcd_panel_io_handle_t /*io*/,
+                                       esp_lcd_panel_io_event_data_t * /*edata*/, void * /*ctx*/) {
+    BaseType_t woken = pdFALSE;
+    if (s_freeBufs) xSemaphoreGiveFromISR(s_freeBufs, &woken);
+    return woken == pdTRUE;
+}
+
+static void initDmaBuffers() {
+    const size_t bytes = static_cast<size_t>(kPanelW) * kStripLines * sizeof(uint16_t);
+    for (auto &buf : s_dmaBufs) {
+        buf = static_cast<uint16_t *>(heap_caps_malloc(bytes, MALLOC_CAP_DMA));
+        if (!buf) break;
+        ++s_dmaBufCount;
+    }
+    assert(s_dmaBufCount > 0);
+    s_freeBufs = xSemaphoreCreateCounting(s_dmaBufCount, s_dmaBufCount);
+    assert(s_freeBufs != nullptr);
+}
+
+// Waits until the next buffer's previous transfer has completed, then hands it out.
+static uint16_t *acquireDmaBuf() {
+    xSemaphoreTake(s_freeBufs, portMAX_DELAY);
+    uint16_t *buf = s_dmaBufs[s_dmaBufNext];
+    s_dmaBufNext = (s_dmaBufNext + 1) % s_dmaBufCount;
+    return buf;
+}
+
 static esp_lcd_panel_handle_t initDisplayPanel() {
     // Enable TFT power rail on NM-TV-154 (GPIO 21 active-low MOSFET switch)
     gpio_config_t pwrCfg = {};
@@ -108,6 +145,7 @@ static esp_lcd_panel_handle_t initDisplayPanel() {
     ioCfg.lcd_param_bits = 8;
     ioCfg.spi_mode = 0;
     ioCfg.trans_queue_depth = 4;
+    ioCfg.on_color_trans_done = onColorTransDone;
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(
         static_cast<esp_lcd_spi_bus_handle_t>(kSpiHost), &ioCfg, &ioHandle));
 
@@ -169,12 +207,13 @@ static bool initTouchButton() {
     return true;
 }
 
-static void flushFrame(esp_lcd_panel_handle_t panel, yad::YadEngine &engine, uint16_t *dmaBuf) {
+static void flushFrame(esp_lcd_panel_handle_t panel, yad::YadEngine &engine) {
     for (int y0 = 0; y0 < kPanelH; y0 += kStripLines) {
         const yad::Framebuffer &strip = engine.renderStrip(y0, kStripLines);
         const int rows = strip.stripHeight();
         const int pixels = kPanelW * rows;
         const uint16_t *src = strip.data565();
+        uint16_t *dmaBuf = acquireDmaBuf();
         // ST7789 over 8-bit SPI expects MSB-first (big-endian) RGB565.
         for (int i = 0; i < pixels; ++i) {
             dmaBuf[i] = __builtin_bswap16(src[i]);
@@ -188,7 +227,6 @@ static void flushFrame(esp_lcd_panel_handle_t panel, yad::YadEngine &engine, uin
 }  // namespace
 
 static esp_lcd_panel_handle_t s_panel = nullptr;
-static uint16_t *s_dmaBuf = nullptr;
 
 extern "C" void app_main(void) {
     static yad::esp32app::Board b;
@@ -207,14 +245,15 @@ extern "C" void app_main(void) {
     b.idleDelayMs = 20;
 
     b.initDisplay = [] {
+        // Two DMA-capable strip buffers (3.8 KB each at 8 lines), allocated before the panel IO so
+        // the transfer-done callback always has a semaphore.
+        initDmaBuffers();
         s_panel = initDisplayPanel();
-        // Single DMA-capable strip swap buffer (3.8 KB at 8 lines, 480 B at 1 line).
-        s_dmaBuf = static_cast<uint16_t *>(heap_caps_malloc(kPanelW * kStripLines * sizeof(uint16_t), MALLOC_CAP_DMA));
-        assert(s_dmaBuf != nullptr);
-        std::fill_n(s_dmaBuf, kPanelW * kStripLines, uint16_t{0});
         for (int y0 = 0; y0 < kPanelH; y0 += kStripLines) {
             const int y1 = std::min(kPanelH, y0 + kStripLines);
-            ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y0, kPanelW, y1, s_dmaBuf));
+            uint16_t *buf = acquireDmaBuf();
+            std::fill_n(buf, kPanelW * kStripLines, uint16_t{0});
+            ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(s_panel, 0, y0, kPanelW, y1, buf));
         }
     };
     b.initInput = [] { return initTouchButton(); };
@@ -244,7 +283,7 @@ extern "C" void app_main(void) {
         }
         return yad::esp32app::Nav::None;
     };
-    b.flushFrame = [](yad::YadEngine &engine) { flushFrame(s_panel, engine, s_dmaBuf); };
+    b.flushFrame = [](yad::YadEngine &engine) { flushFrame(s_panel, engine); };
 
     yad::esp32app::run(b, reinterpret_cast<const char *>(dashboard_json_start),
                        static_cast<size_t>(dashboard_json_end - dashboard_json_start));
