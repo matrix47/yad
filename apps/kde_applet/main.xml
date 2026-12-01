@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="configPath" type="String">
+      <label>Dashboard JSON; empty = ~/.config/G19Daemon/dashboard.json</label>
+      <default></default>
+    </entry>
+    <entry name="dashboardHeight" type="Int">
+      <label>Dashboard height in pixels; anything below the applet is cropped</label>
+      <default>240</default>
+    </entry>
+    <entry name="preferredWidth" type="Int">
+      <label>Width in horizontal panels and the initial width on the desktop</label>
+      <default>120</default>
+    </entry>
+    <entry name="pixelScale" type="Int">
+      <label>Integer zoom of the dashboard pixels</label>
+      <default>1</default>
+    </entry>
+    <entry name="localSensors" type="Bool">
+      <label>Read this machine's /proc and NVML</label>
+      <default>true</default>
+    </entry>
+  </group>
+</kcfg>

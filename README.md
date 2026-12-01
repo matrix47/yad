@@ -6,6 +6,7 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 - **ESP32** (ESP-IDF component) & **Raspberry Pi Pico 2 W** (RP2350 / Pico SDK)
 - **Linux desktop** (`yad_preview` via SDL3 + `mbedtls3`)
 - **Logitech G19** (`g19daemon` `yad` plugin statically linking `libyad.a`)
+- **KDE Plasma 6** panel / desktop applet (`apps/kde_applet`, the only part that uses Qt)
 
 ![YAD default dashboard](docs/screenshot.png)
 
@@ -114,3 +115,27 @@ cmake -S . -B build -G Ninja
 cmake --build build
 ./build/yad_preview -c assets/configs/default_dashboard.json
 ```
+
+## KDE Plasma applet
+
+`apps/kde_applet` is a Plasma 6 widget, "YAD Dashboard" (`yad.dashboard`), for a panel or the desktop.
+It needs Qt 6 Quick, libplasma and KF6 CoreAddons; extra-cmake-modules is optional.
+
+```bash
+cmake -S . -B build -DYAD_BUILD_KDE_APPLET=ON
+cmake --build build
+QT_PLUGIN_PATH=$PWD/build/plugins:$QT_PLUGIN_PATH plasmoidviewer -a yad.dashboard -f vertical
+sudo cmake --install build --prefix /usr   # then restart plasmashell
+```
+
+Sizing:
+
+- **Vertical panel:** the panel sets the width; the height is the configured height.
+- **Horizontal panel:** the configured width (default 120 px); the panel sets the height.
+- **Desktop:** starts at width × height and can be resized.
+
+The dashboard is always rendered at the configured height. When the applet is shorter, the bottom is
+cut off. The settings are the dashboard JSON (default `~/.config/G19Daemon/dashboard.json`), height,
+width, an integer pixel scale and whether to read this machine's `/proc`/NVML. The JSON is reloaded
+when it changes. Click as on the touch screen, scroll to switch pages, or use the context menu.
+Resizing restarts the history graphs.
