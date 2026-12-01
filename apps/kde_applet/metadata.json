@@ -1,0 +1,17 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "YAD"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "YAD dashboard (node_exporter, Home Assistant, local /proc) for panels and the desktop",
+        "Icon": "utilities-system-monitor",
+        "Id": "yad.dashboard",
+        "Name": "YAD Dashboard",
+        "Version": "0.1"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

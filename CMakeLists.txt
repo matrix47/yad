@@ -42,6 +42,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(YAD_BUILD_POSIX "Build POSIX/mbedtls3 platform backend" ON)
 option(YAD_BUILD_PREVIEW "Build SDL3 zero-Qt yad_preview application" ON)
+option(YAD_BUILD_KDE_APPLET "Build the Plasma 6 dashboard applet (needs Qt6 Quick, libplasma, KF6CoreAddons)" OFF)
 set(YAD_REGEN_ASSETS "AUTO" CACHE STRING "Regenerate C++ asset tables via tools/gen_assets.py (AUTO, ON, OFF)")
 
 find_package(PkgConfig REQUIRED)
@@ -157,4 +158,9 @@ if(YAD_BUILD_PREVIEW AND YAD_BUILD_POSIX)
         PkgConfig::SDL3
         PkgConfig::PNG
     )
+endif()
+
+# 4. Plasma 6 applet (the only Qt consumer; libyad itself stays Qt-free)
+if(YAD_BUILD_KDE_APPLET AND YAD_BUILD_POSIX)
+    add_subdirectory(apps/kde_applet)
 endif()
