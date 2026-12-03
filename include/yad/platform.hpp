@@ -55,9 +55,11 @@ public:
     virtual size_t largestFreeBlock() const { return SIZE_MAX; }
 
     // Decode a JPEG scaled to exactly outW x outH (callers keep the aspect ratio and pass multiples
-    // of 8). Returns false with `err` set when unsupported or on failure. `data` may be modified.
-    virtual bool decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {
-        (void)data; (void)len; (void)outW; (void)outH; (void)out;
+    // of 8). Returns false with `err` set when unsupported or on failure. `data` holds `len` bytes in a
+    // buffer of `capacity` bytes (>= len) that the decoder may use as scratch; its content is lost.
+    virtual bool decodeJpeg(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out,
+                            std::string &err) {
+        (void)data; (void)len; (void)capacity; (void)outW; (void)outH; (void)out;
         err = "no JPEG decoder on this platform";
         return false;
     }

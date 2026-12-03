@@ -1,6 +1,8 @@
 #include "yad/image.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <new>
 
@@ -277,9 +279,27 @@ private:
     int overrun_ = 0;
 };
 
+// Bounded output: never writes past `limit` (sets `overflow` instead). In-place transcoding moves
+// `limit` up behind the reader so output only overwrites input that was already consumed.
+struct SpanOut {
+    uint8_t *base = nullptr;
+    size_t pos = 0;
+    size_t limit = 0;
+    bool overflow = false;
+    void push_back(uint8_t b) {
+        if (pos < limit) base[pos++] = b;
+        else overflow = true;
+    }
+};
+
+void appendBytes(std::vector<uint8_t> &o, const uint8_t *p, size_t n) { o.insert(o.end(), p, p + n); }
+void appendBytes(SpanOut &o, const uint8_t *p, size_t n) {
+    for (size_t k = 0; k < n; ++k) o.push_back(p[k]);
+}
+
 class BitWriter {
 public:
-    explicit BitWriter(std::vector<uint8_t> &o) : o_(o) {}
+    explicit BitWriter(SpanOut &o) : o_(o) {}
     void put(uint32_t bits, int n) {
         if (n == 0) return;
         acc_ = (acc_ << n) | (bits & ((1u << n) - 1));
@@ -297,20 +317,22 @@ public:
     }
 
 private:
-    std::vector<uint8_t> &o_;
+    SpanOut &o_;
     uint32_t acc_ = 0;
     int cnt_ = 0;
 };
 
-void putSeg(std::vector<uint8_t> &o, uint8_t marker, const uint8_t *payload, size_t n) {
+template <class O>
+void putSeg(O &o, uint8_t marker, const uint8_t *payload, size_t n) {
     o.push_back(0xFF);
     o.push_back(marker);
     o.push_back(static_cast<uint8_t>((n + 2) >> 8));
     o.push_back(static_cast<uint8_t>((n + 2) & 0xFF));
-    o.insert(o.end(), payload, payload + n);
+    appendBytes(o, payload, n);
 }
 
-void putDht(std::vector<uint8_t> &o, uint8_t tcth, const uint8_t bits[16], const uint8_t *vals) {
+template <class O>
+void putDht(O &o, uint8_t tcth, const uint8_t bits[16], const uint8_t *vals) {
     int n = 0;
     for (int i = 0; i < 16; ++i) n += bits[i];
     std::vector<uint8_t> p;
@@ -368,11 +390,13 @@ bool jpegIsStrictBaseline(const uint8_t *data, size_t len) {
     return false;
 }
 
-bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err,
-                    size_t reserveBytes) {
+namespace {
+
+// Re-encodes `data` as strict baseline into `out`. When `srcOffset` != SIZE_MAX the input lives
+// inside out.base at that offset (in-place mode) and out.limit trails the reader.
+bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t srcOffset, std::string *err) {
     auto fail = [&](const char *why) {
         if (err) *err = why;
-        out.clear();
         return false;
     };
     if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return fail("not a JPEG");
@@ -467,11 +491,9 @@ bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, 
     if (scanStart == 0) return fail("no scan");
 
     // Output header.
-    out.clear();
-    out.reserve(reserveBytes ? reserveBytes : jpegBaselineReserve(len));
     out.push_back(0xFF);
     out.push_back(0xD8);
-    out.insert(out.end(), dqt.begin(), dqt.end());
+    appendBytes(out, dqt.data(), dqt.size());
     {
         std::vector<uint8_t> p;
         p.push_back(8);
@@ -543,9 +565,10 @@ bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, 
     BitWriter bw(out);
     int rstIdx = 0;
     for (long mcu = 0; mcu < mcus; ++mcu) {
-        // Never let the output reallocate past the reserve: on targets without exceptions a failed
-        // growth aborts. One MCU (<= 10 blocks, byte-stuffed) is far below this margin.
-        if (out.capacity() - out.size() < 8 * 1024) return fail("transcoded output too large");
+        // In place, output may only reach input the reader has already consumed. Either way keep a
+        // margin: one MCU (<= 10 blocks, byte-stuffed) writes far less than this.
+        if (srcOffset != SIZE_MAX) out.limit = srcOffset + scanStart + br.pos();
+        if (out.overflow || out.pos + 8 * 1024 > out.limit) return fail("transcoded output too large");
         if (restartInterval && mcu > 0 && (mcu % restartInterval) == 0) {
             if (!br.restart()) return fail("missing restart marker");
             bw.flush();
@@ -586,7 +609,39 @@ bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, 
     bw.flush();
     out.push_back(0xFF);
     out.push_back(0xD9);
+    if (out.overflow) return fail("transcoded output too large");
     if (err) err->clear();
+    return true;
+}
+
+}  // namespace
+
+bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err,
+                    size_t reserveBytes) {
+    out.clear();
+    out.resize(reserveBytes ? reserveBytes : jpegBaselineReserve(len));
+    SpanOut so;
+    so.base = out.data();
+    so.limit = out.size();
+    const bool ok = transcodeToBaseline(data, len, so, SIZE_MAX, err);
+    out.resize(ok ? so.pos : 0);
+    return ok;
+}
+
+bool jpegToBaselineInPlace(uint8_t *buf, size_t len, size_t cap, size_t &outLen, std::string *err) {
+    outLen = 0;
+    if (!buf || cap < len + 64 * 1024) {
+        if (err) *err = "no room to transcode in place";
+        return false;
+    }
+    // Input to the tail, output from the head: the header goes into the gap, scan data trails the reader.
+    const size_t srcOffset = cap - len;
+    std::memmove(buf + srcOffset, buf, len);
+    SpanOut so;
+    so.base = buf;
+    so.limit = srcOffset;
+    if (!transcodeToBaseline(buf + srcOffset, len, so, srcOffset, err)) return false;
+    outLen = so.pos;
     return true;
 }
 

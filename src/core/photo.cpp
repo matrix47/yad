@@ -283,8 +283,12 @@ void YadEngine::decodeQueuedPhoto() {
     const uint64_t t0 = platform_.nowMs();
     std::string err;
     Image565 img;
-    const bool ok = platform_.decodeJpeg(reinterpret_cast<uint8_t *>(&photo_.body[0]), photo_.body.size(),
-                                         outW, outH, img, err);
+    // The decoder may use the buffer's spare capacity as scratch (in-place transcode); resizing
+    // within capacity doesn't reallocate.
+    const size_t jpegLen = photo_.body.size();
+    photo_.body.resize(photo_.body.capacity());
+    const bool ok = platform_.decodeJpeg(reinterpret_cast<uint8_t *>(&photo_.body[0]), jpegLen,
+                                         photo_.body.size(), outW, outH, img, err);
     const uint64_t t1 = platform_.nowMs();
     // Keep the download buffer's capacity for the next photo: reallocating a different-sized
     // multi-MB block every photo fragments PSRAM until large previews no longer fit.
@@ -353,11 +357,18 @@ void YadEngine::stepPhoto(uint64_t nowMs) {
             return;
         }
         if (photo_.bodyNoMem) return;
+        // One buffer per photo download, kept between photos and only grown: sized up front from
+        // Content-Length with room for the decoder's in-place baseline transcode, so decoding needs
+        // no second multi-MB block. Growth only goes into a block the heap actually has (a failed
+        // operator new aborts on targets built without exceptions).
         const size_t needed = photo_.body.size() + len;
-        if (needed > photo_.body.capacity()) {
-            // Grow geometrically ourselves, and only into a block the heap actually has: a failed
-            // operator new aborts on targets built without exceptions.
-            const size_t want = std::max(needed, photo_.body.capacity() * 2);
+        size_t want = 0;
+        if (photo_.body.empty()) {
+            const size_t cl = photo_.http.contentLength();
+            if (cl > 0) want = jpegInPlaceCapacity(std::min(cl, kMaxPhotoBytes));
+        }
+        if (needed > photo_.body.capacity()) want = std::max(want, std::max(needed, photo_.body.capacity() * 2));
+        if (want > photo_.body.capacity()) {
             // Nothing to keep yet: drop the old block first so the heap needn't hold both.
             if (photo_.body.empty()) std::string().swap(photo_.body);
             if (platform_.largestFreeBlock() < want + 64 * 1024) {

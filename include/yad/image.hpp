@@ -49,6 +49,16 @@ inline size_t jpegBaselineReserve(size_t len) { return len + len / 8 + 32 * 1024
 bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err = nullptr,
                     size_t reserveBytes = 0);
 
+// Buffer size that lets jpegToBaselineInPlace handle a `len`-byte JPEG: re-encoding with the
+// standard tables usually stays near the input size but can grow it noticeably.
+inline size_t jpegInPlaceCapacity(size_t len) { return len + len / 2 + 64 * 1024; }
+
+// Same transcode without a second buffer: `buf` holds `len` JPEG bytes and has `cap` bytes of room
+// (cap >= len + 64 KB). The input is moved to the tail and the baseline JPEG written from the head,
+// never past what has been read. On success the result is buf[0, outLen). The input is destroyed
+// either way.
+bool jpegToBaselineInPlace(uint8_t *buf, size_t len, size_t cap, size_t &outLen, std::string *err = nullptr);
+
 // True if the file is already strict baseline as baseline-only decoders expect it: SOF0, Huffman
 // table ids 0/1 only, first component on DC0/AC0 and the others on DC1/AC1.
 bool jpegIsStrictBaseline(const uint8_t *data, size_t len);
