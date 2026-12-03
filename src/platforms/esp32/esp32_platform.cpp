@@ -2,6 +2,7 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_jpeg_dec.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <esp_heap_caps.h>
@@ -440,10 +441,17 @@ static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image56
         err = "header rc=" + std::to_string(static_cast<int>(rc));
         return false;
     }
-    if (info.width != outW || info.height != outH) {
-        cfg.scale.width = static_cast<uint16_t>(outW);
-        cfg.scale.height = static_cast<uint16_t>(outH);
+    // The decoder scales down by at most 1/8 (to multiples of 8). Wider panoramas than that
+    // decode at the smallest size it allows, as RGB888, and are resampled to outW x outH here.
+    const auto minScaled = [](int src) { return ((src + 7) / 8 + 7) / 8 * 8; };
+    const int midW = std::max(outW, minScaled(info.width));
+    const int midH = std::max(outH, minScaled(info.height));
+    const bool twoStep = midW != outW || midH != outH;
+    if (info.width != midW || info.height != midH) {
+        cfg.scale.width = static_cast<uint16_t>(midW);
+        cfg.scale.height = static_cast<uint16_t>(midH);
     }
+    if (twoStep) cfg.output_type = JPEG_PIXEL_FORMAT_RGB888;
 
     io = {};
     io.inbuf = data;
@@ -456,7 +464,27 @@ static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image56
     int outLen = 0;
     rc = jpeg_dec_parse_header(dec, &io, &info);
     if (rc == JPEG_ERR_OK) rc = jpeg_dec_get_outbuf_len(dec, &outLen);
-    if (rc == JPEG_ERR_OK && outLen == outW * outH * 2) {
+    if (rc == JPEG_ERR_OK && twoStep && outLen == midW * midH * 3) {
+        // Check each block before allocating it, since a failed allocation aborts.
+        const size_t outBytes = static_cast<size_t>(outW) * outH * sizeof(uint16_t);
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < static_cast<size_t>(outLen) + 64 * 1024) {
+            err = "no memory for decoded image";
+        } else {
+            std::vector<uint8_t, Aligned16Allocator<uint8_t>> rgb(static_cast<size_t>(outLen));
+            io.outbuf = rgb.data();
+            rc = jpeg_dec_process(dec, &io);
+            jpeg_dec_close(dec);
+            dec = nullptr;
+            if (rc == JPEG_ERR_OK) {
+                if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < outBytes + 64 * 1024) {
+                    err = "no memory for resampled image";
+                } else {
+                    resampleRgb888To565(rgb.data(), midW, midH, midW * 3, out, outW, outH);
+                    ok = true;
+                }
+            }
+        }
+    } else if (rc == JPEG_ERR_OK && !twoStep && outLen == outW * outH * 2) {
         // Decode straight into the (16-byte-aligned) image instead of a decoder buffer plus a copy:
         // the copy needed a second ~700 KB block, which fragmented PSRAM often could not supply.
         // Check first, since a failed allocation aborts.
@@ -478,7 +506,7 @@ static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image56
         err = "unexpected out size " + std::to_string(outLen);
     }
     if (!ok && err.empty()) err = "rc=" + std::to_string(static_cast<int>(rc));
-    jpeg_dec_close(dec);
+    if (dec) jpeg_dec_close(dec);
     return ok;
 }
 
