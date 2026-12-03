@@ -18,7 +18,8 @@ public:
     void fillRandom(uint8_t *buf, size_t len) override;
     std::string resolveEnv(const std::string &name) const override;
     std::string readFileText(const std::string &path) const override;
-    bool decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) override;
+    bool decodeJpeg(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out,
+                    std::string &err) override;
 
 private:
     bool enableLocalSys_ = true;

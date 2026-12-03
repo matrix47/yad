@@ -63,7 +63,8 @@ std::string PosixPlatform::readFileText(const std::string &path) const {
     return ss.str();
 }
 
-bool PosixPlatform::decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {
+bool PosixPlatform::decodeJpeg(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out,
+                               std::string &err) {
 #ifdef YAD_HAVE_TURBOJPEG
     tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
     if (!tj) {
@@ -99,7 +100,7 @@ bool PosixPlatform::decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Im
     tj3Destroy(tj);
     return ok;
 #else
-    return IPlatform::decodeJpeg(data, len, outW, outH, out, err);
+    return IPlatform::decodeJpeg(data, len, capacity, outW, outH, out, err);
 #endif
 }
 

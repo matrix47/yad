@@ -21,13 +21,12 @@ public:
     void fillRandom(uint8_t *buf, size_t len) override;
     std::string resolveEnv(const std::string &name) const override;
     std::string readFileText(const std::string &path) const override;
-    bool decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) override;
+    bool decodeJpeg(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out,
+                    std::string &err) override;
     size_t largestFreeBlock() const override;
 
 private:
     std::string haToken_;
-    // Baseline-transcode output, kept between photos (only grows) so PSRAM doesn't fragment.
-    std::vector<uint8_t> transcodeBuf_;
     std::unordered_map<std::string, std::string> files_;
 };
 

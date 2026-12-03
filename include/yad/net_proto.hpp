@@ -38,6 +38,8 @@ public:
     State state() const { return state_; }
     int statusCode() const { return statusCode_; }
     size_t wireBytesReceived() const { return wireBytes_; }
+    // Declared body size once headers are parsed; 0 when unknown (chunked / until EOF).
+    size_t contentLength() const { return bodyMode_ == BodyMode::ContentLength ? contentLength_ : 0; }
     bool canKeepAlive() const {
         return state_ == State::Done && bodyMode_ != BodyMode::UntilEof && !connectionClose_ && buf_.empty();
     }
