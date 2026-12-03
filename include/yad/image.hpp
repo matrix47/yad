@@ -2,21 +2,37 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string>
 #include <vector>
 
 namespace yad {
 
+// 16-byte-aligned storage, so SIMD JPEG decoders can write straight into an Image565.
+template <class T>
+struct Aligned16Allocator {
+    using value_type = T;
+    Aligned16Allocator() = default;
+    template <class U>
+    Aligned16Allocator(const Aligned16Allocator<U> &) {}
+    T *allocate(size_t n) { return static_cast<T *>(::operator new(n * sizeof(T), std::align_val_t{16})); }
+    void deallocate(T *p, size_t) { ::operator delete(p, std::align_val_t{16}); }
+    template <class U>
+    bool operator==(const Aligned16Allocator<U> &) const { return true; }
+    template <class U>
+    bool operator!=(const Aligned16Allocator<U> &) const { return false; }
+};
+
 // Decoded RGB565 image (native-endian uint16_t per pixel, row-major, tightly packed).
 struct Image565 {
     int width = 0;
     int height = 0;
-    std::vector<uint16_t> px;
+    std::vector<uint16_t, Aligned16Allocator<uint16_t>> px;
 
     bool empty() const { return width <= 0 || height <= 0 || px.empty(); }
     void clear() {
         width = height = 0;
-        std::vector<uint16_t>().swap(px);
+        decltype(px)().swap(px);
     }
 };
 

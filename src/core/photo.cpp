@@ -198,7 +198,7 @@ void YadEngine::onPhotoResponse(uint64_t nowMs) {
         return;
     }
     if (photo_.bodyNoMem) {
-        std::string().swap(photo_.body);
+        photo_.body.clear();
         photoFailed(nowMs, "no memory for download");
         return;
     }
@@ -253,7 +253,7 @@ void YadEngine::onPhotoResponse(uint64_t nowMs) {
     // re-check the real shape and quietly move on to the next candidate.
     const std::string &want = config_.immich.orientation;
     if ((want == "landscape" && srcW <= srcH) || (want == "portrait" && srcH <= srcW)) {
-        std::string().swap(photo_.body);
+        photo_.body.clear();
         photo_.nextAttemptMs = nowMs;
         return;
     }
@@ -273,7 +273,7 @@ void YadEngine::decodeQueuedPhoto() {
     }
     int srcW = 0, srcH = 0;
     if (!jpegDimensions(reinterpret_cast<const uint8_t *>(photo_.body.data()), photo_.body.size(), srcW, srcH)) {
-        std::string().swap(photo_.body);
+        photo_.body.clear();
         photoFailed(platform_.nowMs(), "not a JPEG");
         return;
     }
@@ -286,7 +286,9 @@ void YadEngine::decodeQueuedPhoto() {
     const bool ok = platform_.decodeJpeg(reinterpret_cast<uint8_t *>(&photo_.body[0]), photo_.body.size(),
                                          outW, outH, img, err);
     const uint64_t t1 = platform_.nowMs();
-    std::string().swap(photo_.body);  // release the download buffer
+    // Keep the download buffer's capacity for the next photo: reallocating a different-sized
+    // multi-MB block every photo fragments PSRAM until large previews no longer fit.
+    photo_.body.clear();
     photo_.diag.lastDecodeMs = static_cast<uint32_t>(t1 - t0);
     photo_.diag.srcW = srcW;
     photo_.diag.srcH = srcH;
@@ -356,6 +358,8 @@ void YadEngine::stepPhoto(uint64_t nowMs) {
             // Grow geometrically ourselves, and only into a block the heap actually has: a failed
             // operator new aborts on targets built without exceptions.
             const size_t want = std::max(needed, photo_.body.capacity() * 2);
+            // Nothing to keep yet: drop the old block first so the heap needn't hold both.
+            if (photo_.body.empty()) std::string().swap(photo_.body);
             if (platform_.largestFreeBlock() < want + 64 * 1024) {
                 photo_.bodyNoMem = true;
                 return;
