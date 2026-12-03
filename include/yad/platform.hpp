@@ -50,6 +50,10 @@ public:
     virtual std::string resolveEnv(const std::string &name) const = 0;
     virtual std::string readFileText(const std::string &path) const = 0;
 
+    // Largest single block a general (malloc/operator new) allocation can get right now. Big,
+    // data-sized buffers check it first: with exceptions disabled a failed operator new aborts.
+    virtual size_t largestFreeBlock() const { return SIZE_MAX; }
+
     // Decode a JPEG scaled to exactly outW x outH (callers keep the aspect ratio and pass multiples
     // of 8). Returns false with `err` set when unsupported or on failure. `data` may be modified.
     virtual bool decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {

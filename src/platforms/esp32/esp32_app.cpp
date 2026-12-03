@@ -29,10 +29,11 @@ namespace {
 // Logs the heap state when an allocation fails; on boards without PSRAM, internal-SRAM
 // fragmentation is the usual cause of an abort() from operator new.
 void onAllocFailed(size_t size, uint32_t caps, const char *fn) {
-    esp_rom_printf("alloc failed: %u B caps=0x%x in %s | internal free=%u largest=%u\n",
+    esp_rom_printf("alloc failed: %u B caps=0x%x in %s | internal free=%u largest=%u | 8bit largest=%u\n",
                    static_cast<unsigned>(size), static_cast<unsigned>(caps), fn ? fn : "?",
                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                   static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)));
 }
 
 struct ChartCadenceTracker {

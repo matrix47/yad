@@ -159,6 +159,7 @@ void YadEngine::startPhotoRequest(uint64_t nowMs, bool search, const std::string
     photo_.http.reset();
     photo_.body.clear();
     photo_.bodyOverflow = false;
+    photo_.bodyNoMem = false;
     photo_.deadlineMs = nowMs + kRequestTimeoutMs;
     photo_.stream = platform_.createStream();
     if (!photo_.stream || !photo_.stream->beginConnect(photo_.reqUrl.host, photo_.reqUrl.port,
@@ -194,6 +195,11 @@ void YadEngine::onPhotoResponse(uint64_t nowMs) {
     }
     if (photo_.bodyOverflow) {
         photoFailed(nowMs, "photo too large");
+        return;
+    }
+    if (photo_.bodyNoMem) {
+        std::string().swap(photo_.body);
+        photoFailed(nowMs, "no memory for download");
         return;
     }
 
@@ -343,6 +349,18 @@ void YadEngine::stepPhoto(uint64_t nowMs) {
         if (photo_.body.size() + len > kMaxPhotoBytes) {
             photo_.bodyOverflow = true;
             return;
+        }
+        if (photo_.bodyNoMem) return;
+        const size_t needed = photo_.body.size() + len;
+        if (needed > photo_.body.capacity()) {
+            // Grow geometrically ourselves, and only into a block the heap actually has: a failed
+            // operator new aborts on targets built without exceptions.
+            const size_t want = std::max(needed, photo_.body.capacity() * 2);
+            if (platform_.largestFreeBlock() < want + 64 * 1024) {
+                photo_.bodyNoMem = true;
+                return;
+            }
+            photo_.body.reserve(want);
         }
         photo_.body.append(chunk, len);
     };

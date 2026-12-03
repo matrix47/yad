@@ -27,7 +27,11 @@ bool jpegDimensions(const uint8_t *data, size_t len, int &width, int &height, in
 // strict baseline file: Huffman codes are re-emitted with the standard Annex K tables (2 DC + 2 AC),
 // pixel data is untouched. Lets baseline-only decoders open files from encoders that use extra
 // tables. APPn/COM segments are dropped. Returns false (with err) for unsupported inputs.
-bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err = nullptr);
+// Default output capacity jpegToBaseline reserves for a `len`-byte input. It never grows the output
+// past its reserve (fails with "transcoded output too large" instead); callers may retry larger.
+inline size_t jpegBaselineReserve(size_t len) { return len + len / 8 + 32 * 1024; }
+bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err = nullptr,
+                    size_t reserveBytes = 0);
 
 // True if the file is already strict baseline as baseline-only decoders expect it: SOF0, Huffman
 // table ids 0/1 only, first component on DC0/AC0 and the others on DC1/AC1.

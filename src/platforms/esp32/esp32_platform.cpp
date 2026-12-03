@@ -4,6 +4,7 @@
 #include "esp_jpeg_dec.h"
 #include <cerrno>
 #include <cstring>
+#include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_tls.h>
@@ -461,7 +462,9 @@ static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image56
         if (buf) {
             io.outbuf = buf;
             rc = jpeg_dec_process(dec, &io);
-            if (rc == JPEG_ERR_OK) {
+            if (rc == JPEG_ERR_OK && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < static_cast<size_t>(outLen) + 64 * 1024) {
+                err = "no memory for decoded image";  // px.assign() below would abort
+            } else if (rc == JPEG_ERR_OK) {
                 out.width = outW;
                 out.height = outH;
                 out.px.assign(reinterpret_cast<const uint16_t *>(buf),
@@ -480,17 +483,36 @@ static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image56
     return ok;
 }
 
+size_t Esp32Platform::largestFreeBlock() const {
+    return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+}
+
 bool Esp32Platform::decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {
     // esp_new_jpeg is strictly baseline (SOF0, 2 DC + 2 AC Huffman tables). Encoders such as Immich's
     // emit SOF1 with a third table, so re-encode those losslessly to standard tables first.
     if (jpegIsStrictBaseline(data, len)) return espDecodeOnce(data, len, outW, outH, out, err);
+    // The transcode buffer is about the size of the input, but re-encoding with the standard Huffman
+    // tables can grow highly compressed (small) files well past that, so retry once at 2x. Each try
+    // checks the heap first: a failed operator new aborts (fragmented PSRAM after many photos).
+    const size_t reserves[] = {jpegBaselineReserve(len), len * 2 + 64 * 1024};
     std::vector<uint8_t> baseline;
     std::string terr;
-    if (!jpegToBaseline(data, len, baseline, &terr)) {
-        err = "transcode: " + terr;
-        return false;
+    for (size_t reserve : reserves) {
+        const size_t need = reserve + 64 * 1024;
+        const size_t largest = largestFreeBlock();
+        if (largest < need) {
+            err = "no memory to transcode (need " + std::to_string(need / 1024) + " KB, largest " +
+                  std::to_string(largest / 1024) + " KB)";
+            return false;
+        }
+        std::vector<uint8_t>().swap(baseline);
+        if (jpegToBaseline(data, len, baseline, &terr, reserve)) {
+            return espDecodeOnce(baseline.data(), baseline.size(), outW, outH, out, err);
+        }
+        if (terr != "transcoded output too large") break;
     }
-    return espDecodeOnce(baseline.data(), baseline.size(), outW, outH, out, err);
+    err = "transcode: " + terr;
+    return false;
 }
 
 }  // namespace yad

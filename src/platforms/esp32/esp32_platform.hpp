@@ -22,6 +22,7 @@ public:
     std::string resolveEnv(const std::string &name) const override;
     std::string readFileText(const std::string &path) const override;
     bool decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) override;
+    size_t largestFreeBlock() const override;
 
 private:
     std::string haToken_;
