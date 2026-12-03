@@ -368,7 +368,8 @@ bool jpegIsStrictBaseline(const uint8_t *data, size_t len) {
     return false;
 }
 
-bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err) {
+bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err,
+                    size_t reserveBytes) {
     auto fail = [&](const char *why) {
         if (err) *err = why;
         out.clear();
@@ -467,7 +468,7 @@ bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, 
 
     // Output header.
     out.clear();
-    out.reserve(len + len / 8 + 1024);
+    out.reserve(reserveBytes ? reserveBytes : jpegBaselineReserve(len));
     out.push_back(0xFF);
     out.push_back(0xD8);
     out.insert(out.end(), dqt.begin(), dqt.end());
@@ -542,6 +543,9 @@ bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, 
     BitWriter bw(out);
     int rstIdx = 0;
     for (long mcu = 0; mcu < mcus; ++mcu) {
+        // Never let the output reallocate past the reserve: on targets without exceptions a failed
+        // growth aborts. One MCU (<= 10 blocks, byte-stuffed) is far below this margin.
+        if (out.capacity() - out.size() < 8 * 1024) return fail("transcoded output too large");
         if (restartInterval && mcu > 0 && (mcu % restartInterval) == 0) {
             if (!br.restart()) return fail("missing restart marker");
             bw.flush();

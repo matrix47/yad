@@ -189,6 +189,7 @@ private:
         std::string tx;
         std::string body;
         bool bodyOverflow = false;
+        bool bodyNoMem = false;               // heap had no block for the next body growth
         uint64_t startMs = 0;
         uint64_t deadlineMs = 0;
         uint64_t nextAttemptMs = 0;
