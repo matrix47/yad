@@ -26,6 +26,8 @@ public:
 
 private:
     std::string haToken_;
+    // Baseline-transcode output, kept between photos (only grows) so PSRAM doesn't fragment.
+    std::vector<uint8_t> transcodeBuf_;
     std::unordered_map<std::string, std::string> files_;
 };
 

@@ -453,32 +453,31 @@ static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image56
         return false;
     }
     bool ok = false;
-    uint8_t *buf = nullptr;
     int outLen = 0;
     rc = jpeg_dec_parse_header(dec, &io, &info);
     if (rc == JPEG_ERR_OK) rc = jpeg_dec_get_outbuf_len(dec, &outLen);
     if (rc == JPEG_ERR_OK && outLen == outW * outH * 2) {
-        buf = static_cast<uint8_t *>(jpeg_calloc_align(static_cast<size_t>(outLen), 16));
-        if (buf) {
-            io.outbuf = buf;
+        // Decode straight into the (16-byte-aligned) image instead of a decoder buffer plus a copy:
+        // the copy needed a second ~700 KB block, which fragmented PSRAM often could not supply.
+        // Check first, since a failed allocation aborts.
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < static_cast<size_t>(outLen) + 64 * 1024) {
+            err = "no memory for decoded image";
+        } else {
+            out.px.resize(static_cast<size_t>(outW) * outH);
+            io.outbuf = reinterpret_cast<uint8_t *>(out.px.data());
             rc = jpeg_dec_process(dec, &io);
-            if (rc == JPEG_ERR_OK && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < static_cast<size_t>(outLen) + 64 * 1024) {
-                err = "no memory for decoded image";  // px.assign() below would abort
-            } else if (rc == JPEG_ERR_OK) {
+            if (rc == JPEG_ERR_OK) {
                 out.width = outW;
                 out.height = outH;
-                out.px.assign(reinterpret_cast<const uint16_t *>(buf),
-                              reinterpret_cast<const uint16_t *>(buf) + static_cast<size_t>(outW) * outH);
                 ok = true;
+            } else {
+                out.clear();
             }
-        } else {
-            rc = JPEG_ERR_NO_MEM;
         }
     } else if (rc == JPEG_ERR_OK) {
         err = "unexpected out size " + std::to_string(outLen);
     }
     if (!ok && err.empty()) err = "rc=" + std::to_string(static_cast<int>(rc));
-    if (buf) jpeg_free_align(buf);
     jpeg_dec_close(dec);
     return ok;
 }
@@ -491,21 +490,23 @@ bool Esp32Platform::decodeJpeg(uint8_t *data, size_t len, int outW, int outH, Im
     // esp_new_jpeg is strictly baseline (SOF0, 2 DC + 2 AC Huffman tables). Encoders such as Immich's
     // emit SOF1 with a third table, so re-encode those losslessly to standard tables first.
     if (jpegIsStrictBaseline(data, len)) return espDecodeOnce(data, len, outW, outH, out, err);
-    // The transcode buffer is about the size of the input, but re-encoding with the standard Huffman
-    // tables can grow highly compressed (small) files well past that, so retry once at 2x. Each try
-    // checks the heap first: a failed operator new aborts (fragmented PSRAM after many photos).
-    const size_t reserves[] = {jpegBaselineReserve(len), len * 2 + 64 * 1024};
-    std::vector<uint8_t> baseline;
+    // Re-encoding with the standard Huffman tables usually stays near the input size but can grow
+    // well past it, so reserve 1.5x and retry once at 2x. The buffer persists between photos and only
+    // grows; growing frees the old block first and checks the heap (a failed operator new aborts).
+    const size_t reserves[] = {len + len / 2 + 64 * 1024, len * 2 + 64 * 1024};
+    std::vector<uint8_t> &baseline = transcodeBuf_;
     std::string terr;
     for (size_t reserve : reserves) {
-        const size_t need = reserve + 64 * 1024;
-        const size_t largest = largestFreeBlock();
-        if (largest < need) {
-            err = "no memory to transcode (need " + std::to_string(need / 1024) + " KB, largest " +
-                  std::to_string(largest / 1024) + " KB)";
-            return false;
+        if (baseline.capacity() < reserve) {
+            std::vector<uint8_t>().swap(baseline);
+            const size_t need = reserve + 64 * 1024;
+            const size_t largest = largestFreeBlock();
+            if (largest < need) {
+                err = "no memory to transcode (need " + std::to_string(need / 1024) + " KB, largest " +
+                      std::to_string(largest / 1024) + " KB)";
+                return false;
+            }
         }
-        std::vector<uint8_t>().swap(baseline);
         if (jpegToBaseline(data, len, baseline, &terr, reserve)) {
             return espDecodeOnce(baseline.data(), baseline.size(), outW, outH, out, err);
         }
