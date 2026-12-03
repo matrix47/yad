@@ -320,9 +320,29 @@ static bool buildExporterInterest(const DashboardConfig &cfg, const std::string 
                     addExact(stripHost(p.getString("source")));
                     addExact(stripHost(p.getString("detail_source")));
                 } else if (ct == "net_activity") {
-                    addPrefix("net." + p.getString("iface", "eth0") + ".");
+                    const std::string spec = p.getString("iface", "eth0");
+                    size_t pos = 0;
+                    while (pos <= spec.size()) {
+                        const size_t sep = spec.find_first_of("+,", pos);
+                        const std::string item = trimLower(spec.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos));
+                        if (!item.empty()) addPrefix("net." + item + ".");
+                        if (sep == std::string::npos) break;
+                        pos = sep + 1;
+                    }
                 } else if (ct == "disk_activity") {
-                    addPrefix("disk." + p.getString("disk", "auto") + ".");
+                    const std::string spec = p.getString("disk", "auto");
+                    size_t pos = 0;
+                    while (pos <= spec.size()) {
+                        const size_t sep = spec.find_first_of("+,", pos);
+                        std::string item = spec.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
+                        size_t a = 0, b = item.size();
+                        while (a < b && (item[a] == ' ' || item[a] == '\t')) ++a;
+                        while (b > a && (item[b - 1] == ' ' || item[b - 1] == '\t')) --b;
+                        item = item.substr(a, b - a);
+                        if (!item.empty()) addPrefix("disk." + item + ".");
+                        if (sep == std::string::npos) break;
+                        pos = sep + 1;
+                    }
                 } else {
                     return false;
                 }

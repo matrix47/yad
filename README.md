@@ -5,6 +5,7 @@
 Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 - **ESP32** (ESP-IDF component) & **Raspberry Pi Pico 2 W** (RP2350 / Pico SDK)
 - **Linux desktop** (`yad_preview` via SDL3 + `mbedtls3`)
+- **WeAct Studio USB displays** (`yad_weact` over USB CDC `1a86:fe0c`, e.g. Display FS V1 0.96" `80×160` & 3.5" `320×480`)
 - **Logitech G19** (`g19daemon` `yad` plugin statically linking `libyad.a`)
 - **KDE Plasma 6** panel / desktop applet (`apps/kde_applet`, the only part that uses Qt)
 
@@ -35,8 +36,9 @@ in the header when the card is short). Options in `card_params`:
   (recovers once a burst scrolls off); `linear` scales to `max_mbps`.
 - `max_mbps`: link speed for the top of the scale (default 1000). `log_min_bps`: bottom (default 1000).
 - `style`: `graph` (default) or `bars` for the previous current-rate bars.
-- `iface`: interface name, or `auto` for the host's main physical interface (the busiest one that
-  is up, ignoring `lo`, Docker/bridge/veth, WireGuard/tun/tap and similar virtual devices).
+- `iface`: interface name, `+`/`,`-separated list (`wlan0+enp0s31f6`), `all` (sum of all physical
+  interfaces), or `auto` for the host's main physical interface (the busiest one that is up,
+  ignoring `lo`, Docker/bridge/veth, WireGuard/tun/tap and similar virtual devices).
 
 ## Disks
 
@@ -45,7 +47,8 @@ in the header when the card is short). Options in `card_params`:
 
 - `disk`: the disk's udev serial (`ID_SERIAL_SHORT`, as in `udevadm info -q property /dev/sdb` or
   node_exporter's `node_disk_info{serial=...}`), which survives `sdX` renumbering. A kernel name
-  such as `sdb` or `nvme0n1` also works.
+  (`sdb`, `nvme0n1`), local mountpoint (`/`, `/mnt/data`), or `+`/`,`-separated sum (`/+/mnt/data`)
+  also works. Set `"show_usage": true` to display summed capacity in the header.
 - `max_mbs`: top of the scale in MB/s. By default this comes from the disk type:
   300 MB/s for an HDD, 600 MB/s for a SATA SSD, 4000 MB/s for NVMe. `log_min_bps` defaults to 4096.
 
@@ -114,6 +117,16 @@ All `.9.png` frames, SVG icons (`assets/icons/*.svg`), and Terminus bitmap glyph
 cmake -S . -B build -G Ninja
 cmake --build build
 ./build/yad_preview -c assets/configs/default_dashboard.json
+```
+
+## WeAct Studio USB display (`yad_weact`)
+
+`apps/yad_weact` drives WeAct Studio Display FS V1 USB CDC screens (`1a86:fe0c`, e.g. 0.96" `80×160` and 3.5" `320×480`) directly in `RGB565` with zero SDL/Qt dependencies, hotplug reconnect, and `inotify` live config reload.
+
+```bash
+cmake -S . -B build -G Ninja -DYAD_BUILD_WEACT=ON
+cmake --build build
+./build/yad_weact -c assets/configs/weact_096_portrait.json   # pass -F to flip 180°
 ```
 
 ## KDE Plasma applet

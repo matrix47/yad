@@ -1,0 +1,13 @@
+[Unit]
+Description=YAD WeAct Studio USB CDC display daemon
+After=local-fs.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/yad/weact.conf
+ExecStart=/usr/bin/yad_weact $YAD_WEACT_ARGS
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

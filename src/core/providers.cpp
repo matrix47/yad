@@ -412,6 +412,16 @@ void NodeExporterParser::processLine(std::string_view line) {
     else if (name == "DCGM_FI_DEV_FB_FREE") gpuMemFreeBytes_ = val * 1024.0 * 1024.0;
 }
 
+static bool isVirtualNetDevice(const std::string &d) {
+    static const char *const kPrefixes[] = {"lo", "docker", "veth", "br-", "virbr", "wg", "tun", "tap",
+                                            "vmnet", "vboxnet", "zt", "tailscale", "cni", "flannel",
+                                            "cali", "dummy", "ifb", "sit", "ip6tnl", "gre", "podman", "lxc"};
+    for (const char *p : kPrefixes) {
+        if (d.rfind(p, 0) == 0) return true;
+    }
+    return false;
+}
+
 void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, double dtSec, Snapshot &out) const {
     out.set(pfx + "_seq", static_cast<double>(pollSeq_));
     if (sawCpu_) {
@@ -556,9 +566,12 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         out.set(pfx + "drives.temp_detail", hb);
     }
 
+    double allNetRxBps = 0.0, allNetTxBps = 0.0;
+    bool allNetUp = false, sawPhysNet = false;
     for (const auto &[dev, ns] : curNet_) {
         const std::string np = pfx + "net." + dev + ".";
-        out.set(np + "up", ns.hasUp ? ns.up : true);
+        const bool isUp = ns.hasUp ? ns.up : true;
+        out.set(np + "up", isUp);
         double rxBps = 0.0, txBps = 0.0;
         auto it = prevNet_.find(dev);
         if (it != prevNet_.end() && it->second.valid) {
@@ -567,14 +580,26 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         }
         out.set(np + "rx_bps", rxBps);
         out.set(np + "tx_bps", txBps);
+        if (!isVirtualNetDevice(dev)) {
+            sawPhysNet = true;
+            allNetUp = allNetUp || isUp;
+            allNetRxBps += rxBps;
+            allNetTxBps += txBps;
+        }
         if (dev == autoNetDev_) {
             // "auto" alias: the host's main physical interface, for cards that don't know its name.
             const std::string ap = pfx + "net.auto.";
-            out.set(ap + "up", ns.hasUp ? ns.up : true);
+            out.set(ap + "up", isUp);
             out.set(ap + "rx_bps", rxBps);
             out.set(ap + "tx_bps", txBps);
             out.set(ap + "iface", dev);
         }
+    }
+    if (sawPhysNet) {
+        const std::string ap = pfx + "net.all.";
+        out.set(ap + "up", allNetUp);
+        out.set(ap + "rx_bps", allNetRxBps);
+        out.set(ap + "tx_bps", allNetTxBps);
     }
 
     if (!curGpus_.empty()) {
@@ -678,16 +703,6 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
             }
         }
     }
-}
-
-static bool isVirtualNetDevice(const std::string &d) {
-    static const char *const kPrefixes[] = {"lo", "docker", "veth", "br-", "virbr", "wg", "tun", "tap",
-                                            "vmnet", "vboxnet", "zt", "tailscale", "cni", "flannel",
-                                            "cali", "dummy", "ifb", "sit", "ip6tnl", "gre", "podman", "lxc"};
-    for (const char *p : kPrefixes) {
-        if (d.rfind(p, 0) == 0) return true;
-    }
-    return false;
 }
 
 void NodeExporterParser::pickAutoNetDevice() {

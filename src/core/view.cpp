@@ -78,8 +78,31 @@ static std::string formatRate(double bps) {
     char buf[32];
     if (bps >= 1024.0 * 1024.0 * 1024.0) std::snprintf(buf, sizeof(buf), "%.1fG", bps / (1024.0 * 1024.0 * 1024.0));
     else if (bps >= 1024.0 * 1024.0) std::snprintf(buf, sizeof(buf), "%.1fM", bps / (1024.0 * 1024.0));
-    else if (bps >= 1024.0) std::snprintf(buf, sizeof(buf), "%.0fK", bps / 1024.0);
-    else std::snprintf(buf, sizeof(buf), "%dB", static_cast<int>(std::llround(bps)));
+    else if (bps >= 1000.0) std::snprintf(buf, sizeof(buf), "%.0fK", std::max(1.0, bps / 1024.0));
+    else std::snprintf(buf, sizeof(buf), "%dB", std::max(0, static_cast<int>(std::llround(bps))));
+    return buf;
+}
+
+static std::vector<std::string> splitSpecItems(const std::string &spec) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        const size_t sep = spec.find_first_of("+,", pos);
+        const std::string item = trim(spec.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos));
+        if (!item.empty()) out.push_back(item);
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+    }
+    return out;
+}
+
+static std::string formatCapacityGiB(double usedGb, double totalGb) {
+    char buf[32];
+    if (totalGb >= 10240.0) std::snprintf(buf, sizeof(buf), "%.1f/%.0fT", usedGb / 1024.0, totalGb / 1024.0);
+    else if (totalGb >= 1000.0) std::snprintf(buf, sizeof(buf), "%.1f/%.1fT", usedGb / 1024.0, totalGb / 1024.0);
+    else if (totalGb >= 100.0) std::snprintf(buf, sizeof(buf), "%.0f/%.0fG", usedGb, totalGb);
+    else if (totalGb >= 10.0) std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
+    else std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", usedGb, totalGb);
     return buf;
 }
 
@@ -272,6 +295,7 @@ struct DashboardView::CardState {
     bool hasThrottle = false;
     std::string cachedText;
     std::string cachedSubText;
+    std::string cachedExtraText;
     std::string cachedIcon = "weather";
     Color cachedTint = Color::invalid();
     int cachedPct10 = 0;       // [0..1000]
@@ -507,16 +531,49 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
 
             case CardState::Kind::BtopBar: {
                 if (r.w < 16 || r.h < 14) break;
-                const std::string source = resolveMetricKey(p, p.getString("source"));
+                const std::string rawSource = p.getString("source");
+                const std::string source = resolveMetricKey(p, rawSource);
                 const std::string detailSource = resolveMetricKey(p, p.getString("detail_source"));
                 const std::string unit = p.getString("unit", "%");
                 const double maxVal = std::max(0.001, p.getDouble("max_value", 100.0));
-                const double raw = snapshot.getDouble(source, 0.0);
+
+                // Multi-disk space sum: "disk.<a+b>.used_pct" sums used_gb and total_gb across items.
+                double raw = 0.0;
+                std::string synthDetail;
+                std::string presenceKey = source;
+                if (rawSource.rfind("disk.", 0) == 0 && rawSource.find_first_of("+,") != std::string::npos) {
+                    const size_t lastDot = rawSource.find_last_of('.');
+                    if (lastDot != std::string::npos && lastDot > 5) {
+                        const auto items = splitSpecItems(rawSource.substr(5, lastDot - 5));
+                        double sumUsedGb = 0.0, sumTotalGb = 0.0;
+                        std::vector<std::string> seenDevs;
+                        for (const auto &it : items) {
+                            const std::string dp = resolveMetricKey(p, "disk." + it + ".");
+                            if (presenceKey == source) presenceKey = dp + "used_pct";
+                            const std::string dev = snapshot.getString(dp + "dev");
+                            if (!dev.empty()) {
+                                if (std::find(seenDevs.begin(), seenDevs.end(), dev) != seenDevs.end()) continue;
+                                seenDevs.push_back(dev);
+                            }
+                            sumUsedGb += snapshot.getDouble(dp + "used_gb", 0.0);
+                            sumTotalGb += snapshot.getDouble(dp + "total_gb", 0.0);
+                        }
+                        if (sumTotalGb > 0.0) {
+                            raw = (100.0 * sumUsedGb) / sumTotalGb;
+                            synthDetail = formatCapacityGiB(sumUsedGb, sumTotalGb);
+                        }
+                    }
+                } else {
+                    raw = snapshot.getDouble(source, 0.0);
+                }
+
                 const double pct = std::clamp((raw / maxVal) * 100.0, 0.0, 100.0);
                 const int pct10 = std::clamp(static_cast<int>(pct * 10.0 + 0.5), 0, 1000);
                 st.cachedPct10 = pct10;
                 if (!detailSource.empty() && snapshot.contains(detailSource)) {
                     st.cachedText = snapshot.getString(detailSource);
+                } else if (!synthDetail.empty()) {
+                    st.cachedText = synthDetail;
                 } else if (unit == "%") {
                     st.cachedText = std::to_string((pct10 + 5) / 10) + "%";
                 } else {
@@ -524,7 +581,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     std::snprintf(buf, sizeof(buf), "%.1f%s", raw, unit.c_str());
                     st.cachedText = buf;
                 }
-                if (consumeMetricSample(snapshot, p, source, st.hasSeq, st.lastSeq)) {
+                if (consumeMetricSample(snapshot, p, presenceKey, st.hasSeq, st.lastSeq)) {
                     st.history.push_back(static_cast<uint16_t>(pct10));
                     if (st.history.size() > 64) st.history.erase(st.history.begin());
                 }
@@ -532,30 +589,62 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
             }
 
             case CardState::Kind::NetActivity: {
-                if (r.w < 40 || r.h < 24) break;
+                if (r.w < 40 || r.h < 22) break;
                 // disk_activity reuses this card: read plays rx, write plays tx.
-                const std::string prefix = st.diskMode
-                                               ? resolveMetricKey(p, "disk." + p.getString("disk", "auto") + ".")
-                                               : resolveMetricKey(p, "net." + p.getString("iface", "eth0") + ".");
-                const std::string rxKey = prefix + (st.diskMode ? "rd_bps" : "rx_bps");
-                const std::string txKey = prefix + (st.diskMode ? "wr_bps" : "tx_bps");
+                // Both "iface" and "disk" accept "+" or "," separated lists (e.g. "wlan0+enp0s31f6", "/+/mnt/data").
+                const std::string rawSpec = st.diskMode ? p.getString("disk", "auto") : p.getString("iface", "eth0");
+                auto items = splitSpecItems(rawSpec);
+                if (items.empty()) items.push_back(st.diskMode ? "auto" : "eth0");
+
+                double rxBps = 0.0, txBps = 0.0, autoMaxBps = 0.0;
+                double sumUsedGb = 0.0, sumTotalGb = 0.0;
+                bool anyUp = false;
+                std::string firstRxKey;
+                std::vector<std::string> seenDevs;
+
+                for (const auto &item : items) {
+                    const std::string prefix = resolveMetricKey(p, (st.diskMode ? "disk." : "net.") + item + ".");
+                    const std::string rxKey = prefix + (st.diskMode ? "rd_bps" : "rx_bps");
+                    const std::string txKey = prefix + (st.diskMode ? "wr_bps" : "tx_bps");
+                    if (firstRxKey.empty()) firstRxKey = rxKey;
+                    if (st.diskMode) {
+                        const std::string dev = snapshot.getString(prefix + "dev");
+                        if (!dev.empty()) {
+                            if (std::find(seenDevs.begin(), seenDevs.end(), dev) != seenDevs.end()) continue;
+                            seenDevs.push_back(dev);
+                        }
+                        sumUsedGb += snapshot.getDouble(prefix + "used_gb", 0.0);
+                        sumTotalGb += snapshot.getDouble(prefix + "total_gb", 0.0);
+                        autoMaxBps = std::max(autoMaxBps, snapshot.getDouble(prefix + "max_bps", 0.0));
+                    } else {
+                        anyUp = anyUp || snapshot.getBool(prefix + "up", false);
+                    }
+                    rxBps += snapshot.getDouble(rxKey, 0.0);
+                    txBps += snapshot.getDouble(txKey, 0.0);
+                }
+
                 // Scale top: net "max_mbps" is Mbit/s; disk "max_mbs" is MB/s, else the provider's
                 // per-device hint (HDD / SATA SSD / NVMe), else 1 Gbit/s.
                 double maxBps = 0.0;
                 if (st.diskMode) {
                     const double maxMBs = p.getDouble("max_mbs", 0.0);
-                    maxBps = (maxMBs > 0.0) ? maxMBs * 1e6 : snapshot.getDouble(prefix + "max_bps", 0.0);
+                    maxBps = (maxMBs > 0.0) ? maxMBs * 1e6 : autoMaxBps;
                 } else {
                     const double maxMbps = p.getDouble("max_mbps", 0.0);
                     maxBps = (maxMbps > 0.0) ? (maxMbps * 1e6 / 8.0) : 0.0;
                 }
                 st.scaleMaxBps = (maxBps > 0.0) ? maxBps : 125e6;
-                st.cachedBool = st.diskMode || snapshot.getBool(prefix + "up", false);
-                const double rxBps = snapshot.getDouble(rxKey, 0.0);
-                const double txBps = snapshot.getDouble(txKey, 0.0);
+                st.cachedBool = st.diskMode || anyUp;
                 st.cachedText = formatRate(rxBps);
                 st.cachedSubText = formatRate(txBps);
-                if (consumeMetricSample(snapshot, p, rxKey, st.hasSeq, st.lastSeq)) {
+                if (st.diskMode && p.getBool("show_usage", false) && sumTotalGb > 0.0) {
+                    const double usedPct = std::clamp((100.0 * sumUsedGb) / sumTotalGb, 0.0, 100.0);
+                    st.cachedPct10 = std::clamp(static_cast<int>(usedPct * 10.0 + 0.5), 0, 1000);
+                    st.cachedExtraText = formatCapacityGiB(sumUsedGb, sumTotalGb);
+                } else {
+                    st.cachedExtraText.clear();
+                }
+                if (consumeMetricSample(snapshot, p, firstRxKey, st.hasSeq, st.lastSeq)) {
                     const double curMax = std::max(rxBps, txBps);
                     st.autoPeakBps = std::max(128.0 * 1024.0, std::max(curMax, st.autoPeakBps * 0.92));
                     // One graph column per poll; keep exactly as many samples as fit across the card.
@@ -772,9 +861,11 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                 const int pct10 = st.cachedPct10;
                 const std::string &detail = st.cachedText;
 
-                const int headerH = std::max(14, fontSize + 2);
-                const int barH = showBar ? 7 : 0;
-                const int gap = 2;
+                const bool compact = (r.h < 24);
+                const int headerH = compact ? fontSize : std::max(14, fontSize + 2);
+                const int gap = compact ? 1 : 2;
+                const int defaultBarH = (r.h < 22) ? std::max(3, r.h - headerH - gap) : 7;
+                const int barH = showBar ? std::clamp(p.getInt("bar_height", defaultBarH), 2, 16) : 0;
 
                 if (stripY1 > r.y && stripY0 < r.y + headerH) {
                     int x = r.x;
@@ -851,22 +942,38 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
             }
 
             case CardState::Kind::NetActivity: {
-                if (r.w < 40 || r.h < 24) break;
+                if (r.w < 40 || r.h < 22) break;
                 const std::string label = p.getString("label", st.diskMode ? p.getString("disk") : p.getString("iface", "eth0"));
                 const std::string iconName = p.getString("icon", st.diskMode ? "" : "lan");
                 const int fontSize = std::max(6, p.getInt("font_size", theme.fontSize));
 
-                const int headerH = std::max(14, fontSize + 2);
+                const bool compactH = (r.h < 28);
+                const int headerH = compactH ? fontSize : std::max(14, fontSize + 2);
                 const BitmapFont *rf = findBitmapFont(fontSize, false);
+                const BitmapFont *lf = findBitmapFont(fontSize, true);
                 const std::string style = toLower(p.getString("style", "graph"));
-                const int bodyY = r.y + headerH + 2;
+                const int bodyY = r.y + headerH + (compactH ? 1 : 2);
                 const int graphH = r.bottom() - bodyY + 1;
                 const int textH = rf ? std::max(rf->lineHeight, fontSize) : fontSize;
                 const bool graphStyle = (style != "bars" && graphH >= 12);
-                // Short graphs can't hold two corner labels without hiding the data: put rates in the header.
-                const bool ratesInHeader = graphStyle && graphH < 2 * textH + 10;
                 const std::string rxTxt = (st.diskMode ? "R" : "\u2193") + st.cachedText;
                 const std::string txTxt = (st.diskMode ? "W" : "\u2191") + st.cachedSubText;
+                // Short wide graphs put rates in the header; narrow cards keep the header for the label/usage
+                // and place rates in opposite graph corners so nothing clips.
+                bool ratesInHeader = graphStyle && graphH < 2 * textH + 10 && st.cachedExtraText.empty();
+                if (ratesInHeader && rf) {
+                    int iconW = 0;
+                    if (!iconName.empty()) {
+                        if (const IconAsset *ic = findIconAsset(iconName, 12)) iconW = ic->size + 4;
+                    }
+                    const int lblW = lf ? fb_.measureText(*lf, label) : 0;
+                    // Check worst-case 6-char rate width ("↓99.9M") so rates never jump between header and graph.
+                    const int worstRateW = fb_.measureText(*rf, "\u219399.9M");
+                    const int rightPad = st.diskMode ? 0 : 11;
+                    if (iconW + lblW + 4 + worstRateW + 4 + worstRateW + rightPad > r.w) {
+                        ratesInHeader = false;
+                    }
+                }
                 const double scaleMaxForBars = st.barsScaleMaxBps;
 
                 const std::string scale = toLower(p.getString("scale", "log"));
@@ -922,8 +1029,13 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                         fb_.drawText({txX, r.y, txW, headerH}, *rf, txTxt, txNowCol, AlignLeft | AlignVCenter);
                         fb_.drawText({rxX, r.y, rxW, headerH}, *rf, rxTxt, rxNowCol, AlignLeft | AlignVCenter);
                         labelRight = rxX - 4;
+                    } else if (!st.cachedExtraText.empty() && rf) {
+                        const int exW = fb_.measureText(*rf, st.cachedExtraText);
+                        fb_.drawText({labelRight - exW, r.y, exW + 1, headerH},
+                                     *rf, st.cachedExtraText, btopThermalColor10(st.cachedPct10), AlignRight | AlignVCenter);
+                        labelRight -= exW + 4;
                     }
-                    if (const BitmapFont *lf = findBitmapFont(fontSize, true)) {
+                    if (lf) {
                         const Rect lr{x, r.y, std::max(0, labelRight - x + 1), headerH};
                         fb_.setClip(lr);
                         fb_.drawText(lr, *lf, label, theme.foreground, AlignLeft | AlignVCenter);
@@ -986,15 +1098,24 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                     // Current rates in the corners, on a dark backing so they read over the graph.
                     if (rf && !ratesInHeader) {
                         const int th = rf->lineHeight > 0 ? rf->lineHeight : fontSize;
-                        auto label = [&](const std::string &txt, int y, Color c) {
-                            const int tw = fb_.measureText(*rf, txt) + 4;
-                            const Rect box{g.right() - tw + 1, y, tw, th};
+                        auto labelAt = [&](const std::string &txt, int xPos, int yPos, uint8_t hAlign, Color c) {
+                            const int tw = std::min(g.w, fb_.measureText(*rf, txt) + 2);
+                            const Rect box{xPos, yPos, tw, std::min(th, g.h)};
                             if (box.y + box.h <= stripY0 || box.y >= stripY1) return;
                             fb_.fillRect(box, Color::rgba(10, 15, 22, 200));
-                            fb_.drawText(box, *rf, txt, c, AlignRight | AlignVCenter);
+                            fb_.drawText(box, *rf, txt, c, hAlign | AlignVCenter);
                         };
-                        label(rxTxt, g.y + 1, rxNowCol);
-                        label(txTxt, g.bottom() - th, txNowCol);
+                        if (g.h >= 2 * th + 2) {
+                            const int rxW = std::min(g.w, fb_.measureText(*rf, rxTxt) + 4);
+                            const int txW = std::min(g.w, fb_.measureText(*rf, txTxt) + 4);
+                            labelAt(rxTxt, g.right() - rxW + 1, g.y + 1, AlignRight, rxNowCol);
+                            labelAt(txTxt, g.right() - txW + 1, g.bottom() - th, AlignRight, txNowCol);
+                        } else {
+                            // Compact narrow graph: stagger RX top-left and TX bottom-right so neither overlaps.
+                            const int txW = std::min(g.w, fb_.measureText(*rf, txTxt) + 2);
+                            labelAt(rxTxt, g.x + 1, g.y, AlignLeft, rxNowCol);
+                            labelAt(txTxt, g.right() - txW + 1, std::max(g.y, g.bottom() - th + 1), AlignRight, txNowCol);
+                        }
                     }
                     break;
                 }
