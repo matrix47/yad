@@ -1,0 +1,124 @@
+{
+  "plugin": {
+    "id": "dashboard",
+    "name": "WeAct 0.96 Portrait"
+  },
+  "refresh_ms": 1000,
+  "theme": {
+    "background": "#0a0f16",
+    "foreground": "#e6edf3",
+    "muted": "#7d8fa3",
+    "accent": "#00a5db",
+    "font_family": "Terminus",
+    "font_size": 12,
+    "font_hinting": "none",
+    "outer_margin": 0,
+    "row_gap": 0,
+    "default_ninepatch": ":/dashboard/frames/compact.9.png"
+  },
+  "rows": [
+    {
+      "height": 23,
+      "gap": 0,
+      "columns": [
+        {
+          "width": "100%",
+          "card_type": "btop_bar",
+          "card_params": {
+            "source": "cpu.total",
+            "detail_source": "cpu.detail",
+            "label": "CPU",
+            "icon": "",
+            "show_graph": false,
+            "show_bar": true
+          }
+        }
+      ]
+    },
+    {
+      "height": 23,
+      "gap": 0,
+      "columns": [
+        {
+          "width": "100%",
+          "card_type": "btop_bar",
+          "card_params": {
+            "source": "gpu.util",
+            "detail_source": "gpu.detail",
+            "label": "GPU",
+            "icon": "",
+            "show_graph": false,
+            "show_bar": true
+          }
+        }
+      ]
+    },
+    {
+      "height": 22,
+      "gap": 0,
+      "columns": [
+        {
+          "width": "100%",
+          "card_type": "btop_bar",
+          "card_params": {
+            "source": "mem.used_pct",
+            "detail_source": "mem.detail",
+            "label": "RAM",
+            "icon": "",
+            "show_graph": false,
+            "show_bar": true
+          }
+        }
+      ]
+    },
+    {
+      "height": 22,
+      "gap": 0,
+      "columns": [
+        {
+          "width": "100%",
+          "card_type": "btop_bar",
+          "card_params": {
+            "source": "gpu.mem_pct",
+            "detail_source": "gpu.mem_detail",
+            "label": "VRAM",
+            "icon": "",
+            "show_graph": false,
+            "show_bar": true
+          }
+        }
+      ]
+    },
+    {
+      "height": 35,
+      "gap": 0,
+      "columns": [
+        {
+          "width": "100%",
+          "card_type": "net_activity",
+          "card_params": {
+            "iface": "all",
+            "label": "NET",
+            "icon": ""
+          }
+        }
+      ]
+    },
+    {
+      "height": 35,
+      "gap": 0,
+      "columns": [
+        {
+          "width": "100%",
+          "card_type": "disk_activity",
+          "card_params": {
+            "disk": "/+/mnt/data",
+            "label": "DISK",
+            "icon": "",
+            "show_usage": true
+          }
+        }
+      ]
+    }
+  ]
+}

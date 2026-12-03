@@ -42,6 +42,9 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(YAD_BUILD_POSIX "Build POSIX/mbedtls3 platform backend" ON)
 option(YAD_BUILD_PREVIEW "Build SDL3 zero-Qt yad_preview application" ON)
+option(YAD_BUILD_WEACT "Build headless WeAct Studio USB CDC display daemon (yad_weact)" OFF)
+option(YAD_INSTALL_SYSTEMD "Install systemd service unit when building yad_weact" ON)
+option(YAD_ENABLE_JPEG "Enable optional libturbojpeg decoding for Immich photo cards" ON)
 option(YAD_BUILD_KDE_APPLET "Build the Plasma 6 dashboard applet (needs Qt6 Quick, libplasma, KF6CoreAddons)" OFF)
 set(YAD_REGEN_ASSETS "AUTO" CACHE STRING "Regenerate C++ asset tables via tools/gen_assets.py (AUTO, ON, OFF)")
 
@@ -112,9 +115,11 @@ if(ZLIB_FOUND)
     target_link_libraries(yad PUBLIC ZLIB::ZLIB)
 endif()
 
-# 2. POSIX + mbedtls3 platform library (for desktop yad_preview & G19 yad plugin)
+# 2. POSIX + mbedtls3 platform library (for desktop yad_preview, WeAct daemon & G19 yad plugin)
 if(YAD_BUILD_POSIX)
-    list(APPEND CMAKE_PREFIX_PATH "/usr/lib/mbedtls3/cmake")
+    if(EXISTS "/usr/lib/mbedtls3/cmake")
+        list(APPEND CMAKE_PREFIX_PATH "/usr/lib/mbedtls3/cmake")
+    endif()
     find_package(MbedTLS REQUIRED)
 
     add_library(yad_posix STATIC
@@ -126,8 +131,10 @@ if(YAD_BUILD_POSIX)
     add_library(yad::posix ALIAS yad_posix)
     target_include_directories(yad_posix PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "/usr/include/mbedtls3"
     )
+    if(EXISTS "/usr/include/mbedtls3")
+        target_include_directories(yad_posix PUBLIC "/usr/include/mbedtls3")
+    endif()
     target_link_libraries(yad_posix PUBLIC
         yad
         MbedTLS::mbedtls
@@ -136,10 +143,12 @@ if(YAD_BUILD_POSIX)
         dl
     )
     # Optional JPEG decoding for Immich "photo" cards.
-    pkg_check_modules(TURBOJPEG QUIET IMPORTED_TARGET libturbojpeg)
-    if(TURBOJPEG_FOUND)
-        target_link_libraries(yad_posix PUBLIC PkgConfig::TURBOJPEG)
-        target_compile_definitions(yad_posix PRIVATE YAD_HAVE_TURBOJPEG=1)
+    if(YAD_ENABLE_JPEG)
+        pkg_check_modules(TURBOJPEG QUIET IMPORTED_TARGET libturbojpeg)
+        if(TURBOJPEG_FOUND)
+            target_link_libraries(yad_posix PUBLIC PkgConfig::TURBOJPEG)
+            target_compile_definitions(yad_posix PRIVATE YAD_HAVE_TURBOJPEG=1)
+        endif()
     endif()
 endif()
 
@@ -160,7 +169,30 @@ if(YAD_BUILD_PREVIEW AND YAD_BUILD_POSIX)
     )
 endif()
 
-# 4. Plasma 6 applet (the only Qt consumer; libyad itself stays Qt-free)
+# 4. Headless WeAct Studio USB CDC display daemon (zero SDL/Qt)
+if(YAD_BUILD_WEACT AND YAD_BUILD_POSIX)
+    include(GNUInstallDirs)
+    add_executable(yad_weact apps/yad_weact/main.cpp)
+    target_compile_definitions(yad_weact PRIVATE
+        YAD_WEACT_DEFAULT_CONFIG_PATH="${CMAKE_INSTALL_FULL_DATADIR}/yad/weact_096_portrait.json"
+        YAD_WEACT_SOURCE_CONFIG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/configs/weact_096_portrait.json"
+    )
+    target_link_libraries(yad_weact PRIVATE
+        yad_posix
+        yad
+    )
+    install(TARGETS yad_weact RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(FILES assets/configs/weact_096_portrait.json DESTINATION "${CMAKE_INSTALL_DATADIR}/yad")
+    set(YAD_SYSCONF_DIR "/etc" CACHE PATH "System configuration directory for yad_weact")
+    install(FILES apps/yad_weact/weact.conf DESTINATION "${YAD_SYSCONF_DIR}/yad")
+    if(YAD_INSTALL_SYSTEMD)
+        set(YAD_SYSTEMD_UNIT_DIR "${CMAKE_INSTALL_PREFIX}/lib/systemd/system"
+            CACHE PATH "systemd system unit directory for yad-weact.service")
+        install(FILES apps/yad_weact/yad-weact.service DESTINATION "${YAD_SYSTEMD_UNIT_DIR}")
+    endif()
+endif()
+
+# 5. Plasma 6 applet (the only Qt consumer; libyad itself stays Qt-free)
 if(YAD_BUILD_KDE_APPLET AND YAD_BUILD_POSIX)
     add_subdirectory(apps/kde_applet)
 endif()

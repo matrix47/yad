@@ -317,9 +317,12 @@ private:
         ::closedir(dir);
     }
 
-    // Throughput per whole disk: disk.<dev|serial>.{rd_bps,wr_bps,max_bps}. /sys/block/<dev>/stat
-    // fields 3 and 7 are sectors read/written, always in 512-byte units.
+    // Throughput per whole disk: disk.<dev|serial>.{rd_bps,wr_bps,max_bps}, plus disk.<mountpoint>.*
+    // aliases so configs can reference "/" or "/mnt/data" directly without hardcoding drive serials.
+    // /sys/block/<dev>/stat fields 3 and 7 are sectors read/written, always in 512-byte units.
     void sampleDiskIo(Snapshot &out, double dtSec) {
+        struct IoRates { double rdBps = 0.0; double wrBps = 0.0; double maxBps = 0.0; };
+        std::unordered_map<std::string, IoRates> byDisk;
         for (const auto &[dev, meta] : diskMeta_) {
             std::istringstream iss(readFirstLine("/sys/block/" + dev + "/stat"));
             uint64_t f[7] = {};
@@ -334,28 +337,43 @@ private:
             }
             prevDiskIo_[dev] = {rd, wr};
             const double maxBps = diskMaxBpsHint(dev, meta.rotational);
+            byDisk[dev] = {rdBps, wrBps, maxBps};
             for (const std::string *name : {&dev, meta.serial.empty() ? nullptr : &meta.serial}) {
                 if (!name) continue;
                 const std::string pfx = "disk." + *name + ".";
                 out.set(pfx + "rd_bps", rdBps);
                 out.set(pfx + "wr_bps", wrBps);
                 out.set(pfx + "max_bps", maxBps);
+                out.set(pfx + "dev", dev);
             }
+        }
+        for (const auto &[mp, dev] : mountDisk_) {
+            auto it = byDisk.find(dev);
+            if (it == byDisk.end()) continue;
+            const std::string pfx = "disk." + mp + ".";
+            out.set(pfx + "rd_bps", it->second.rdBps);
+            out.set(pfx + "wr_bps", it->second.wrBps);
+            out.set(pfx + "max_bps", it->second.maxBps);
+            out.set(pfx + "dev", dev);
         }
     }
 
     // Filesystem usage per whole disk: disk.<dev>.{used_pct,used_gb,total_gb,detail}
     // (all mounted partitions of the disk summed), the same under disk.<udev serial>.
-    // for stable naming, plus disk.* for "/" to match the node_exporter keys. Usage moves slowly, so only re-stat every few seconds.
+    // for stable naming, disk.<mountpoint>. for mountpoint lookup (e.g. "/", "/mnt/data"),
+    // plus disk.* for "/" to match the node_exporter keys. Usage moves slowly, so only re-stat every few seconds.
     void sampleDisks(Snapshot &out) {
         const auto now = std::chrono::steady_clock::now();
         if (hasDiskSample_ && now - lastDiskTime_ < std::chrono::seconds(5)) {
             for (const auto &kv : diskCache_) writeDiskUsage(out, kv.first, kv.second.used, kv.second.total);
+            for (const auto &[pfx, dev] : diskDevTag_) out.set(pfx + "dev", dev);
             return;
         }
         lastDiskTime_ = now;
         hasDiskSample_ = true;
         diskCache_.clear();
+        mountDisk_.clear();
+        diskDevTag_.clear();
         refreshDiskMeta();
 
         std::ifstream ifs("/proc/self/mounts");
@@ -384,24 +402,50 @@ private:
             if (::statvfs(mp.c_str(), &vfs) != 0 || vfs.f_blocks == 0) continue;
             const double total = double(vfs.f_blocks) * vfs.f_frsize;
             const double used = double(vfs.f_blocks - vfs.f_bfree) * vfs.f_frsize;
-            if (mp == "/") diskCache_["disk."] = {used, total};
-            if (!seenFs.insert(dev).second) continue;
             const std::string disk = parentDiskOf(dev);
+            if (mp == "/") diskCache_["disk."] = {used, total};
+            if (!mp.empty() && mp[0] == '/') {
+                const std::string mpPfx = "disk." + mp + ".";
+                diskCache_[mpPfx] = {used, total};
+                mountDisk_[mp] = disk;
+                diskDevTag_[mpPfx] = disk;
+            }
+            if (!seenFs.insert(dev).second) continue;
             auto meta = diskMeta_.find(disk);
             const std::string serial = (meta != diskMeta_.end()) ? meta->second.serial : std::string();
             for (const std::string &name : {disk, serial}) {
                 if (name.empty()) continue;
-                auto &d = diskCache_["disk." + name + "."];
+                const std::string dPfx = "disk." + name + ".";
+                auto &d = diskCache_[dPfx];
                 d.used += used;
                 d.total += total;
+                diskDevTag_[dPfx] = disk;
             }
         }
         for (const auto &kv : diskCache_) writeDiskUsage(out, kv.first, kv.second.used, kv.second.total);
+        for (const auto &[pfx, dev] : diskDevTag_) out.set(pfx + "dev", dev);
+    }
+
+    static bool isVirtualNetDevice(const std::string &d) {
+        static const char *const kPrefixes[] = {"lo", "docker", "veth", "br-", "virbr", "wg", "tun", "tap",
+                                                "vmnet", "vboxnet", "zt", "tailscale", "cni", "flannel",
+                                                "cali", "dummy", "ifb", "sit", "ip6tnl", "gre", "podman", "lxc"};
+        for (const char *p : kPrefixes) {
+            if (d.rfind(p, 0) == 0) return true;
+        }
+        return false;
     }
 
     void sampleNetwork(Snapshot &out, double dtSec) {
         DIR *dir = ::opendir("/sys/class/net");
         if (!dir) return;
+        double allRxBps = 0.0, allTxBps = 0.0;
+        bool allUp = false;
+        std::string bestIface;
+        double bestRate = -1.0;
+        bool bestUp = false;
+        double bestRx = 0.0, bestTx = 0.0;
+
         while (struct dirent *ent = ::readdir(dir)) {
             if (ent->d_name[0] == '.' || std::strcmp(ent->d_name, "lo") == 0) continue;
             const std::string iface = ent->d_name;
@@ -424,8 +468,32 @@ private:
             out.set(pfx + "up", isUp);
             out.set(pfx + "rx_bps", rxBps);
             out.set(pfx + "tx_bps", txBps);
+
+            if (!isVirtualNetDevice(iface)) {
+                allUp = allUp || isUp;
+                allRxBps += rxBps;
+                allTxBps += txBps;
+                const double rate = rxBps + txBps;
+                if ((isUp && !bestUp) || (isUp == bestUp && rate > bestRate)) {
+                    bestIface = iface;
+                    bestRate = rate;
+                    bestUp = isUp;
+                    bestRx = rxBps;
+                    bestTx = txBps;
+                }
+            }
         }
         ::closedir(dir);
+
+        out.set("net.all.up", allUp);
+        out.set("net.all.rx_bps", allRxBps);
+        out.set("net.all.tx_bps", allTxBps);
+        if (!bestIface.empty()) {
+            out.set("net.auto.up", bestUp);
+            out.set("net.auto.rx_bps", bestRx);
+            out.set("net.auto.tx_bps", bestTx);
+            out.set("net.auto.iface", bestIface);
+        }
     }
 
     std::string cpuTempPath_;
@@ -440,6 +508,8 @@ private:
     std::unordered_map<std::string, DiskMeta> diskMeta_;
     std::unordered_map<std::string, NetPrev> prevDiskIo_;  // rx = read bytes, tx = written bytes
     std::unordered_map<std::string, DiskUsage> diskCache_;
+    std::unordered_map<std::string, std::string> mountDisk_;
+    std::unordered_map<std::string, std::string> diskDevTag_;
     std::chrono::steady_clock::time_point lastDiskTime_;
     bool hasDiskSample_ = false;
 
