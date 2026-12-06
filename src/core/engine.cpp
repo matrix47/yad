@@ -194,6 +194,7 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
     bool needDiskInfo = false;
     bool needHwmon = false;
     bool needNet = false;
+    bool needNetstat = false;  // net.ip.*: IP-level byte counters
     bool needTextfile = false;
     bool needBtrfs = false;
     bool needSystemd = false;
@@ -207,6 +208,16 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
                 const std::string ct = trimLower(col.cardType);
                 if (ct == "net_activity") {
                     needNet = true;
+                    const std::string spec = trimLower(col.cardParams.getString("iface", "eth0"));
+                    size_t pos = 0;
+                    while (pos <= spec.size()) {
+                        const size_t sep = spec.find_first_of("+,", pos);
+                        if (trimLower(spec.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos)) == "ip") {
+                            needNetstat = true;
+                        }
+                        if (sep == std::string::npos) break;
+                        pos = sep + 1;
+                    }
                 } else if (ct == "disk_activity") {
                     needDiskInfo = true;  // diskstats: byte counters + node_disk_info serial/rotational
                 } else if (ct == "btop_bar") {
@@ -277,6 +288,7 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
         add("netdev");
         add("netclass");
     }
+    if (needNetstat) add("netstat");
     if (needTextfile) add("textfile");
     if (needBtrfs) add("btrfs");
     if (needSystemd) add("systemd");
