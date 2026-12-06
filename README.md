@@ -25,6 +25,10 @@ The LOAD detail shows load plus CPU frequency (`0.59 1.2G`) when the host export
 per host instead, e.g. `"tank": { "urls": [...], "cpu_freq_ghz": 1.8 }`. A reported frequency
 always wins.
 
+Load counts tasks in uninterruptible sleep (D state) even when they use no CPU, so some hosts never
+drop below a fixed load: Synology DSM sits at about 5 from kernel threads that wait forever. Set
+`"load_baseline": 5` on such a host and LOAD shows only the load above it (clamped at 0).
+
 ## Network history graphs
 
 `net_activity` cards draw a mirrored history graph: download (green) grows up from the centre

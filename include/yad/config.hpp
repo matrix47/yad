@@ -144,6 +144,7 @@ struct NodeExporterTarget {
     bool collectFilter = true;  // append ?collect[]=... when querying /metrics
     bool tlsVerify = true;
     double cpuFreqGhz = 0.0;    // shown with load when the host reports no CPU frequency (fixed-clock CPUs)
+    double loadBaseline = 0.0;  // subtracted from load: idle hosts whose kernel threads always count as load
 };
 
 struct ColumnConfig {
