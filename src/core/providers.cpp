@@ -396,6 +396,15 @@ void NodeExporterParser::processLine(std::string_view line) {
         return;
     }
 
+    // IP-level byte counters (netstat collector) as the pseudo interface "ip": a fallback for NICs
+    // whose own byte counters are broken (e.g. Synology DSM eth0 tx_bytes).
+    if (name == "node_netstat_IpExt_InOctets" || name == "node_netstat_IpExt_OutOctets") {
+        auto &ns = curNet_["ip"];
+        if (name == "node_netstat_IpExt_InOctets") { ns.rxBytes = val; ns.hasRx = true; }
+        else { ns.txBytes = val; ns.hasTx = true; }
+        return;
+    }
+
     if (name.size() > 9 && name.substr(0, 9) == "node_gpu_") {
         std::string_view gpuIdx = "0";
         extractLabel(labels, "gpu", gpuIdx);
@@ -439,7 +448,17 @@ void NodeExporterParser::processLine(std::string_view line) {
     else if (name == "DCGM_FI_DEV_FB_FREE") gpuMemFreeBytes_ = val * 1024.0 * 1024.0;
 }
 
+// Byte counter delta per second. Old and 32-bit kernels keep 32-bit counters that wrap at 2^32;
+// a drop that only makes sense as such a wrap counts as one, any other drop as a reset (0).
+static double counterRate(double cur, double prev, double dtSec) {
+    if (cur >= prev) return (cur - prev) / dtSec;
+    constexpr double k32 = 4294967296.0;
+    if (prev < k32 && cur + k32 - prev < k32 / 2) return (cur + k32 - prev) / dtSec;
+    return 0.0;
+}
+
 static bool isVirtualNetDevice(const std::string &d) {
+    if (d == "ip") return true;  // IP-level pseudo interface, not a NIC
     static const char *const kPrefixes[] = {"lo", "docker", "veth", "br-", "virbr", "wg", "tun", "tap",
                                             "vmnet", "vboxnet", "zt", "tailscale", "cni", "flannel",
                                             "cali", "dummy", "ifb", "sit", "ip6tnl", "gre", "podman", "lxc"};
@@ -616,8 +635,8 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         double rxBps = 0.0, txBps = 0.0;
         auto it = prevNet_.find(dev);
         if (it != prevNet_.end() && it->second.valid) {
-            if (ns.hasRx && ns.rxBytes >= it->second.rxBytes) rxBps = (ns.rxBytes - it->second.rxBytes) / dtSec;
-            if (ns.hasTx && ns.txBytes >= it->second.txBytes) txBps = (ns.txBytes - it->second.txBytes) / dtSec;
+            if (ns.hasRx) rxBps = counterRate(ns.rxBytes, it->second.rxBytes, dtSec);
+            if (ns.hasTx) txBps = counterRate(ns.txBytes, it->second.txBytes, dtSec);
         }
         out.set(np + "rx_bps", rxBps);
         out.set(np + "tx_bps", txBps);

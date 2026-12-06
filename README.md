@@ -38,7 +38,10 @@ in the header when the card is short). Options in `card_params`:
 - `style`: `graph` (default) or `bars` for the previous current-rate bars.
 - `iface`: interface name, `+`/`,`-separated list (`wlan0+enp0s31f6`), `all` (sum of all physical
   interfaces), or `auto` for the host's main physical interface (the busiest one that is up,
-  ignoring `lo`, Docker/bridge/veth, WireGuard/tun/tap and similar virtual devices).
+  ignoring `lo`, Docker/bridge/veth, WireGuard/tun/tap and similar virtual devices), or `ip` for
+  the host's IP-level traffic (node_exporter netstat `IpExt_InOctets`/`IpExt_OutOctets`), for NICs
+  whose own byte counters are broken (Synology DSM's eth0 tx bytes). 32-bit counters that wrap
+  at 4 GiB (old and 32-bit kernels) are handled.
 
 ## Disks
 
