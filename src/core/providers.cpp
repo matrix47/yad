@@ -486,15 +486,16 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
 
     if (sawLoad_) {
         const int nCpu = std::max(1, cpuIdleCount_);
-        const double loadPct = std::clamp((100.0 * load1_) / static_cast<double>(nCpu), 0.0, 100.0);
-        out.set(pfx + "load.1m", load1_);
+        const double load1 = std::max(0.0, load1_ - loadBaseline_);
+        const double loadPct = std::clamp((100.0 * load1) / static_cast<double>(nCpu), 0.0, 100.0);
+        out.set(pfx + "load.1m", load1);
         out.set(pfx + "load.pct", loadPct);
         char buf[48];
         const double freqHz = (maxCpuFreqHz_ >= 1e8) ? maxCpuFreqHz_ : fallbackCpuFreqHz_;
         if (freqHz >= 1e8) {
-            std::snprintf(buf, sizeof(buf), "%.2f %.1fG", load1_, freqHz / 1e9);
+            std::snprintf(buf, sizeof(buf), "%.2f %.1fG", load1, freqHz / 1e9);
         } else {
-            std::snprintf(buf, sizeof(buf), "%.2f", load1_);
+            std::snprintf(buf, sizeof(buf), "%.2f", load1);
         }
         out.set(pfx + "load.detail", buf);
     }

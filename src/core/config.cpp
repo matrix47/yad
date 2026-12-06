@@ -243,6 +243,9 @@ static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> 
         if (const cJSON *f = cJSON_GetObjectItemCaseSensitive(obj, "cpu_freq_ghz"); cJSON_IsNumber(f) && f->valuedouble > 0.0) {
             t.cpuFreqGhz = f->valuedouble;
         }
+        if (const cJSON *b = cJSON_GetObjectItemCaseSensitive(obj, "load_baseline"); cJSON_IsNumber(b) && b->valuedouble > 0.0) {
+            t.loadBaseline = b->valuedouble;
+        }
     };
 
     // Legacy object form: { "poll_ms": 2000, "urls": [...] }

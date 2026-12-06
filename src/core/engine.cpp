@@ -401,6 +401,7 @@ void YadEngine::setupExporters() {
             job->staged.setFilter(&job->interest);
         }
         job->parser.setFallbackCpuFreqHz(t.cpuFreqGhz * 1e9);
+        job->parser.setLoadBaseline(t.loadBaseline);
         exporters_.push_back(std::move(job));
     }
     updateExporterUsageForCurrentPage(platform_.nowMs());
@@ -443,6 +444,7 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
                 ex.parser = NodeExporterParser();
                 ex.parser.setPrefix(pfx);
                 ex.parser.setFallbackCpuFreqHz(ex.target.cpuFreqGhz * 1e9);
+                ex.parser.setLoadBaseline(ex.target.loadBaseline);
                 ex.hasWarmedDelta = false;
                 ex.staged = Snapshot();
                 if (!ex.interest.exact.empty() || !ex.interest.prefixes.empty()) ex.staged.setFilter(&ex.interest);

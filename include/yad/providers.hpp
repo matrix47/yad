@@ -25,6 +25,8 @@ public:
     const std::string &prefix() const { return prefix_; }
     // Frequency to show with load when the exporter reports none (CPUs without frequency scaling).
     void setFallbackCpuFreqHz(double hz) { fallbackCpuFreqHz_ = hz; }
+    // Load that is always there on an idle host (e.g. kernel threads asleep in D state), subtracted from load.
+    void setLoadBaseline(double load) { loadBaseline_ = load; }
 
     void beginPoll();
     void feed(const char *data, size_t len);
@@ -56,6 +58,7 @@ private:
     bool sawLoad_ = false;
     double maxCpuFreqHz_ = -1.0;
     double fallbackCpuFreqHz_ = 0.0;
+    double loadBaseline_ = 0.0;
 
     double memTotalBytes_ = 0.0;
     double memAvailBytes_ = -1.0;
