@@ -32,6 +32,8 @@ void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, dou
 }
 
 std::string diskOfPartition(std::string_view dev) {
+    // LVM / device-mapper volumes (vg1/volume_1, mapper/root) are whole volumes, not partitions.
+    if (dev.find('/') != std::string_view::npos) return std::string(dev);
     size_t end = dev.size();
     while (end > 0 && std::isdigit(static_cast<unsigned char>(dev[end - 1]))) --end;
     if (end == dev.size() || end == 0) return std::string(dev);  // no partition number
@@ -131,7 +133,8 @@ void NodeExporterParser::beginPoll() {
     sawLoad_ = false;
     maxCpuFreqHz_ = -1.0;
     memTotalBytes_ = 0.0;
-    memAvailBytes_ = 0.0;
+    memAvailBytes_ = -1.0;
+    memFreeCacheBytes_ = 0.0;
     swapTotalBytes_ = 0.0;
     swapFreeBytes_ = 0.0;
     sawMem_ = false;
@@ -142,6 +145,8 @@ void NodeExporterParser::beginPoll() {
     curFs_.clear();
     diskSerial_.clear();
     diskRotational_.clear();
+    curMount_.clear();
+    diskSpunDown_.clear();
     curDiskIo_.clear();
     cpuTempC_ = -1.0;
     thermalZoneCpuTempC_ = -1.0;
@@ -236,6 +241,11 @@ void NodeExporterParser::processLine(std::string_view line) {
     }
     if (name == "node_memory_MemTotal_bytes") { sawMem_ = true; memTotalBytes_ = val; return; }
     if (name == "node_memory_MemAvailable_bytes") { sawMem_ = true; memAvailBytes_ = val; return; }
+    if (name == "node_memory_MemFree_bytes" || name == "node_memory_Buffers_bytes" ||
+        name == "node_memory_Cached_bytes") {
+        memFreeCacheBytes_ += val;
+        return;
+    }
     if (name == "node_memory_SwapTotal_bytes") { sawMem_ = true; swapTotalBytes_ = val; return; }
     if (name == "node_memory_SwapFree_bytes") { sawMem_ = true; swapFreeBytes_ = val; return; }
 
@@ -246,6 +256,17 @@ void NodeExporterParser::processLine(std::string_view line) {
             diskSerial_[std::string(dev)] = std::string(serial);
         }
         if (extractLabel(labels, "rotational", rot)) diskRotational_[std::string(dev)] = (rot == "1");
+        return;
+    }
+
+    // Textfile metric (e.g. Synology DSM syno_spindown): 1 while the drive is spun down.
+    if (name == "node_disk_spun_down") {
+        std::string_view dev, serial;
+        if (!extractLabel(labels, "device", dev)) return;
+        diskSpunDown_[std::string(dev)] = val > 0.5;
+        if (extractLabel(labels, "serial", serial) && !serial.empty()) {
+            diskSerial_.try_emplace(std::string(dev), std::string(serial));
+        }
         return;
     }
 
@@ -269,7 +290,13 @@ void NodeExporterParser::processLine(std::string_view line) {
         }
         if (name == "node_filesystem_free_bytes") return;
         std::string_view mp, fstype;
-        if (extractLabel(labels, "mountpoint", mp) && mp == "/") {
+        if (extractLabel(labels, "mountpoint", mp) && !mp.empty() && mp != "/") {
+            // Other mountpoints by path: disk./volume1.* (same naming as the local source).
+            auto &m = curMount_[std::string(mp)];
+            if (name == "node_filesystem_size_bytes") m.sizeBytes = val;
+            else m.freeBytes = val;
+        }
+        if (mp == "/") {
             extractLabel(labels, "fstype", fstype);
             if (fstype != "rootfs" && fstype != "tmpfs") {
                 if (name == "node_filesystem_size_bytes" && val > 0.0) {
@@ -454,7 +481,8 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     }
 
     if (sawMem_ && memTotalBytes_ > 0.0) {
-        const double usedBytes = std::max(0.0, memTotalBytes_ - memAvailBytes_);
+        const double availBytes = memAvailBytes_ >= 0.0 ? memAvailBytes_ : memFreeCacheBytes_;
+        const double usedBytes = std::max(0.0, memTotalBytes_ - availBytes);
         const double pct = (100.0 * usedBytes) / memTotalBytes_;
         const double usedGb = usedBytes / (1024.0 * 1024.0 * 1024.0);
         const double totalGb = memTotalBytes_ / (1024.0 * 1024.0 * 1024.0);
@@ -512,6 +540,19 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
             auto it = diskSerial_.find(disk);
             if (it != diskSerial_.end()) writeDiskUsage(out, pfx + "disk." + it->second + ".", ut.first, ut.second);
         }
+    }
+
+    for (const auto &[mp, fs] : curMount_) {
+        if (fs.sizeBytes > 0.0 && fs.freeBytes >= 0.0) {
+            writeDiskUsage(out, pfx + "disk." + mp + ".", fs.sizeBytes - fs.freeBytes, fs.sizeBytes);
+        }
+    }
+
+    // Drive power state: disk.<kernel name|serial>.spinning
+    for (const auto &[disk, down] : diskSpunDown_) {
+        out.set(pfx + "disk." + disk + ".spinning", !down);
+        auto ser = diskSerial_.find(disk);
+        if (ser != diskSerial_.end()) out.set(pfx + "disk." + ser->second + ".spinning", !down);
     }
 
     // Per-disk throughput: disk.<kernel name|serial>.{rd_bps,wr_bps,max_bps}

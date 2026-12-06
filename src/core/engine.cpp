@@ -246,6 +246,10 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
                     if (s.rfind("health.btrfs", 0) == 0) needBtrfs = true;
                     if (s.rfind("health.systemd", 0) == 0) needSystemd = true;
                     if (s.rfind("health.md", 0) == 0) needMd = true;
+                    // disk.<dev>.spinning: drive power state from a textfile metric
+                    if (s.rfind("disk.", 0) == 0 && s.size() > 9 && s.compare(s.size() - 9, 9, ".spinning") == 0) {
+                        needTextfile = true;
+                    }
                 }
             }
         }
