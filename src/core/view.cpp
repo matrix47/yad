@@ -74,6 +74,15 @@ static Color activityTxColor10(int pm) {
     return lerpColor1024(magenta, pink, ((pm - 800) * 1024) / 200);
 }
 
+// "%.*f" plus unit, without the "-0" printf gives for small negatives that round to zero (-0.3 -> "0°C").
+static std::string formatFixed(double v, int precision, const std::string &unit) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.*f", std::clamp(precision, 0, 6), v);
+    const char *num = buf;
+    if (buf[0] == '-' && std::strspn(buf + 1, "0.") == std::strlen(buf + 1)) ++num;
+    return std::string(num) + unit;
+}
+
 static std::string formatRate(double bps) {
     char buf[32];
     if (bps >= 1024.0 * 1024.0 * 1024.0) std::snprintf(buf, sizeof(buf), "%.1fG", bps / (1024.0 * 1024.0 * 1024.0));
@@ -498,9 +507,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                             if (snapshot.getString(stateKey + ".temperature_unit") == "°F" && unit == "°C") {
                                 temp = (temp - 32.0) * 5.0 / 9.0;
                             }
-                            char buf[32];
-                            std::snprintf(buf, sizeof(buf), "%.*f%s", precision, temp, unit.c_str());
-                            text = buf;
+                            text = formatFixed(temp, precision, unit);
                         }
                         cond = snapshot.getString(stateKey);
                     } else if (snapshot.contains(stateKey)) {
@@ -511,9 +518,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                             if (snapshot.getString(stateKey + ".unit_of_measurement") == "°F" && unit == "°C") {
                                 val = (val - 32.0) * 5.0 / 9.0;
                             }
-                            char buf[32];
-                            std::snprintf(buf, sizeof(buf), "%.*f%s", precision, val, unit.c_str());
-                            text = buf;
+                            text = formatFixed(val, precision, unit);
                         }
                     }
                     if (!condEntity.empty()) cond = snapshot.getString("ha." + condEntity);
@@ -577,9 +582,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 } else if (unit == "%") {
                     st.cachedText = std::to_string((pct10 + 5) / 10) + "%";
                 } else {
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "%.1f%s", raw, unit.c_str());
-                    st.cachedText = buf;
+                    st.cachedText = formatFixed(raw, 1, unit);
                 }
                 if (consumeMetricSample(snapshot, p, presenceKey, st.hasSeq, st.lastSeq)) {
                     st.history.push_back(static_cast<uint16_t>(pct10));
@@ -728,9 +731,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                             const double num = snapshot.getDouble(key, 0.0, &ok);
                             const std::string u = unit.empty() ? snapshot.getString(key + ".unit_of_measurement") : unit;
                             if (ok) {
-                                char buf[48];
-                                std::snprintf(buf, sizeof(buf), "%.*f%s", precision, num, u.c_str());
-                                valText = buf;
+                                valText = formatFixed(num, precision, u);
                             } else {
                                 valText = raw + u;
                             }
