@@ -58,7 +58,8 @@ private:
     double fallbackCpuFreqHz_ = 0.0;
 
     double memTotalBytes_ = 0.0;
-    double memAvailBytes_ = 0.0;
+    double memAvailBytes_ = -1.0;
+    double memFreeCacheBytes_ = 0.0;  // MemFree + Buffers + Cached, for kernels < 3.14 without MemAvailable
     double swapTotalBytes_ = 0.0;
     double swapFreeBytes_ = 0.0;
     bool sawMem_ = false;
@@ -74,6 +75,8 @@ private:
     std::unordered_map<std::string, FsSample> curFs_;          // partition (sdb1) -> sizes
     std::unordered_map<std::string, std::string> diskSerial_;  // disk (sdb) -> udev ID_SERIAL_SHORT
     std::unordered_map<std::string, bool> diskRotational_;      // disk (sdb) -> node_disk_info rotational
+    std::unordered_map<std::string, FsSample> curMount_;  // mountpoint (/volume1) -> size, avail (in freeBytes)
+    std::unordered_map<std::string, bool> diskSpunDown_;  // disk (sda) -> textfile node_disk_spun_down
     struct DiskIo {
         double rdBytes = -1.0;
         double wrBytes = -1.0;
