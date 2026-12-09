@@ -214,6 +214,7 @@ private:
     void setupExporters();
     void updateExporterUsageForCurrentPage(uint64_t nowMs);
     void setupHa();
+    void setupPipeWire();
     void stepExporters(uint64_t nowMs);
     void stepHa(uint64_t nowMs);
     std::string resolveHaToken(const HomeAssistantConfig &ha) const;
@@ -223,6 +224,7 @@ private:
     DashboardView view_;
     Snapshot snapshot_;
     std::unique_ptr<ILocalSysProvider> localSys_;
+    std::unique_ptr<IPipeWireProvider> pipeWire_;
 
     std::vector<std::unique_ptr<ExporterJob>> exporters_;
 

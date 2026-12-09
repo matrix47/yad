@@ -1,5 +1,6 @@
 #include "yad/view.hpp"
 #include "yad/assets.hpp"
+#include "yad/platform.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -278,7 +279,8 @@ struct DashboardView::CardState {
         HaSensor,
         Placeholder,
         PageSwitcher,
-        Photo
+        Photo,
+        PipeWireErrors
     };
 
     Kind kind = Kind::Spacer;
@@ -311,6 +313,7 @@ struct DashboardView::CardState {
     int cachedRxPermille = 0;  // [0..1000]
     int cachedTxPermille = 0;  // [0..1000]
     bool cachedBool = false;
+    PipeWireErrorCounts cachedPw;
 };
 
 DashboardView::DashboardView(int width, int height, PixelFormat format, int stripHeight)
@@ -376,6 +379,19 @@ int DashboardView::hitTestPageSwitcher(int x, int y) const {
         }
     }
     return -1;
+}
+
+bool DashboardView::hitTestPipeWireErrors(int x, int y, std::string &outMatch, std::string &inMatch) const {
+    for (const auto &st : cards_) {
+        if (st->kind != CardState::Kind::PipeWireErrors || !st->col) continue;
+        const Rect &r = st->frameRect;
+        if (x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()) {
+            outMatch = st->col->cardParams.getString("out_match", "alsa_output.");
+            inMatch = st->col->cardParams.getString("in_match", "alsa_input.");
+            return true;
+        }
+    }
+    return false;
 }
 
 void DashboardView::rebuildPage() {
@@ -454,6 +470,7 @@ void DashboardView::rebuildPage() {
             else if (t == "page_switcher" || t == "page_bar") st->kind = CardState::Kind::PageSwitcher;
             else if (t == "spacer") st->kind = CardState::Kind::Spacer;
             else if (t == "photo" || t == "immich_photo") st->kind = CardState::Kind::Photo;
+            else if (t == "pipewire_errors") st->kind = CardState::Kind::PipeWireErrors;
             else st->kind = CardState::Kind::Placeholder;
 
             cards_.push_back(std::move(st));
@@ -749,6 +766,25 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
             case CardState::Kind::Photo:
                 st.cachedText = snapshot.getString("immich.status");
                 break;
+
+            case CardState::Kind::PipeWireErrors: {
+                if (pipeWire_) {
+                    const std::string outMatch = p.getString("out_match", "alsa_output.");
+                    const std::string inMatch = p.getString("in_match", "alsa_input.");
+                    st.cachedPw = pipeWire_->queryErrors(outMatch, inMatch);
+                } else {
+                    PipeWireErrorCounts c;
+                    c.connected = snapshot.getBool("pw.connected", false);
+                    c.out1m = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.out.1m", 0.0)));
+                    c.out10m = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.out.10m", 0.0)));
+                    c.outTotal = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.out.total", 0.0)));
+                    c.in1m = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.in.1m", 0.0)));
+                    c.in10m = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.in.10m", 0.0)));
+                    c.inTotal = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.in.total", 0.0)));
+                    st.cachedPw = c;
+                }
+                break;
+            }
 
             case CardState::Kind::Placeholder:
             case CardState::Kind::PageSwitcher:
@@ -1267,6 +1303,94 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                 } else if (const BitmapFont *f = findBitmapFont(p.getInt("font_size", theme.fontSize), false)) {
                     fb_.drawText(r, *f, st.cachedText.empty() ? "loading photo..." : st.cachedText,
                                  theme.muted, AlignCenter);
+                }
+                break;
+            }
+
+            case CardState::Kind::PipeWireErrors: {
+                if (r.w < 24 || r.h < 18) break;
+                const int defaultFontSize = (!p.contains("font_size") && (r.h < 28 || r.w < 126)) ? 12 : theme.fontSize;
+                const int fontSize = std::clamp(p.getInt("font_size", defaultFontSize), 6, 24);
+                const int iconSize = std::clamp(p.getInt("icon_size", fontSize), 8, 24);
+                const std::string iconName = p.getString("icon", "speaker");
+                const std::string label = p.getString("label", "ERR");
+                const std::string outLabel = p.getString("out_label", "OUT:");
+                const std::string inLabel = p.getString("in_label", "IN:");
+                const Color alertColor = p.contains("alert_color")
+                                             ? Color::fromHex(p.getString("alert_color"), Color::rgba(0xff, 0x3b, 0x30))
+                                             : Color::rgba(0xff, 0x3b, 0x30);
+                const Color iconColor = p.contains("icon_color")
+                                            ? Color::fromHex(p.getString("icon_color"), theme.accent)
+                                            : theme.accent;
+                const Color labelColor = p.contains("label_color")
+                                             ? Color::fromHex(p.getString("label_color"), theme.foreground)
+                                             : theme.foreground;
+
+                const BitmapFont *valFont = findBitmapFont(fontSize, false);
+                const BitmapFont *boldFont = findBitmapFont(fontSize, true);
+                const IconAsset *ic = !iconName.empty() ? findIconAsset(iconName, iconSize) : nullptr;
+
+                const int row1H = r.h / 2;
+                const int row2H = r.h - row1H;
+                const int row1Y = r.y;
+                const int row2Y = r.y + row1H;
+
+                const int iconW = ic ? ic->size : 0;
+                const int errW = boldFont ? fb_.measureText(*boldFont, label)
+                                          : (valFont ? fb_.measureText(*valFont, label) : 0);
+                const int leftColW = std::max(iconW, errW) + 2;
+                const int leftX = r.x + ((r.w >= leftColW + 92) ? 2 : 0);
+                const int colGap = (r.w >= leftColW + 84) ? 6 : 3;
+
+                if (ic && stripY1 > row1Y && stripY0 < row1Y + row1H) {
+                    const int ix = leftX + (leftColW - ic->size) / 2;
+                    const int iy = row1Y + (row1H - ic->size) / 2;
+                    fb_.drawIcon(ix, iy, *ic, iconColor);
+                }
+                if (const BitmapFont *lf = boldFont ? boldFont : valFont) {
+                    if (stripY1 > row2Y && stripY0 < row2Y + row2H) {
+                        fb_.drawText({leftX, row2Y, leftColW, row2H}, *lf, label, labelColor, AlignCenter);
+                    }
+                }
+
+                const int rightX = leftX + leftColW + colGap;
+                const int rightW = std::max(0, r.right() - rightX + 1);
+                if (valFont && rightW > 0) {
+                    const int prefixW = std::max(fb_.measureText(*valFont, outLabel),
+                                                 fb_.measureText(*valFont, inLabel));
+                    const int spaceW = (rightW >= prefixW + 4 + fb_.measureText(*valFont, "0/0/0")) ? 4 : 1;
+                    const int numX = rightX + prefixW + spaceW;
+                    const int numW = std::max(0, r.right() - numX + 1);
+
+                    auto drawCounterRow = [&](int ry, int rh, const std::string &prefix,
+                                              uint32_t c1m, uint32_t c10m, uint32_t cTot) {
+                        if (stripY1 <= ry || stripY0 >= ry + rh) return;
+                        fb_.drawText({rightX, ry, prefixW, rh}, *valFont, prefix, theme.muted,
+                                     AlignLeft | AlignVCenter);
+                        if (numW <= 0) return;
+                        fb_.setClip({numX, ry, numW, rh});
+                        if (!st.cachedPw.connected) {
+                            fb_.drawText({numX, ry, numW, rh}, *valFont, "-/-/-", theme.muted,
+                                         AlignLeft | AlignVCenter);
+                        } else {
+                            const std::string s1 = std::to_string(c1m);
+                            const std::string sRest = "/" + std::to_string(c10m) + "/" + std::to_string(cTot);
+                            const BitmapFont *f1 = (c1m > 0 && boldFont) ? boldFont : valFont;
+                            const Color col1 = (c1m > 0) ? alertColor : theme.foreground;
+                            const int w1 = fb_.measureText(*f1, s1);
+                            fb_.drawText({numX, ry, numW, rh}, *f1, s1, col1, AlignLeft | AlignVCenter);
+                            const int restX = numX + w1;
+                            const int restW = std::max(0, r.right() - restX + 1);
+                            if (restW > 0) {
+                                fb_.drawText({restX, ry, restW, rh}, *valFont, sRest, theme.foreground,
+                                             AlignLeft | AlignVCenter);
+                            }
+                        }
+                        fb_.setClip(r);
+                    };
+
+                    drawCounterRow(row1Y, row1H, outLabel, st.cachedPw.out1m, st.cachedPw.out10m, st.cachedPw.outTotal);
+                    drawCounterRow(row2Y, row2H, inLabel, st.cachedPw.in1m, st.cachedPw.in10m, st.cachedPw.inTotal);
                 }
                 break;
             }

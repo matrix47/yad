@@ -14,7 +14,7 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 ## Features
 - Pure C++17 `RGB32` (`0xFFRRGGBB`) and `RGB565` software framebuffer
 - Shared JSON layout schema (`pages`, `rows`, `columns`, `card_type`, `ninepatch`, `theme`)
-- Built-in cards: `clock`, `weather`, `btop_bar`, `net_activity`, `disk_activity`, `ha_binary`/`sensor_dot`, `ha_sensor`, `placeholder`
+- Built-in cards: `clock`, `weather`, `btop_bar`, `net_activity`, `disk_activity`, `ha_binary`/`sensor_dot`, `ha_sensor`, `pipewire_errors`, `placeholder`
 - Pure C++ HTTP/1.1 (`Content-Length` + `chunked`) & RFC 6455 WebSocket client over non-blocking TCP / `mbedtls3`
 - Multi-host named `node_exporters` (including `node_gpu_*` multi-GPU metrics) + Home Assistant WebSocket (`ws://`/`wss://`) + Linux `/proc`/NVML local fallback
 
@@ -159,3 +159,27 @@ cut off. The settings are the dashboard JSON (default `~/.config/G19Daemon/dashb
 width, an integer pixel scale and whether to read this machine's `/proc`/NVML. The JSON is reloaded
 when it changes. Click as on the touch screen, scroll to switch pages, or use the context menu.
 Resizing restarts the history graphs.
+
+## PipeWire errors (`pipewire_errors`)
+
+On Linux desktops built with `libpipewire-0.3` (enabled automatically when available, including the KDE
+applet and `yad_preview`), a `pipewire_errors` card subscribes to PipeWire's profiler and shows
+audio XRUN counts across three windows (`1m / 10m / since start`) in a 2×2 layout (speaker icon +
+`OUT:` on row 1, `ERR` + `IN:` on row 2). The first number (`1m`) highlights in red when `> 0`.
+Clicking the card resets all three counters to `0/0/0`.
+
+```json
+{
+  "width": 160,
+  "card_type": "pipewire_errors",
+  "card_params": {
+    "out_match": "alsa_output.",
+    "in_match": "alsa_input."
+  }
+}
+```
+
+- `out_match` / `in_match`: substring filter (supports `+`/`,` lists, or `"all"`/`"*"` for all
+  `Audio/Sink` / `Audio/Source` nodes). Defaults to `"alsa_output."` and `"alsa_input."`.
+- Optional styling: `icon` (default `"speaker"`), `label` (default `"ERR"`), `out_label` (`"OUT:"`),
+  `in_label` (`"IN:"`), `font_size`, `icon_size`, `alert_color` (`"#ff3b30"`).
