@@ -11,6 +11,7 @@ public:
 
     std::unique_ptr<ITcpTlsStream> createStream() override;
     std::unique_ptr<ILocalSysProvider> createLocalSysProvider() override;
+    std::unique_ptr<IPipeWireProvider> createPipeWireProvider() override;
 
     uint64_t nowMs() const override;
     std::time_t nowWallSec() const override;

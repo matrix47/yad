@@ -10,6 +10,8 @@
 
 namespace yad {
 
+class IPipeWireProvider;
+
 class DashboardView {
 public:
     DashboardView(int width = 320,
@@ -39,9 +41,12 @@ public:
 
     // Image shown by "photo" cards (owned by the caller; nullptr/empty => status text).
     void setPhotoSource(const Image565 *img) { photo_ = img; }
+    // Live PipeWire profiler error monitor for "pipewire_errors" cards (owned by the caller).
+    void setPipeWireProvider(IPipeWireProvider *pw) { pipeWire_ = pw; }
     // Content size of the first "photo" card on the current page ({0,0} when there is none).
     void photoBoxSize(int &w, int &h) const;
     int hitTestPageSwitcher(int x, int y) const;
+    bool hitTestPipeWireErrors(int x, int y, std::string &outMatch, std::string &inMatch) const;
 
     // Full-frame render (requires stripHeight == 0 or >= height).
     void render(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec = 0);
@@ -67,6 +72,7 @@ private:
     Framebuffer fb_;
     std::vector<std::unique_ptr<CardState>> cards_;
     const Image565 *photo_ = nullptr;
+    IPipeWireProvider *pipeWire_ = nullptr;
 };
 
 }  // namespace yad

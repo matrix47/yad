@@ -31,6 +31,7 @@ YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat for
 }
 
 YadEngine::~YadEngine() {
+    view_.setPipeWireProvider(nullptr);
     if (haStream_) haStream_->close();
     for (auto &ex : exporters_) {
         if (ex->stream) ex->stream->close();
@@ -76,6 +77,11 @@ bool YadEngine::handleTap(int x, int y) {
     const int target = view_.hitTestPageSwitcher(x, y);
     if (target >= 0) {
         setPage(target);
+        return true;
+    }
+    std::string pwOutMatch, pwInMatch;
+    if (view_.hitTestPipeWireErrors(x, y, pwOutMatch, pwInMatch)) {
+        if (pipeWire_) pipeWire_->resetErrors(pwOutMatch, pwInMatch);
         return true;
     }
     if (config_.pages.empty()) return false;
@@ -144,6 +150,7 @@ void YadEngine::setConfig(DashboardConfig config) {
     setupExporters();
     setupHa();
     setupPhoto();
+    setupPipeWire();
     hasLocalSample_ = false;
 }
 
@@ -573,6 +580,32 @@ void YadEngine::setupHa() {
     haReconnectDelayMs_ = 2000;
     haNextReconnectMs_ = 0;
     haStatus_ = "connecting...";
+}
+
+void YadEngine::setupPipeWire() {
+    bool needPipeWire = false;
+    for (const auto &page : config_.pages) {
+        for (const auto &row : page.rows) {
+            for (const auto &col : row.columns) {
+                if (trimLower(col.cardType) == "pipewire_errors") {
+                    needPipeWire = true;
+                    break;
+                }
+            }
+            if (needPipeWire) break;
+        }
+        if (needPipeWire) break;
+    }
+
+    if (needPipeWire) {
+        if (!pipeWire_) {
+            pipeWire_ = platform_.createPipeWireProvider();
+        }
+        view_.setPipeWireProvider(pipeWire_.get());
+    } else if (pipeWire_) {
+        view_.setPipeWireProvider(nullptr);
+        pipeWire_.reset();
+    }
 }
 
 void YadEngine::stepExporters(uint64_t nowMs) {

@@ -34,12 +34,32 @@ public:
     virtual void sample(Snapshot &outSnapshot) = 0;
 };
 
+struct PipeWireErrorCounts {
+    bool connected = false;
+    uint32_t out1m = 0;
+    uint32_t out10m = 0;
+    uint32_t outTotal = 0;
+    uint32_t in1m = 0;
+    uint32_t in10m = 0;
+    uint32_t inTotal = 0;
+};
+
+class IPipeWireProvider {
+public:
+    virtual ~IPipeWireProvider() = default;
+    virtual PipeWireErrorCounts queryErrors(const std::string &outMatch,
+                                            const std::string &inMatch) = 0;
+    virtual void resetErrors(const std::string &outMatch,
+                             const std::string &inMatch) = 0;
+};
+
 class IPlatform {
 public:
     virtual ~IPlatform() = default;
 
     virtual std::unique_ptr<ITcpTlsStream> createStream() = 0;
     virtual std::unique_ptr<ILocalSysProvider> createLocalSysProvider() { return nullptr; }
+    virtual std::unique_ptr<IPipeWireProvider> createPipeWireProvider() { return nullptr; }
 
     virtual uint64_t nowMs() const = 0;
     virtual std::time_t nowWallSec() const = 0;

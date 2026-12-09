@@ -45,6 +45,7 @@ option(YAD_BUILD_PREVIEW "Build SDL3 zero-Qt yad_preview application" ON)
 option(YAD_BUILD_WEACT "Build headless WeAct Studio USB CDC display daemon (yad_weact)" OFF)
 option(YAD_INSTALL_SYSTEMD "Install systemd service unit when building yad_weact" ON)
 option(YAD_ENABLE_JPEG "Enable optional libturbojpeg decoding for Immich photo cards" ON)
+option(YAD_ENABLE_PIPEWIRE "Enable optional libpipewire-0.3 profiler monitor for pipewire_errors cards" ON)
 option(YAD_BUILD_KDE_APPLET "Build the Plasma 6 dashboard applet (needs Qt6 Quick, libplasma, KF6CoreAddons)" OFF)
 set(YAD_REGEN_ASSETS "AUTO" CACHE STRING "Regenerate C++ asset tables via tools/gen_assets.py (AUTO, ON, OFF)")
 
@@ -126,6 +127,7 @@ if(YAD_BUILD_POSIX)
         src/platforms/posix/posix_platform.cpp
         src/platforms/posix/posix_net.cpp
         src/platforms/posix/local_sys.cpp
+        src/platforms/posix/pipewire_monitor.cpp
     )
     set_target_properties(yad_posix PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     add_library(yad::posix ALIAS yad_posix)
@@ -148,6 +150,14 @@ if(YAD_BUILD_POSIX)
         if(TURBOJPEG_FOUND)
             target_link_libraries(yad_posix PUBLIC PkgConfig::TURBOJPEG)
             target_compile_definitions(yad_posix PRIVATE YAD_HAVE_TURBOJPEG=1)
+        endif()
+    endif()
+    # Optional PipeWire profiler monitoring for "pipewire_errors" cards.
+    if(YAD_ENABLE_PIPEWIRE)
+        pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+        if(PIPEWIRE_FOUND)
+            target_link_libraries(yad_posix PUBLIC PkgConfig::PIPEWIRE)
+            target_compile_definitions(yad_posix PRIVATE YAD_HAVE_PIPEWIRE=1)
         endif()
     endif()
 endif()
