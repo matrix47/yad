@@ -1354,23 +1354,24 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                 }
 
                 const int rightX = leftX + leftColW + colGap;
-                const int rightW = std::max(0, r.right() - rightX + 1);
+                const int rightPad = (r.w >= leftColW + 92) ? 2 : 0;
+                const int rightEdge = r.right() + 1 - rightPad;
+                const int rightW = std::max(0, rightEdge - rightX);
                 if (valFont && rightW > 0) {
-                    const int prefixW = std::max(fb_.measureText(*valFont, outLabel),
-                                                 fb_.measureText(*valFont, inLabel));
-                    const int spaceW = (rightW >= prefixW + 4 + fb_.measureText(*valFont, "0/0/0")) ? 4 : 1;
-                    const int numX = rightX + prefixW + spaceW;
-                    const int numW = std::max(0, r.right() - numX + 1);
+                    const int spaceW = (rightW >= fb_.measureText(*valFont, outLabel) + 4 + fb_.measureText(*valFont, "0/0/0")) ? 4 : 1;
 
                     auto drawCounterRow = [&](int ry, int rh, const std::string &prefix,
                                               uint32_t c1m, uint32_t c10m, uint32_t cTot) {
                         if (stripY1 <= ry || stripY0 >= ry + rh) return;
-                        fb_.drawText({rightX, ry, prefixW, rh}, *valFont, prefix, theme.muted,
-                                     AlignLeft | AlignVCenter);
-                        if (numW <= 0) return;
-                        fb_.setClip({numX, ry, numW, rh});
+                        const int prefixW = fb_.measureText(*valFont, prefix);
+                        fb_.setClip({rightX, ry, rightW, rh});
                         if (!st.cachedPw.connected) {
-                            fb_.drawText({numX, ry, numW, rh}, *valFont, "-/-/-", theme.muted,
+                            const std::string disc = "-/-/-";
+                            const int valW = fb_.measureText(*valFont, disc);
+                            const int startX = std::max(rightX, rightEdge - (prefixW + spaceW + valW));
+                            fb_.drawText({startX, ry, prefixW, rh}, *valFont, prefix, theme.muted,
+                                         AlignLeft | AlignVCenter);
+                            fb_.drawText({startX + prefixW + spaceW, ry, valW, rh}, *valFont, disc, theme.muted,
                                          AlignLeft | AlignVCenter);
                         } else {
                             const std::string s1 = std::to_string(c1m);
@@ -1378,13 +1379,15 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                             const BitmapFont *f1 = (c1m > 0 && boldFont) ? boldFont : valFont;
                             const Color col1 = (c1m > 0) ? alertColor : theme.foreground;
                             const int w1 = fb_.measureText(*f1, s1);
-                            fb_.drawText({numX, ry, numW, rh}, *f1, s1, col1, AlignLeft | AlignVCenter);
-                            const int restX = numX + w1;
-                            const int restW = std::max(0, r.right() - restX + 1);
-                            if (restW > 0) {
-                                fb_.drawText({restX, ry, restW, rh}, *valFont, sRest, theme.foreground,
-                                             AlignLeft | AlignVCenter);
-                            }
+                            const int wRest = fb_.measureText(*valFont, sRest);
+                            const int totalW = prefixW + spaceW + w1 + wRest;
+                            const int startX = std::max(rightX, rightEdge - totalW);
+                            fb_.drawText({startX, ry, prefixW, rh}, *valFont, prefix, theme.muted,
+                                         AlignLeft | AlignVCenter);
+                            const int numX = startX + prefixW + spaceW;
+                            fb_.drawText({numX, ry, w1, rh}, *f1, s1, col1, AlignLeft | AlignVCenter);
+                            fb_.drawText({numX + w1, ry, wRest, rh}, *valFont, sRest, theme.foreground,
+                                         AlignLeft | AlignVCenter);
                         }
                         fb_.setClip(r);
                     };
