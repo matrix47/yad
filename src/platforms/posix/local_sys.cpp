@@ -14,6 +14,7 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -87,6 +88,7 @@ public:
         lastNetTime_ = now;
 
         sampleCpu(out);
+        sampleLoad(out);
         sampleMemory(out);
         sampleGpu(out);
         sampleNetwork(out, dtSec);
@@ -155,6 +157,39 @@ private:
         }
         std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(std::llround(cpuPct)));
         out.set("cpu.detail", buf);
+    }
+
+    // Same keys as the node_exporter provider: load.1m, load.pct (1-minute load per online CPU)
+    // and load.detail ("0.59 4.2G", the fastest core's current clock when cpufreq reports one).
+    void sampleLoad(Snapshot &out) {
+        const std::string line = readFirstLine("/proc/loadavg");
+        char *end = nullptr;
+        const double load1 = std::strtod(line.c_str(), &end);
+        if (!end || end == line.c_str()) return;
+        const long nCpu = std::max(1L, ::sysconf(_SC_NPROCESSORS_ONLN));
+        out.set("load.1m", load1);
+        out.set("load.pct", std::clamp((100.0 * load1) / static_cast<double>(nCpu), 0.0, 100.0));
+
+        if (cpuFreqPaths_.empty() && !cpuFreqScanned_) {
+            cpuFreqScanned_ = true;
+            if (DIR *dir = ::opendir("/sys/devices/system/cpu")) {
+                while (struct dirent *ent = ::readdir(dir)) {
+                    if (std::strncmp(ent->d_name, "cpu", 3) != 0 || ent->d_name[3] < '0' || ent->d_name[3] > '9') continue;
+                    const std::string path = std::string("/sys/devices/system/cpu/") + ent->d_name +
+                                             "/cpufreq/scaling_cur_freq";
+                    if (::access(path.c_str(), R_OK) == 0) cpuFreqPaths_.push_back(path);
+                }
+                ::closedir(dir);
+            }
+        }
+        double maxKHz = 0.0;
+        for (const auto &path : cpuFreqPaths_) {
+            maxKHz = std::max(maxKHz, std::strtod(readFirstLine(path).c_str(), nullptr));
+        }
+        char buf[48];
+        if (maxKHz >= 1e5) std::snprintf(buf, sizeof(buf), "%.2f %.1fG", load1, maxKHz / 1e6);
+        else std::snprintf(buf, sizeof(buf), "%.2f", load1);
+        out.set("load.detail", buf);
     }
 
     void sampleMemory(Snapshot &out) {
@@ -497,6 +532,8 @@ private:
     }
 
     std::string cpuTempPath_;
+    std::vector<std::string> cpuFreqPaths_;  // scaling_cur_freq of every CPU with cpufreq
+    bool cpuFreqScanned_ = false;
     uint64_t prevCpuActive_ = 0;
     uint64_t prevCpuTotal_ = 0;
     bool hasPrevCpu_ = false;
