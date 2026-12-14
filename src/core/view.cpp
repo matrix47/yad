@@ -901,8 +901,10 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                 const bool compact = (r.h < 24);
                 const int headerH = compact ? fontSize : std::max(14, fontSize + 2);
                 const int gap = compact ? 1 : 2;
-                const int defaultBarH = (r.h < 22) ? std::max(3, r.h - headerH - gap) : 7;
+                const int autoBarH = (r.h < 22) ? std::max(3, r.h - headerH - gap) : 7;
+                const int defaultBarH = theme.barHeight > 0 ? theme.barHeight : autoBarH;
                 const int barH = showBar ? std::clamp(p.getInt("bar_height", defaultBarH), 2, 16) : 0;
+                const std::string barStyle = toLower(p.getString("bar_style", theme.barStyle));
 
                 if (stripY1 > r.y && stripY0 < r.y + headerH) {
                     int x = r.x;
@@ -961,17 +963,40 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                 if (showBar) {
                     const int barY = r.bottom() - barH + 1;
                     if (stripY1 > barY && stripY0 < barY + barH) {
-                        const int segW = 3, segStep = 4;
-                        const int segCount = std::max(1, r.w / segStep);
-                        const int litCount = (pct10 * segCount + 500) / 1000;
                         const Color track = Color::rgba(30, 41, 54);
-                        for (int i = 0; i < segCount; ++i) {
-                            const int sx = r.x + i * segStep;
-                            const int segPct10 = ((i + 1) * 1000) / segCount;
-                            const Color c = (i < litCount)
-                                                ? (fixedColor.valid ? fixedColor : btopThermalColor10(segPct10))
-                                                : track;
-                            fb_.fillRect({sx, barY, segW, barH}, c);
+                        const int fillW = (pct10 * r.w + 500) / 1000;
+                        if (barStyle == "solid") {
+                            // One continuous fill in the colour of the current value.
+                            const Color c = fixedColor.valid ? fixedColor : btopThermalColor10(pct10);
+                            fb_.fillRect({r.x, barY, r.w, barH}, track);
+                            if (fillW > 0) fb_.fillRect({r.x, barY, fillW, barH}, c);
+                        } else if (barStyle == "gradient") {
+                            // Continuous fill; each column takes the colour of its position on the scale.
+                            fb_.fillRect({r.x, barY, r.w, barH}, track);
+                            for (int i = 0; i < fillW; ++i) {
+                                const Color c = fixedColor.valid
+                                                    ? fixedColor
+                                                    : btopThermalColor10(((i + 1) * 1000) / std::max(1, r.w));
+                                fb_.fillRect({r.x + i, barY, 1, barH}, c);
+                            }
+                        } else if (barStyle == "rail") {
+                            // A 1 px rail across the width, the filled part drawn full height on top.
+                            const Color c = fixedColor.valid ? fixedColor : btopThermalColor10(pct10);
+                            fb_.fillRect({r.x, barY + (barH - 1) / 2, r.w, 1}, track);
+                            if (fillW > 0) fb_.fillRect({r.x, barY, fillW, barH}, c);
+                        } else {
+                            // "segments" (default): btop-style blocks coloured by position.
+                            const int segW = 3, segStep = 4;
+                            const int segCount = std::max(1, r.w / segStep);
+                            const int litCount = (pct10 * segCount + 500) / 1000;
+                            for (int i = 0; i < segCount; ++i) {
+                                const int sx = r.x + i * segStep;
+                                const int segPct10 = ((i + 1) * 1000) / segCount;
+                                const Color c = (i < litCount)
+                                                    ? (fixedColor.valid ? fixedColor : btopThermalColor10(segPct10))
+                                                    : track;
+                                fb_.fillRect({sx, barY, segW, barH}, c);
+                            }
                         }
                     }
                 }

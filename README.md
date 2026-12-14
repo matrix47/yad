@@ -66,6 +66,19 @@ Both the local provider and node_exporter (`diskstats` + `filesystem` collectors
 of the disk's mounted partitions as `used_pct`, `used_gb`, `total_gb` and `detail` (`152/450G`), for
 `btop_bar` cards with `"show_graph": false`.
 
+## Usage bars
+
+The bar under a `btop_bar` card (`"show_bar": true`) shows the current value. `bar_style` picks how:
+
+- `segments` (default): btop-style 3 px blocks coloured by their position on the scale.
+- `solid`: one continuous fill in the colour of the current value.
+- `gradient`: one continuous fill that runs green → yellow → orange → red along the bar.
+- `rail`: a 1 px line across the card with a solid fill on top.
+
+`bar_height` (2-16 px) defaults to 7, less on short cards. Set either one in `theme` to change every
+card at once, e.g. `"theme": { "bar_style": "gradient", "bar_height": 4 }`; a card's own value wins.
+A `color` on the card replaces the thermal colours in every style.
+
 ## Host status sources
 
 Besides `cpu.*`, `load.*`, `mem.*`, `swap.*`, `gpu.*`, `net.*` and `disk.*`, node_exporter hosts publish:

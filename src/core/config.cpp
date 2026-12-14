@@ -312,6 +312,8 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
         cfg.theme.outerMargin = jsonInt(to, "outer_margin", cfg.theme.outerMargin);
         cfg.theme.rowGap = jsonInt(to, "row_gap", cfg.theme.rowGap);
         cfg.theme.defaultNinePatch = jsonStr(to, "default_ninepatch", cfg.theme.defaultNinePatch);
+        cfg.theme.barStyle = jsonStr(to, "bar_style", cfg.theme.barStyle);
+        cfg.theme.barHeight = jsonInt(to, "bar_height", cfg.theme.barHeight);
     }
 
     const cJSON *ha = cJSON_GetObjectItemCaseSensitive(root, "home_assistant");

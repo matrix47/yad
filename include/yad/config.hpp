@@ -126,6 +126,9 @@ struct ThemeConfig {
     int outerMargin = 4;
     int rowGap = 4;
     std::string defaultNinePatch = "card.9.png";
+    // btop_bar usage-bar defaults; a card's own "bar_style" / "bar_height" win.
+    std::string barStyle = "segments";  // segments | solid | gradient | rail
+    int barHeight = 0;                  // 0 = automatic (7 px, less on short cards)
 };
 
 struct HomeAssistantConfig {
