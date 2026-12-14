@@ -12,6 +12,8 @@ PlasmoidItem {
     // Logical pixels the dashboard occupies (config pixels times the pixel scale).
     readonly property int dashHeight: cfg.dashboardHeight * cfg.pixelScale
     readonly property int dashWidth: cfg.preferredWidth * cfg.pixelScale
+    // The YadView inside fullRepresentation (a component, so its ids are not visible here).
+    property var view: null
 
     preferredRepresentation: fullRepresentation
     // Use the whole panel thickness instead of the panel's per-applet margins.
@@ -21,25 +23,25 @@ PlasmoidItem {
         : (PlasmaCore.Types.DefaultBackground | PlasmaCore.Types.ConfigurableBackground)
 
     toolTipMainText: Plasmoid.title
-    toolTipSubText: view.error
+    toolTipSubText: view ? view.error : ""
 
     Plasmoid.contextualActions: [
         PlasmaCore.Action {
             text: i18n("Next Page")
             icon.name: "go-next"
-            enabled: view.pageCount > 1
-            onTriggered: view.nextPage()
+            enabled: !!view && view.pageCount > 1
+            onTriggered: if (view) view.nextPage()
         },
         PlasmaCore.Action {
             text: i18n("Previous Page")
             icon.name: "go-previous"
-            enabled: view.pageCount > 1
-            onTriggered: view.prevPage()
+            enabled: !!view && view.pageCount > 1
+            onTriggered: if (view) view.prevPage()
         },
         PlasmaCore.Action {
             text: i18n("Reload Dashboard Config")
             icon.name: "view-refresh"
-            onTriggered: view.reload()
+            onTriggered: if (view) view.reload()
         }
     ]
 
@@ -65,6 +67,8 @@ PlasmoidItem {
             renderHeight: root.cfg.dashboardHeight
             pixelScale: root.cfg.pixelScale
             localSensors: root.cfg.localSensors
+            Component.onCompleted: root.view = view
+            Component.onDestruction: if (root.view === view) root.view = null
         }
     }
 }
