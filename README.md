@@ -6,8 +6,10 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 - **ESP32** (ESP-IDF component) & **Raspberry Pi Pico 2 W** (RP2350 / Pico SDK)
 - **Linux desktop** (`yad_preview` via SDL3 + `mbedtls3`)
 - **WeAct Studio USB displays** (`yad_weact` over USB CDC `1a86:fe0c`, e.g. Display FS V1 0.96" `80×160` & 3.5" `320×480`)
-- **Logitech G19** (`g19daemon` `yad` plugin statically linking `libyad.a`)
-- **KDE Plasma 6** panel / desktop applet (`apps/kde_applet`, the only part that uses Qt)
+- **Logitech G19** (`apps/g19_plugin`, a `g19daemon` plugin statically linking `libyad.a`)
+- **KDE Plasma 6** panel / desktop applet (`apps/kde_applet`)
+
+Only the G19 plugin and the Plasma applet use Qt; `libyad` itself does not.
 
 ![YAD default dashboard](docs/screenshot.png)
 
@@ -135,6 +137,21 @@ cmake -S . -B build -G Ninja -DYAD_BUILD_WEACT=ON
 cmake --build build
 ./build/yad_weact -c assets/configs/weact_096_portrait.json   # pass -F to flip 180°
 ```
+
+## Logitech G19 plugin
+
+`apps/g19_plugin` is the "YAD" screen for `g19daemon`. It builds against the plugin SDK that
+`g19daemon` installs (`find_package(G19Daemon)`), so changing yad does not need a `g19daemon` rebuild.
+
+```bash
+cmake -S . -B build -DYAD_BUILD_PREVIEW=OFF -DYAD_BUILD_G19_PLUGIN=ON
+cmake --build build
+sudo cmake --install build --prefix /usr   # then restart g19daemon
+```
+
+It installs `/usr/lib/g19daemon/plugins/libyad.so` and reads `~/.config/G19Daemon/yad.json`, then
+`~/.config/G19Daemon/dashboard.json`, then the installed `default_dashboard.json`, and reloads the
+config when it changes. Left/Right switch pages.
 
 ## KDE Plasma applet
 

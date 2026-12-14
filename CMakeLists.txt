@@ -47,6 +47,7 @@ option(YAD_INSTALL_SYSTEMD "Install systemd service unit when building yad_weact
 option(YAD_ENABLE_JPEG "Enable optional libturbojpeg decoding for Immich photo cards" ON)
 option(YAD_ENABLE_PIPEWIRE "Enable optional libpipewire-0.3 profiler monitor for pipewire_errors cards" ON)
 option(YAD_BUILD_KDE_APPLET "Build the Plasma 6 dashboard applet (needs Qt6 Quick, libplasma, KF6CoreAddons)" OFF)
+option(YAD_BUILD_G19_PLUGIN "Build the Logitech G19 plugin for g19daemon (needs the g19daemon plugin SDK)" OFF)
 set(YAD_REGEN_ASSETS "AUTO" CACHE STRING "Regenerate C++ asset tables via tools/gen_assets.py (AUTO, ON, OFF)")
 
 find_package(PkgConfig REQUIRED)
@@ -202,7 +203,12 @@ if(YAD_BUILD_WEACT AND YAD_BUILD_POSIX)
     endif()
 endif()
 
-# 5. Plasma 6 applet (the only Qt consumer; libyad itself stays Qt-free)
+# 5. Plasma 6 applet (Qt consumer; libyad itself stays Qt-free)
 if(YAD_BUILD_KDE_APPLET AND YAD_BUILD_POSIX)
     add_subdirectory(apps/kde_applet)
+endif()
+
+# 6. Logitech G19 plugin for g19daemon (Qt consumer)
+if(YAD_BUILD_G19_PLUGIN AND YAD_BUILD_POSIX)
+    add_subdirectory(apps/g19_plugin)
 endif()
