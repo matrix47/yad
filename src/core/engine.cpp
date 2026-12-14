@@ -25,6 +25,10 @@ static constexpr bool kScrapeGzip = false;
 static constexpr bool kScrapeGzip = true;
 #endif
 
+// DNS + TCP + TLS for the Home Assistant WebSocket. Without it an unanswered SYN (e.g. a
+// VPN route to a dead peer) keeps the stream "connecting" for the kernel's ~2 minutes.
+static constexpr uint64_t kHaConnectTimeoutMs = 10000;
+
 YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat format, int stripHeight)
     : platform_(platform), view_(width, height, format, stripHeight) {
     localSys_ = platform_.createLocalSysProvider();
@@ -939,6 +943,7 @@ void YadEngine::stepHa(uint64_t nowMs) {
         platform_.fillRandom(rnd, sizeof(rnd));
         haTxPending_ = haWs_.buildUpgradeRequest(haUrl_, rnd);
         haProto_.onConnected();
+        haConnectDeadlineMs_ = nowMs + kHaConnectTimeoutMs;
     }
 
     const auto st = haStream_->pollConnect();
@@ -947,6 +952,7 @@ void YadEngine::stepHa(uint64_t nowMs) {
         return;
     }
     if (st != ITcpTlsStream::State::Open) {
+        if (nowMs >= haConnectDeadlineMs_) scheduleReconnect("connect timeout");
         return;
     }
 

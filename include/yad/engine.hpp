@@ -238,6 +238,7 @@ private:
     bool haEnabled_ = false;
     bool haInitialDelay_ = false;
     uint64_t haNextReconnectMs_ = 0;
+    uint64_t haConnectDeadlineMs_ = 0;  // DNS + TCP + TLS must finish by then
     uint64_t haNextPingMs_ = 0;
     uint32_t haReconnectDelayMs_ = 2000;
 

@@ -138,8 +138,10 @@ if(YAD_BUILD_POSIX)
     if(EXISTS "/usr/include/mbedtls3")
         target_include_directories(yad_posix PUBLIC "/usr/include/mbedtls3")
     endif()
+    find_package(Threads REQUIRED)
     target_link_libraries(yad_posix PUBLIC
         yad
+        Threads::Threads
         MbedTLS::mbedtls
         MbedTLS::mbedx509
         MbedTLS::mbedcrypto

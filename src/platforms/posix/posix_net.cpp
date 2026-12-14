@@ -2,12 +2,22 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
@@ -19,6 +29,111 @@ namespace yad {
 
 namespace {
 
+// ---- Shared, non-blocking name resolver -------------------------------------------------
+// getaddrinfo() can block for many seconds (e.g. a VPN-only DNS server that is unreachable),
+// and streams are driven from the caller's event loop (plasmashell's GUI thread in the Plasma
+// applet). Lookups run on a background thread, at most one per host:port at a time, and
+// results are cached briefly so that retries don't queue more lookups (same idea as the
+// yad_dns worker in esp32_platform.cpp).
+
+constexpr uint64_t kDnsOkTtlMs = 60000;
+constexpr uint64_t kDnsFailTtlMs = 3000;
+
+struct ResolvedAddr {
+    int family = 0;
+    int socktype = 0;
+    int protocol = 0;
+    sockaddr_storage addr{};
+    socklen_t len = 0;
+};
+
+std::vector<ResolvedAddr> toAddrs(const struct addrinfo *res) {
+    std::vector<ResolvedAddr> out;
+    for (const struct addrinfo *rp = res; rp != nullptr; rp = rp->ai_next) {
+        if (!rp->ai_addr || rp->ai_addrlen > sizeof(sockaddr_storage)) continue;
+        ResolvedAddr a;
+        a.family = rp->ai_family;
+        a.socktype = rp->ai_socktype;
+        a.protocol = rp->ai_protocol;
+        std::memcpy(&a.addr, rp->ai_addr, rp->ai_addrlen);
+        a.len = rp->ai_addrlen;
+        out.push_back(a);
+    }
+    return out;
+}
+
+uint64_t monoMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+class DnsCache {
+public:
+    enum class Result { Pending, Ok, Failed };
+
+    static DnsCache &instance() {
+        // Never destroyed: a detached lookup thread may still finish while the process exits.
+        static DnsCache *cache = new DnsCache();
+        return *cache;
+    }
+
+    // Returns Ok with the addresses, Failed with an error, or Pending while a lookup runs
+    // (starting one if none is running and the cached result is missing or stale).
+    Result lookup(const std::string &host, const std::string &port, std::vector<ResolvedAddr> &addrs,
+                  std::string &err) {
+        const std::string key = host + '\n' + port;
+        std::lock_guard<std::mutex> lock(mu_);
+        Entry &e = entries_[key];
+        if (e.inflight) return Result::Pending;
+        if (e.expireMs > monoMs()) {
+            if (e.addrs.empty()) {
+                err = e.err;
+                return Result::Failed;
+            }
+            addrs = e.addrs;
+            return Result::Ok;
+        }
+        try {
+            std::thread(&DnsCache::resolve, this, key, host, port).detach();
+        } catch (const std::system_error &ex) {
+            err = ex.what();
+            return Result::Failed;
+        }
+        e.inflight = true;
+        return Result::Pending;
+    }
+
+private:
+    struct Entry {
+        bool inflight = false;
+        uint64_t expireMs = 0;
+        std::vector<ResolvedAddr> addrs;  // empty: the lookup failed
+        std::string err;
+    };
+
+    void resolve(std::string key, std::string host, std::string port) {
+        struct addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo *res = nullptr;
+        const int gai = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
+        std::vector<ResolvedAddr> addrs;
+        if (gai == 0 && res) addrs = toAddrs(res);
+        if (res) ::freeaddrinfo(res);
+
+        std::lock_guard<std::mutex> lock(mu_);
+        Entry &e = entries_[key];
+        e.inflight = false;
+        e.addrs = std::move(addrs);
+        e.err = gai ? ::gai_strerror(gai) : (e.addrs.empty() ? "DNS lookup failed" : "");
+        e.expireMs = monoMs() + (e.addrs.empty() ? kDnsFailTtlMs : kDnsOkTtlMs);
+    }
+
+    std::mutex mu_;
+    std::unordered_map<std::string, Entry> entries_;
+};
+
 class PosixTcpTlsStream : public ITcpTlsStream {
 public:
     PosixTcpTlsStream() = default;
@@ -26,57 +141,42 @@ public:
 
     bool beginConnect(const std::string &host, uint16_t port, bool useTls, bool tlsVerify) override {
         close();
+        err_.clear();
         host_ = host;
         useTls_ = useTls;
         tlsVerify_ = tlsVerify;
 
+        char portStr[16];
+        std::snprintf(portStr, sizeof(portStr), "%u", static_cast<unsigned>(port));
+        port_ = portStr;
+
+        // Numeric addresses resolve without touching the network: do them inline.
         struct addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
-
-        char portStr[16];
-        std::snprintf(portStr, sizeof(portStr), "%u", static_cast<unsigned>(port));
-
+        hints.ai_flags = AI_NUMERICHOST;
         struct addrinfo *res = nullptr;
-        const int gai = ::getaddrinfo(host.c_str(), portStr, &hints, &res);
-        if (gai != 0 || !res) {
-            err_ = gai ? ::gai_strerror(gai) : "DNS lookup failed";
-            state_ = State::Error;
-            return false;
+        if (::getaddrinfo(host.c_str(), portStr, &hints, &res) == 0 && res) {
+            const auto addrs = toAddrs(res);
+            ::freeaddrinfo(res);
+            return connectAny(addrs);
         }
 
-        int sock = -1;
-        for (struct addrinfo *rp = res; rp != nullptr; rp = rp->ai_next) {
-            sock = ::socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, rp->ai_protocol);
-            if (sock < 0) continue;
-            const int rc = ::connect(sock, rp->ai_addr, rp->ai_addrlen);
-            if (rc == 0 || errno == EINPROGRESS) {
-                fd_ = sock;
-                state_ = (rc == 0) ? (useTls_ ? State::Handshaking : State::Open) : State::Connecting;
-                break;
-            }
-            ::close(sock);
-            sock = -1;
-        }
-        ::freeaddrinfo(res);
-
-        if (fd_ < 0) {
-            err_ = std::strerror(errno);
-            state_ = State::Error;
-            return false;
-        }
-
-        if (state_ == State::Handshaking && !initTls()) {
-            close();
-            state_ = State::Error;
-            return false;
-        }
-        return true;
+        resolving_ = true;
+        state_ = State::Connecting;
+        resolveStep();  // a cached answer connects right away
+        return state_ != State::Error;
     }
 
     State pollConnect() override {
         if (state_ == State::Open || state_ == State::Error || state_ == State::Idle) {
             return state_;
+        }
+
+        if (resolving_) {
+            resolveStep();
+            if (resolving_ || state_ == State::Error) return state_;
+            if (state_ != State::Connecting) return pollConnect();
         }
 
         if (state_ == State::Connecting) {
@@ -176,6 +276,7 @@ public:
     }
 
     void close() override {
+        resolving_ = false;  // a lookup still running finishes on its own and fills the cache
         if (tlsInit_) {
             ::mbedtls_ssl_free(&ssl_);
             ::mbedtls_ssl_config_free(&conf_);
@@ -197,6 +298,56 @@ public:
     std::string lastError() const override { return err_; }
 
 private:
+    // Checks the shared resolver; on an answer, starts connecting.
+    void resolveStep() {
+        std::vector<ResolvedAddr> addrs;
+        std::string err;
+        switch (DnsCache::instance().lookup(host_, port_, addrs, err)) {
+        case DnsCache::Result::Pending:
+            return;
+        case DnsCache::Result::Failed:
+            resolving_ = false;
+            err_ = err.empty() ? "DNS lookup failed" : err;
+            state_ = State::Error;
+            return;
+        case DnsCache::Result::Ok:
+            resolving_ = false;
+            connectAny(addrs);
+            return;
+        }
+    }
+
+    // Starts a non-blocking connect to the first address that accepts one.
+    bool connectAny(const std::vector<ResolvedAddr> &addrs) {
+        int lastErrno = 0;
+        for (const ResolvedAddr &a : addrs) {
+            const int sock = ::socket(a.family, a.socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, a.protocol);
+            if (sock < 0) {
+                lastErrno = errno;
+                continue;
+            }
+            const int rc = ::connect(sock, reinterpret_cast<const sockaddr *>(&a.addr), a.len);
+            if (rc == 0 || errno == EINPROGRESS) {
+                fd_ = sock;
+                state_ = (rc == 0) ? (useTls_ ? State::Handshaking : State::Open) : State::Connecting;
+                break;
+            }
+            lastErrno = errno;
+            ::close(sock);
+        }
+        if (fd_ < 0) {
+            err_ = std::strerror(lastErrno ? lastErrno : ECONNREFUSED);
+            state_ = State::Error;
+            return false;
+        }
+        if (state_ == State::Handshaking && !initTls()) {
+            close();
+            state_ = State::Error;
+            return false;
+        }
+        return true;
+    }
+
     static int bioSend(void *ctx, const unsigned char *buf, size_t len) {
         auto *self = static_cast<PosixTcpTlsStream *>(ctx);
         const ssize_t n = ::send(self->fd_, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -262,6 +413,8 @@ private:
     std::string host_;
     std::string err_;
     State state_ = State::Idle;
+    std::string port_;
+    bool resolving_ = false;
 
     mbedtls_ssl_context ssl_{};
     mbedtls_ssl_config conf_{};
