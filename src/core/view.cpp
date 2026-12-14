@@ -1122,25 +1122,29 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                     const int halfDown = g.bottom() - midY;
 
 
-                    // Faint decade lines (log) / quarter lines (linear scales), mirrored.
+                    // Faint decade lines (log) / quarter lines (linear scales), mirrored: each mark is
+                    // a pair the same distance above and below the centre line, or nothing. Marks
+                    // that would crowd the centre (< 3 px) or touch the graph edges are dropped.
                     const Color gridCol = Color::rgba(40, 52, 66, 200);
                     auto hline = [&](int y) {
-                        if (y > g.y && y < g.bottom() && y >= stripY0 && y < stripY1) fb_.fillRect({g.x, y, g.w, 1}, gridCol);
+                        if (y >= stripY0 && y < stripY1) fb_.fillRect({g.x, y, g.w, 1}, gridCol);
+                    };
+                    const int halfMin = std::min(halfUp, halfDown);
+                    auto mark = [&](double f) {
+                        const int k = static_cast<int>(f * halfMin + 0.5);
+                        if (k < 3 || k >= halfMin) return;
+                        hline(midY - k);
+                        hline(midY + k);
                     };
                     if (scale == "log") {
                         // One line per decade, thinned so lines stay >= 6 px apart on short graphs.
-                        const double pxPerDecade = std::min(halfUp, halfDown) / std::max(0.1, lSpan);
+                        const double pxPerDecade = halfMin / std::max(0.1, lSpan);
                         const double stepDec = std::max(1.0, std::ceil(6.0 / std::max(0.1, pxPerDecade)));
                         for (double d = std::ceil(lMin); d < lMin + lSpan; d += stepDec) {
-                            const double f = (d - lMin) / lSpan;
-                            hline(midY - static_cast<int>(f * halfUp + 0.5));
-                            hline(midY + 1 + static_cast<int>(f * halfDown + 0.5));
+                            mark((d - lMin) / lSpan);
                         }
                     } else {
-                        for (int q = 1; q < 4; ++q) {
-                            hline(midY - (q * halfUp) / 4);
-                            hline(midY + 1 + (q * halfDown) / 4);
-                        }
+                        for (int q = 1; q < 4; ++q) mark(q / 4.0);
                     }
                     hline(midY);
 
