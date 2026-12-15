@@ -238,7 +238,10 @@ private:
     bool haEnabled_ = false;
     bool haInitialDelay_ = false;
     uint64_t haNextReconnectMs_ = 0;
-    uint64_t haConnectDeadlineMs_ = 0;  // DNS + TCP + TLS must finish by then
+    uint64_t haConnectDeadlineMs_ = 0;  // connect through auth must finish by then; 0 = done
+    uint64_t haPingSentMs_ = 0;         // a ping waits for any reply since then; 0 = none pending
+    uint64_t haDownSinceMs_ = 0;        // when the connection was lost; 0 = connected (or never was)
+    bool haStatesCleared_ = false;      // the stale states were already dropped for this outage
     uint64_t haNextPingMs_ = 0;
     uint32_t haReconnectDelayMs_ = 2000;
 

@@ -247,6 +247,13 @@ public:
     }
 
     void clear() { map_.clear(); }
+    // Removes every key starting with prefix (a full scan: for rare events, not per frame).
+    void erasePrefix(const std::string &prefix) {
+        for (auto it = map_.begin(); it != map_.end();) {
+            if (it->first.compare(0, prefix.size(), prefix) == 0) it = map_.erase(it);
+            else ++it;
+        }
+    }
     const std::unordered_map<std::string, SnapshotValue> &entries() const { return map_; }
 
 private:

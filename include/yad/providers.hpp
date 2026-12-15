@@ -180,6 +180,8 @@ public:
                                  const std::string &serviceDataJson = "{}");
 
     void mergeIntoSnapshot(Snapshot &out) const;
+    // Forgets every entity state, e.g. once the connection has been down too long to trust them.
+    void clearStates() { states_.clear(); }
 
 private:
     std::string token_;

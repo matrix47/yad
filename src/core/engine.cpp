@@ -25,9 +25,16 @@ static constexpr bool kScrapeGzip = false;
 static constexpr bool kScrapeGzip = true;
 #endif
 
-// DNS + TCP + TLS for the Home Assistant WebSocket. Without it an unanswered SYN (e.g. a
-// VPN route to a dead peer) keeps the stream "connecting" for the kernel's ~2 minutes.
+// Home Assistant connection setup: DNS + TCP + TLS + WebSocket upgrade + auth. Without it an
+// unanswered SYN (e.g. a VPN route to a dead peer) keeps the stream "connecting" for the
+// kernel's ~2 minutes, and a server that never answers the upgrade keeps it half-open forever.
 static constexpr uint64_t kHaConnectTimeoutMs = 10000;
+// A ping (every 30 s) with no reply at all within this long means the link is dead; without it a
+// silently dropped connection only errors once TCP gives up retransmitting (~15 minutes).
+static constexpr uint64_t kHaPongTimeoutMs = 10000;
+// After this long disconnected, entity states are dropped so cards show "unknown" instead of
+// stale values. Long enough that a quick reconnect doesn't flicker.
+static constexpr uint64_t kHaStaleAfterMs = 30000;
 
 YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat format, int stripHeight)
     : platform_(platform), view_(width, height, format, stripHeight) {
@@ -583,6 +590,9 @@ void YadEngine::setupHa() {
     haInitialDelay_ = !exporters_.empty();
     haReconnectDelayMs_ = 2000;
     haNextReconnectMs_ = 0;
+    haPingSentMs_ = 0;
+    haDownSinceMs_ = 0;
+    haStatesCleared_ = false;
     haStatus_ = "connecting...";
 }
 
@@ -910,6 +920,12 @@ void YadEngine::stepExporters(uint64_t nowMs) {
 void YadEngine::stepHa(uint64_t nowMs) {
     if (!haEnabled_ || haProto_.authFailed()) return;
 
+    if (haDownSinceMs_ != 0 && !haStatesCleared_ && nowMs - haDownSinceMs_ >= kHaStaleAfterMs) {
+        haProto_.clearStates();
+        snapshot_.erasePrefix("ha.");
+        haStatesCleared_ = true;
+    }
+
     if (haInitialDelay_) {
         haInitialDelay_ = false;
         // Let initial cold DNS/ARP + exporter warmup finish before starting TLS 1.3 handshake!
@@ -926,6 +942,8 @@ void YadEngine::stepHa(uint64_t nowMs) {
         haWs_.reset();
         haTxPending_.clear();
         haStatus_ = err.empty() ? "disconnected" : err;
+        haPingSentMs_ = 0;
+        if (haDownSinceMs_ == 0) haDownSinceMs_ = nowMs;
         haNextReconnectMs_ = nowMs + haReconnectDelayMs_;
         haReconnectDelayMs_ = std::min<uint32_t>(30000, haReconnectDelayMs_ * 2);
     };
@@ -955,12 +973,23 @@ void YadEngine::stepHa(uint64_t nowMs) {
         if (nowMs >= haConnectDeadlineMs_) scheduleReconnect("connect timeout");
         return;
     }
+    // The deadline also covers the WebSocket upgrade and auth: a server that accepts the
+    // connection but never answers would otherwise keep it half-open forever.
+    if (!haProto_.isConnected() && haConnectDeadlineMs_ != 0 && nowMs >= haConnectDeadlineMs_) {
+        scheduleReconnect("handshake timeout");
+        return;
+    }
 
+    if (haPingSentMs_ != 0 && nowMs - haPingSentMs_ >= kHaPongTimeoutMs) {
+        scheduleReconnect("ping timeout");
+        return;
+    }
     if (haProto_.isConnected() && nowMs >= haNextPingMs_) {
         uint8_t mask[4];
         platform_.fillRandom(mask, sizeof(mask));
         haTxPending_ += haWs_.encodePingFrame(mask);
         haNextPingMs_ = nowMs + 30000;
+        if (haPingSentMs_ == 0) haPingSentMs_ = nowMs;
     }
 
     if (!haTxPending_.empty()) {
@@ -976,6 +1005,7 @@ void YadEngine::stepHa(uint64_t nowMs) {
     for (int iter = 0; iter < 8; ++iter) {
         const int nr = haStream_->read(reinterpret_cast<uint8_t *>(buf), sizeof(buf));
         if (nr > 0) {
+            haPingSentMs_ = 0;  // anything from the server (pong or event) proves the link is alive
             haWs_.feed(
                 buf,
                 static_cast<size_t>(nr),
@@ -985,6 +1015,9 @@ void YadEngine::stepHa(uint64_t nowMs) {
                     if (haProto_.isConnected()) {
                         haStatus_ = "connected";
                         haReconnectDelayMs_ = 2000;
+                        haDownSinceMs_ = 0;
+                        haStatesCleared_ = false;
+                        haConnectDeadlineMs_ = 0;
                         if (haNextPingMs_ == 0) haNextPingMs_ = nowMs + 30000;
                     } else if (haProto_.authFailed()) {
                         haStatus_ = haProto_.lastError();
