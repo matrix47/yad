@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <fstream>
 #include <sstream>
 #include <unordered_set>
+#include <vector>
 
 namespace yad {
 
@@ -123,33 +125,49 @@ static bool jsonBool(const cJSON *obj, const char *key, bool fallback = false) {
     return fallback;
 }
 
-static ParamMap parseParamMap(const cJSON *obj);
+namespace {
 
-// Identical card_params objects (same keys and values in the same order) share one ParamMap.
-static ParamMap internParams(const cJSON *obj, std::vector<std::pair<std::string, ParamMap>> &cache) {
-    std::string keyText;
-    if (obj) {
-        if (char *txt = cJSON_PrintUnformatted(obj)) {
-            keyText = txt;
-            cJSON_free(txt);
-        }
+// Owns the page tree of a config parsed at run time. Deques keep element addresses stable,
+// so the views handed out stay valid while more is added.
+struct ConfigStorage {
+    std::deque<std::string> strings;
+    std::unordered_set<std::string_view> stringIndex;
+    std::deque<std::vector<ParamEntry>> params;
+    std::deque<std::vector<ColumnConfig>> columns;
+    std::deque<std::vector<RowConfig>> rows;
+    std::vector<PageConfig> pages;
+    // Identical card_params objects (same keys and values in the same order) share one array.
+    std::vector<std::pair<std::string, ParamMap>> paramCache;
+
+    std::string_view str(const char *s) {
+        const std::string_view v(s ? s : "");
+        if (auto it = stringIndex.find(v); it != stringIndex.end()) return *it;
+        strings.emplace_back(v);
+        const std::string_view stored(strings.back());
+        stringIndex.insert(stored);
+        return stored;
     }
-    for (const auto &kv : cache) {
-        if (kv.first == keyText) return kv.second;
+    std::string_view str(const std::string &s) { return str(s.c_str()); }
+
+    template <typename T>
+    static Span<T> keep(std::deque<std::vector<T>> &pool, std::vector<T> v) {
+        if (v.empty()) return {};
+        v.shrink_to_fit();
+        pool.push_back(std::move(v));
+        return Span<T>(pool.back().data(), pool.back().size());
     }
-    ParamMap pm = parseParamMap(obj);
-    cache.emplace_back(std::move(keyText), pm);
-    return pm;
+};
+
+}  // namespace
+
+static std::string_view jsonSv(ConfigStorage &st, const cJSON *obj, const char *key, const char *fallback = "") {
+    const cJSON *v = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : nullptr;
+    return st.str((v && cJSON_IsString(v) && v->valuestring) ? v->valuestring : fallback);
 }
 
-static ParamMap parseParamMap(const cJSON *obj) {
-    ParamMap pm;
-    if (!obj || !cJSON_IsObject(obj)) return pm;
-    int count = 0;
-    for (const cJSON *c = obj->child; c != nullptr; c = c->next) {
-        if (c->string) ++count;
-    }
-    pm.reserve(static_cast<size_t>(count));
+static ParamMap parseParamMap(ConfigStorage &st, const cJSON *obj) {
+    if (!obj || !cJSON_IsObject(obj)) return {};
+    std::vector<ParamEntry> entries;
     for (const cJSON *child = obj->child; child != nullptr; child = child->next) {
         if (!child->string) continue;
         ParamValue pv;
@@ -161,18 +179,36 @@ static ParamMap parseParamMap(const cJSON *obj) {
             pv.dVal = child->valuedouble;
         } else if (cJSON_IsString(child) && child->valuestring) {
             pv.type = ParamValue::Type::String;
-            pv.sVal = child->valuestring;
+            pv.sVal = st.str(child->valuestring);
         }
-        pm.set(child->string, std::move(pv));
+        const std::string_view key = st.str(child->string);
+        // A repeated key keeps its first position and its last value, as JSON objects do.
+        auto it = std::find_if(entries.begin(), entries.end(), [&](const ParamEntry &e) { return e.key == key; });
+        if (it != entries.end()) it->value = pv;
+        else entries.push_back({key, pv});
     }
+    return ParamMap(ConfigStorage::keep(st.params, std::move(entries)));
+}
+
+static ParamMap internParams(ConfigStorage &st, const cJSON *obj) {
+    std::string keyText;
+    if (obj) {
+        if (char *txt = cJSON_PrintUnformatted(obj)) {
+            keyText = txt;
+            cJSON_free(txt);
+        }
+    }
+    for (const auto &kv : st.paramCache) {
+        if (kv.first == keyText) return kv.second;
+    }
+    ParamMap pm = parseParamMap(st, obj);
+    st.paramCache.emplace_back(std::move(keyText), pm);
     return pm;
 }
 
-using ParamCache = std::vector<std::pair<std::string, ParamMap>>;
-
-static std::vector<RowConfig> parseRows(const cJSON *rowsArr, ParamCache &paramCache) {
+static Span<RowConfig> parseRows(ConfigStorage &st, const cJSON *rowsArr) {
     std::vector<RowConfig> rows;
-    if (!rowsArr || !cJSON_IsArray(rowsArr)) return rows;
+    if (!rowsArr || !cJSON_IsArray(rowsArr)) return {};
     const int rowCount = cJSON_GetArraySize(rowsArr);
     rows.reserve(rowCount);
     for (int i = 0; i < rowCount; ++i) {
@@ -185,7 +221,8 @@ static std::vector<RowConfig> parseRows(const cJSON *rowsArr, ParamCache &paramC
         const cJSON *colsArr = cJSON_GetObjectItemCaseSensitive(ro, "columns");
         if (colsArr && cJSON_IsArray(colsArr)) {
             const int colCount = cJSON_GetArraySize(colsArr);
-            row.columns.reserve(colCount);
+            std::vector<ColumnConfig> columns;
+            columns.reserve(colCount);
             for (int j = 0; j < colCount; ++j) {
                 const cJSON *co = cJSON_GetArrayItem(colsArr, j);
                 if (!cJSON_IsObject(co)) continue;
@@ -198,18 +235,19 @@ static std::vector<RowConfig> parseRows(const cJSON *rowsArr, ParamCache &paramC
                     col.hasAlignment = true;
                     col.alignment = parseAlignment(al->valuestring);
                 }
-                col.ninePatch = jsonStr(co, "ninepatch", "");
+                col.ninePatch = jsonSv(st, co, "ninepatch");
                 col.padding = parseMarginsJson(cJSON_GetObjectItemCaseSensitive(co, "padding"));
                 const std::string bgHex = jsonStr(co, "background", "");
                 if (!bgHex.empty()) col.background = Color::fromHex(bgHex);
-                col.cardType = jsonStr(co, "card_type", "spacer");
-                col.cardParams = internParams(cJSON_GetObjectItemCaseSensitive(co, "card_params"), paramCache);
-                row.columns.push_back(std::move(col));
+                col.cardType = jsonSv(st, co, "card_type", "spacer");
+                col.cardParams = internParams(st, cJSON_GetObjectItemCaseSensitive(co, "card_params"));
+                columns.push_back(col);
             }
+            row.columns = ConfigStorage::keep(st.columns, std::move(columns));
         }
-        rows.push_back(std::move(row));
+        rows.push_back(row);
     }
-    return rows;
+    return ConfigStorage::keep(st.rows, std::move(rows));
 }
 
 static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> &out) {
@@ -353,7 +391,7 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
 
     parseNodeExporters(cJSON_GetObjectItemCaseSensitive(root, "node_exporters"), cfg.nodeExporters);
 
-    ParamCache paramCache;
+    auto st = std::make_shared<ConfigStorage>();
     const cJSON *pagesArr = cJSON_GetObjectItemCaseSensitive(root, "pages");
     if (cJSON_IsArray(pagesArr)) {
         const int n = cJSON_GetArraySize(pagesArr);
@@ -361,23 +399,29 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
             const cJSON *pObj = cJSON_GetArrayItem(pagesArr, i);
             if (!cJSON_IsObject(pObj)) continue;
             PageConfig page;
-            page.name = jsonStr(pObj, "name", "Page");
+            page.name = jsonSv(*st, pObj, "name", "Page");
             const int pr = jsonInt(pObj, "refresh_ms", 0);
             page.refreshMs = (pr > 0) ? std::max(100, pr) : 0;
-            page.tapAction = jsonStr(pObj, "tap_action");
+            page.tapAction = jsonSv(*st, pObj, "tap_action");
             page.fullscreen = jsonBool(pObj, "fullscreen", false);
-            page.rows = parseRows(cJSON_GetObjectItemCaseSensitive(pObj, "rows"), paramCache);
-            cfg.pages.push_back(std::move(page));
+            page.rows = parseRows(*st, cJSON_GetObjectItemCaseSensitive(pObj, "rows"));
+            st->pages.push_back(page);
         }
     } else {
         const cJSON *rowsArr = cJSON_GetObjectItemCaseSensitive(root, "rows");
         if (cJSON_IsArray(rowsArr)) {
             PageConfig page;
             page.name = "Main";
-            page.rows = parseRows(rowsArr, paramCache);
-            cfg.pages.push_back(std::move(page));
+            page.rows = parseRows(*st, rowsArr);
+            st->pages.push_back(page);
         }
     }
+    st->pages.shrink_to_fit();
+    st->paramCache.clear();
+    st->paramCache.shrink_to_fit();
+    st->stringIndex = {};
+    cfg.pages = Span<PageConfig>(st->pages.data(), st->pages.size());
+    cfg.storage = std::move(st);
 
     cJSON_Delete(root);
     out = std::move(cfg);
@@ -386,6 +430,15 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
 
 bool DashboardConfig::loadFromJson(const std::string &jsonText, DashboardConfig &out, std::string *error) {
     return loadFromJson(jsonText.data(), jsonText.size(), out, error);
+}
+
+bool DashboardConfig::loadGenerated(const GeneratedDashboard &gen, DashboardConfig &out, std::string *error) {
+    DashboardConfig cfg;
+    if (!loadFromJson(gen.settingsJson, gen.settingsLen, cfg, error)) return false;
+    cfg.pages = gen.pages;
+    cfg.storage.reset();
+    out = std::move(cfg);
+    return true;
 }
 
 bool DashboardConfig::loadFromFile(const std::string &path, DashboardConfig &out, std::string *error) {
@@ -404,7 +457,7 @@ std::vector<std::string> extractWatchedEntities(const DashboardConfig &config) {
     for (const auto &page : config.pages) {
         for (const auto &row : page.rows) {
             for (const auto &col : row.columns) {
-                auto addIf = [&](const std::string &s) {
+                auto addIf = [&](std::string s) {
                     if (!s.empty()) set.insert(s);
                 };
                 addIf(col.cardParams.getString("entity"));

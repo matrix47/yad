@@ -177,7 +177,7 @@ private:
 
 }  // namespace
 
-void run(Board &b, const char *dashboardJson, size_t dashboardLen) {
+void run(Board &b, const GeneratedDashboard &dashboard) {
     const char *TAG = b.tag;
     heap_caps_register_failed_alloc_callback(onAllocFailed);
     if (b.displayBeforeWifi && b.initDisplay) b.initDisplay();
@@ -192,11 +192,10 @@ void run(Board &b, const char *dashboardJson, size_t dashboardLen) {
 
     std::string hostname = b.defaultHostname ? b.defaultHostname : "";
     {
-        while (dashboardLen > 0 && dashboardJson[dashboardLen - 1] == '\0') --dashboardLen;
         DashboardConfig dashCfg;
         std::string cfgErr;
-        if (!DashboardConfig::loadFromJson(dashboardJson, dashboardLen, dashCfg, &cfgErr)) {
-            ESP_LOGE(TAG, "Failed to parse embedded dashboard.json: %s", cfgErr.c_str());
+        if (!DashboardConfig::loadGenerated(dashboard, dashCfg, &cfgErr)) {
+            ESP_LOGE(TAG, "Failed to load the dashboard config: %s", cfgErr.c_str());
         } else {
             if (!dashCfg.hostname.empty()) hostname = dashCfg.hostname;
             engine.setConfig(std::move(dashCfg));

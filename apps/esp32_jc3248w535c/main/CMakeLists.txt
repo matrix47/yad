@@ -1,10 +1,13 @@
+include(${CMAKE_CURRENT_LIST_DIR}/../../../cmake/yad_dashboard.cmake)
+# dashboard.json becomes C++ at build time; its pages stay in flash instead of the heap.
+yad_dashboard_source(DASHBOARD_SRC "${CMAKE_CURRENT_LIST_DIR}/dashboard.json")
+
 idf_component_register(
     SRCS
         "app_main.cpp"
+        "${DASHBOARD_SRC}"
     INCLUDE_DIRS
         "."
-    EMBED_TXTFILES
-        "dashboard.json"
     REQUIRES
         yad
         nvs_flash

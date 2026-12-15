@@ -41,7 +41,7 @@ static constexpr uint64_t kExporterStaleAfterMs = 15000;
 static constexpr uint64_t kExporterRetryMinMs = 500;
 static constexpr uint64_t kExporterRetryMaxMs = 30000;
 
-static std::string trimLower(std::string s);
+static std::string trimLower(std::string_view sv);
 
 YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat format, int stripHeight)
     : platform_(platform), view_(width, height, format, stripHeight) {
@@ -105,7 +105,7 @@ bool YadEngine::handleTap(int x, int y) {
     if (runTapAction(view_.hitTestTapAction(x, y))) return true;
     if (config_.pages.empty()) return false;
     const int idx = std::clamp(view_.currentPage(), 0, static_cast<int>(config_.pages.size()) - 1);
-    return runTapAction(config_.pages[idx].tapAction);
+    return runTapAction(std::string(config_.pages[idx].tapAction));
 }
 
 bool YadEngine::runTapAction(const std::string &action) {
@@ -189,7 +189,8 @@ void YadEngine::setConfig(DashboardConfig config) {
     hasLocalSample_ = false;
 }
 
-static std::string trimLower(std::string s) {
+static std::string trimLower(std::string_view sv) {
+    std::string s(sv);
     size_t a = 0;
     while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
     size_t b = s.size();

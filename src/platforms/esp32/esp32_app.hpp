@@ -1,6 +1,6 @@
 #pragma once
 
-// Shared ESP32 app runner: embedded dashboard.json, engine, Wi-Fi, 1 Hz wall-clock-aligned
+// Shared ESP32 app runner: build-time generated dashboard config, engine, Wi-Fi, 1 Hz wall-clock-aligned
 // render loop, input -> page navigation, and diagnostics logging. Boards supply only their
 // hardware: display bring-up, frame flushing, and touch/button reading.
 
@@ -45,7 +45,7 @@ struct Board {
 void pumpStep(YadEngine &engine);
 
 // Never returns.
-[[noreturn]] void run(Board &board, const char *dashboardJson, size_t dashboardLen);
+[[noreturn]] void run(Board &board, const GeneratedDashboard &dashboard);
 
 }  // namespace esp32app
 }  // namespace yad

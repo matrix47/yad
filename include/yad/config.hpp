@@ -2,6 +2,8 @@
 
 #include "yad/types.hpp"
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -10,15 +12,38 @@
 
 namespace yad {
 
+// Read-only view of a contiguous array. The page tree below is made of these, so it can sit in
+// flash (a config generated at build time by tools/cfggen) or in an arena owned by the
+// DashboardConfig (a config parsed at run time).
+template <typename T>
+class Span {
+public:
+    constexpr Span() = default;
+    constexpr Span(const T *data, size_t size) : data_(data), size_(size) {}
+    template <size_t N>
+    constexpr Span(const T (&arr)[N]) : data_(arr), size_(N) {}
+
+    constexpr const T *begin() const { return data_; }
+    constexpr const T *end() const { return data_ + size_; }
+    constexpr const T *data() const { return data_; }
+    constexpr size_t size() const { return size_; }
+    constexpr bool empty() const { return size_ == 0; }
+    constexpr const T &operator[](size_t i) const { return data_[i]; }
+
+private:
+    const T *data_ = nullptr;
+    size_t size_ = 0;
+};
+
 struct ParamValue {
     enum class Type { Null, Bool, Double, String };
     Type type = Type::Null;
     bool bVal = false;
     double dVal = 0.0;
-    std::string sVal;
+    std::string_view sVal;
 
     std::string asString(const std::string &fallback = {}) const {
-        if (type == Type::String) return sVal;
+        if (type == Type::String) return std::string(sVal);
         if (type == Type::Bool) return bVal ? "true" : "false";
         if (type == Type::Double) {
             char buf[48];
@@ -32,9 +57,10 @@ struct ParamValue {
         if (type == Type::Double) return dVal;
         if (type == Type::Bool) return bVal ? 1.0 : 0.0;
         if (type == Type::String && !sVal.empty()) {
+            const std::string s(sVal);
             char *end = nullptr;
-            double v = std::strtod(sVal.c_str(), &end);
-            if (end && end != sVal.c_str()) return v;
+            double v = std::strtod(s.c_str(), &end);
+            if (end && end != s.c_str()) return v;
         }
         return fallback;
     }
@@ -42,7 +68,7 @@ struct ParamValue {
     int asInt(int fallback = 0) const {
         if (type == Type::Double) return static_cast<int>(dVal >= 0 ? dVal + 0.5 : dVal - 0.5);
         if (type == Type::Bool) return bVal ? 1 : 0;
-        if (type == Type::String && !sVal.empty()) return std::atoi(sVal.c_str());
+        if (type == Type::String && !sVal.empty()) return std::atoi(std::string(sVal).c_str());
         return fallback;
     }
 
@@ -57,30 +83,21 @@ struct ParamValue {
     }
 };
 
-// Card parameters. Copies share one immutable entry list (copy-on-write), so identical
-// card_params repeated across pages (a header/footer row on every page) cost memory once;
-// that matters on boards without PSRAM.
+struct ParamEntry {
+    std::string_view key;
+    ParamValue value;
+};
+
+// Card parameters: a read-only view of key/value entries. Identical card_params repeated
+// across pages (a header/footer row on every page) share one entry array.
 class ParamMap {
 public:
-    using Entries = std::vector<std::pair<std::string, ParamValue>>;
-
-    void reserve(size_t n) { mut().reserve(n); }
-    void shrinkToFit() { if (entries_ && entries_.use_count() == 1) entries_->shrink_to_fit(); }
+    constexpr ParamMap() = default;
+    constexpr explicit ParamMap(Span<ParamEntry> entries) : entries_(entries) {}
 
     bool contains(std::string_view key) const { return find(key) != nullptr; }
-    size_t size() const { return entries_ ? entries_->size() : 0; }
-    const Entries *entries() const { return entries_.get(); }
-
-    void set(const std::string &key, ParamValue v) {
-        Entries &e = mut();
-        for (auto &kv : e) {
-            if (kv.first == key) {
-                kv.second = std::move(v);
-                return;
-            }
-        }
-        e.emplace_back(key, std::move(v));
-    }
+    size_t size() const { return entries_.size(); }
+    Span<ParamEntry> entries() const { return entries_; }
 
     std::string getString(std::string_view key, const std::string &fallback = {}) const {
         const ParamValue *v = find(key);
@@ -99,21 +116,15 @@ public:
         return v ? v->asBool(fallback) : fallback;
     }
 
-private:
-    Entries &mut() {
-        if (!entries_) entries_ = std::make_shared<Entries>();
-        else if (entries_.use_count() > 1) entries_ = std::make_shared<Entries>(*entries_);
-        return *entries_;
-    }
     const ParamValue *find(std::string_view key) const {
-        if (!entries_) return nullptr;
-        for (const auto &kv : *entries_) {
-            if (kv.first == key) return &kv.second;
+        for (const auto &e : entries_) {
+            if (e.key == key) return &e.value;
         }
         return nullptr;
     }
 
-    std::shared_ptr<Entries> entries_;
+private:
+    Span<ParamEntry> entries_;
 };
 
 struct ThemeConfig {
@@ -150,31 +161,34 @@ struct NodeExporterTarget {
     double loadBaseline = 0.0;  // subtracted from load: idle hosts whose kernel threads always count as load
 };
 
+// ColumnConfig, RowConfig and PageConfig are emitted field by field (in declaration order)
+// by tools/cfggen: a new field must be added there too, or generated configs leave it at its
+// default. The cfggen_* ctests compare generated against parsed configs.
 struct ColumnConfig {
     SizeSpec width{SizeSpec::Mode::Stretch, 1.0};
     SizeSpec cardWidth{SizeSpec::Mode::Stretch, 0.0};
     SizeSpec cardHeight{SizeSpec::Mode::Stretch, 0.0};
     uint8_t alignment = AlignCenter;
     bool hasAlignment = false;
-    std::string ninePatch;
+    std::string_view ninePatch;
     Margins padding;
-    Color background = Color::invalid();
-    std::string cardType;
+    Color background = Color{0, 0, 0, 255, false};  // invalid = none
+    std::string_view cardType;
     ParamMap cardParams;
 };
 
 struct RowConfig {
     SizeSpec height{SizeSpec::Mode::Stretch, 1.0};
     int gap = 4;
-    std::vector<ColumnConfig> columns;
+    Span<ColumnConfig> columns;
 };
 
 struct PageConfig {
-    std::string name = "Main";
+    std::string_view name = "Main";
     int refreshMs = 0;  // 0 = inherit DashboardConfig::refreshMs
-    std::string tapAction;    // "", "home", "next" or "prev": what a tap outside a page switcher does
+    std::string_view tapAction;    // "", "home", "next" or "prev": what a tap outside a page switcher does
     bool fullscreen = false;  // ignore theme outer_margin / row_gap on this page
-    std::vector<RowConfig> rows;
+    Span<RowConfig> rows;
 };
 
 // Immich photo source for "photo" cards: a random asset every intervalMs, shown fitted with bars.
@@ -191,6 +205,8 @@ struct ImmichConfig {
     bool tlsVerify = true;
 };
 
+struct GeneratedDashboard;
+
 struct DashboardConfig {
     std::string pluginId = "yad";
     std::string pluginName = "YAD";
@@ -200,12 +216,28 @@ struct DashboardConfig {
     HomeAssistantConfig homeAssistant;
     ImmichConfig immich;
     std::vector<NodeExporterTarget> nodeExporters;
-    std::vector<PageConfig> pages;
+    // The page tree: read-only, in flash for a generated config, else in `storage`.
+    Span<PageConfig> pages;
+    // Owns the page tree of a config parsed at run time; copies share it. Empty for a
+    // generated config.
+    std::shared_ptr<const void> storage;
 
     static bool loadFromJson(const char *jsonData, size_t jsonLen, DashboardConfig &out, std::string *error = nullptr);
     static bool loadFromJson(const std::string &jsonText, DashboardConfig &out, std::string *error = nullptr);
     static bool loadFromFile(const std::string &path, DashboardConfig &out, std::string *error = nullptr);
+    // A config generated at build time (tools/cfggen): the page tree stays in flash.
+    static bool loadGenerated(const GeneratedDashboard &gen, DashboardConfig &out,
+                              std::string *error = nullptr);
 };
+
+// What tools/cfggen emits: the top-level settings as JSON (parsed at boot; small), and the
+// page tree as constant data.
+struct GeneratedDashboard {
+    const char *settingsJson;
+    size_t settingsLen;
+    Span<PageConfig> pages;
+};
+
 
 SizeSpec parseSizeSpecString(const std::string &s, const SizeSpec &fallback = {});
 uint8_t parseAlignment(const std::string &text);

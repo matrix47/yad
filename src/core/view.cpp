@@ -12,7 +12,8 @@ namespace yad {
 
 namespace {
 
-static std::string toLower(std::string s) {
+static std::string toLower(std::string_view sv) {
+    std::string s(sv);
     for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
@@ -441,7 +442,7 @@ void DashboardView::rebuildPage() {
             st->cellRect = {curX, curY, cellW, rowH};
             st->background = col.background;
 
-            std::string npName = col.ninePatch.empty() ? cfg.theme.defaultNinePatch : col.ninePatch;
+            std::string npName = col.ninePatch.empty() ? cfg.theme.defaultNinePatch : std::string(col.ninePatch);
             if (!npName.empty() && toLower(npName) != "none") {
                 st->ninePatch = findNinePatchAsset(npName);
             }
@@ -1291,7 +1292,7 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
             }
 
             case CardState::Kind::Placeholder: {
-                const std::string label = p.getString("label", st.col->cardType);
+                const std::string label = p.getString("label", std::string(st.col->cardType));
                 const std::string iconName = p.getString("icon");
                 const int fontSize = p.getInt("font_size", theme.fontSize);
                 const bool bold = p.getBool("bold", true);
@@ -1357,7 +1358,7 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                         fb_.fillRect({tr.x + 4, tr.bottom() - barH, std::max(1, tr.w - 8), barH}, theme.accent);
                     }
 
-                    std::string label = cfg.pages[i].name;
+                    std::string label(cfg.pages[i].name);
                     if (label.empty()) label = std::to_string(i + 1);
                     if (showIndex) label = std::to_string(i + 1) + " " + label;
 

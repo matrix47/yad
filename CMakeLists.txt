@@ -49,6 +49,7 @@ option(YAD_ENABLE_PIPEWIRE "Enable optional libpipewire-0.3 profiler monitor for
 option(YAD_BUILD_KDE_APPLET "Build the Plasma 6 dashboard applet (needs Qt6 Quick, libplasma, KF6CoreAddons)" OFF)
 option(YAD_BUILD_G19_PLUGIN "Build the Logitech G19 plugin for g19daemon (needs the g19daemon plugin SDK)" OFF)
 option(YAD_BUILD_XFCE_PLUGIN "Build the Xfce 4 panel plugin (needs libxfce4panel-2.0, libxfce4util, GTK 3)" OFF)
+option(YAD_BUILD_TESTS "Build cfggen and check its output against the runtime JSON parser (ctest)" ON)
 set(YAD_REGEN_ASSETS "AUTO" CACHE STRING "Regenerate C++ asset tables via tools/gen_assets.py (AUTO, ON, OFF)")
 
 find_package(PkgConfig REQUIRED)
@@ -219,4 +220,28 @@ endif()
 # 7. Xfce 4 panel plugin (GTK 3 consumer)
 if(YAD_BUILD_XFCE_PLUGIN AND YAD_BUILD_POSIX)
     add_subdirectory(apps/xfce_plugin)
+endif()
+
+# 8. cfggen (dashboard.json -> C++ for the ESP32 apps) and a check that its output matches the
+#    runtime parser for every committed config.
+if(YAD_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tools/cfggen)
+    file(GLOB YAD_TEST_CONFIGS
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/configs/*.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/apps/*/main/dashboard.example.json")
+    foreach(cfg IN LISTS YAD_TEST_CONFIGS)
+        file(RELATIVE_PATH rel "${CMAKE_CURRENT_SOURCE_DIR}" "${cfg}")
+        string(MAKE_C_IDENTIFIER "${rel}" id)
+        set(gen "${CMAKE_CURRENT_BINARY_DIR}/cfggen_tests/${id}.cpp")
+        add_custom_command(
+            OUTPUT "${gen}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/cfggen_tests"
+            COMMAND cfggen "${cfg}" "${gen}" kGeneratedDashboard
+            DEPENDS cfggen "${cfg}"
+            VERBATIM)
+        add_executable(cfggen_rt_${id} tests/cfggen_roundtrip.cpp "${gen}")
+        target_link_libraries(cfggen_rt_${id} PRIVATE yad)
+        add_test(NAME cfggen_${id} COMMAND cfggen_rt_${id} "${cfg}")
+    endforeach()
 endif()

@@ -31,7 +31,7 @@ std::string trimWs(std::string s) {
 bool pageHasPhotoCard(const PageConfig &page) {
     for (const auto &row : page.rows) {
         for (const auto &col : row.columns) {
-            std::string t = col.cardType;
+            std::string t(col.cardType);
             std::transform(t.begin(), t.end(), t.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (t == "photo" || t == "immich_photo") return true;
         }

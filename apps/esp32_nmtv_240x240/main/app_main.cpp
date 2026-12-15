@@ -31,8 +31,10 @@
 #define CONFIG_YAD_HOSTNAME "esp3"
 #endif
 
-extern const uint8_t dashboard_json_start[] asm("_binary_dashboard_json_start");
-extern const uint8_t dashboard_json_end[] asm("_binary_dashboard_json_end");
+// Generated from dashboard.json at build time (cmake/yad_dashboard.cmake); its pages stay in flash.
+namespace yad {
+extern const GeneratedDashboard kGeneratedDashboard;
+}
 
 namespace {
 
@@ -285,6 +287,5 @@ extern "C" void app_main(void) {
     };
     b.flushFrame = [](yad::YadEngine &engine) { flushFrame(s_panel, engine); };
 
-    yad::esp32app::run(b, reinterpret_cast<const char *>(dashboard_json_start),
-                       static_cast<size_t>(dashboard_json_end - dashboard_json_start));
+    yad::esp32app::run(b, yad::kGeneratedDashboard);
 }
