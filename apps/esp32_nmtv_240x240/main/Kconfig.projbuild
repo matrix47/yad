@@ -37,13 +37,6 @@ menu "YAD NM-TV 1.54\" 240x240 Configuration"
         help
             Optional Home Assistant long-lived access token (exposed to yad as HA_TOKEN).
 
-    config YAD_IMMICH_API_KEY
-        string "Immich API Key"
-        default ""
-        help
-            Optional Immich API key for "photo" cards (exposed to yad as IMMICH_API_KEY, the
-            default immich.api_key_env), so it can stay out of dashboard.json.
-
     config YAD_NTP_SERVER
         string "NTP Server"
         default "pool.ntp.org"

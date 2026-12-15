@@ -209,9 +209,9 @@ static bool initTouchButton() {
     return true;
 }
 
-static void flushFrame(esp_lcd_panel_handle_t panel, yad::YadEngine &engine) {
+static void flushFrame(esp_lcd_panel_handle_t panel, yad::IScreen &screen) {
     for (int y0 = 0; y0 < kPanelH; y0 += kStripLines) {
-        const yad::Framebuffer &strip = engine.renderStrip(y0, kStripLines);
+        const yad::Framebuffer &strip = screen.renderStrip(y0, kStripLines);
         const int rows = strip.stripHeight();
         const int pixels = kPanelW * rows;
         const uint16_t *src = strip.data565();
@@ -222,7 +222,7 @@ static void flushFrame(esp_lcd_panel_handle_t panel, yad::YadEngine &engine) {
         }
         ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, y0, kPanelW, y0 + rows, dmaBuf));
         // Keep sockets serviced mid-frame (same as esp1/esp2) so responses never wait out a render.
-        if ((y0 / kStripLines) % 4 == 3) yad::esp32app::pumpStep(engine);
+        if ((y0 / kStripLines) % 4 == 3) yad::esp32app::pumpStep();
     }
 }
 
@@ -239,7 +239,6 @@ extern "C" void app_main(void) {
     b.engineStripLines = kStripLines;
     b.defaultHostname = CONFIG_YAD_HOSTNAME;
     b.haToken = CONFIG_YAD_HA_TOKEN;
-    b.immichApiKey = CONFIG_YAD_IMMICH_API_KEY;
     b.wifi.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
                        {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};
     b.wifi.ntpServer = CONFIG_YAD_NTP_SERVER;
@@ -286,7 +285,7 @@ extern "C" void app_main(void) {
         }
         return yad::esp32app::Nav::None;
     };
-    b.flushFrame = [](yad::YadEngine &engine) { flushFrame(s_panel, engine); };
+    b.flushFrame = [](yad::IScreen &screen) { flushFrame(s_panel, screen); };
 
     yad::esp32app::run(b, yad::kGeneratedDashboard);
 }

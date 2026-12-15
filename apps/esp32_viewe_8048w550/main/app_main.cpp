@@ -1,4 +1,5 @@
 #include "yad/engine.hpp"
+#include "yad_immich/photo_frame.hpp"
 #include "esp32_platform.hpp"
 
 #include "driver/gpio.h"
@@ -203,29 +204,29 @@ static esp_lcd_touch_handle_t initTouchPanel() {
     return tp;
 }
 
-// Render & flush an already-prepared frame in SRAM strips, pumping engine.step() periodically
+// Render & flush an already-prepared frame in SRAM strips, pumping the network (pumpStep) periodically
 // on the same single thread so TCP sockets never stall mid-frame. A full 800x480 frame takes
 // ~210 ms; without pumping, every scrape that lands during a render waits for it to finish
 // (and its bytes pile up against the 8.6 KB TCP window). Pumping every ~40 rows caps that at ~20 ms.
 constexpr int kPumpEveryRows = 40;
 
 static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
-                               yad::YadEngine &engine,
+                               yad::IScreen &screen,
                                uint16_t *scratchBuf) {
-    const int stepH = std::max(1, engine.stripHeight());
+    const int stepH = std::max(1, screen.stripHeight());
     int rowsSincePump = 0;
     auto pump = [&](int rows) {
         rowsSincePump += rows;
         if (rowsSincePump >= kPumpEveryRows) {
             rowsSincePump = 0;
-            yad::esp32app::pumpStep(engine);
+            yad::esp32app::pumpStep();
         }
     };
 
 #if CONFIG_YAD_ORIENTATION_PORTRAIT
-    if (stepH >= engine.height()) {
-        const yad::Framebuffer &fb = engine.renderStrip(0, engine.height());
-        yad::esp32app::pumpStep(engine);
+    if (stepH >= screen.height()) {
+        const yad::Framebuffer &fb = screen.renderStrip(0, screen.height());
+        yad::esp32app::pumpStep();
         const uint16_t *src = fb.data565();
         if (!src) return;
         const int fbW = fb.width();
@@ -245,8 +246,8 @@ static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
         }
         return;
     }
-    for (int ry = 0; ry < engine.height(); ++ry) {
-        const uint16_t *row = engine.renderLine565(ry);
+    for (int ry = 0; ry < screen.height(); ++ry) {
+        const uint16_t *row = screen.renderLine565(ry);
 #if CONFIG_YAD_FLIP_180
         const int px = ry;
         for (int py = 0; py < kPanelH; ++py) {
@@ -261,7 +262,7 @@ static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
     }
 #elif CONFIG_YAD_FLIP_180
     for (int y0 = 0; y0 < kPanelH; y0 += stepH) {
-        const yad::Framebuffer &strip = engine.renderStrip(y0, stepH);
+        const yad::Framebuffer &strip = screen.renderStrip(y0, stepH);
         const int rows = strip.stripHeight();
         for (int sy = 0; sy < rows; ++sy) {
             const uint16_t *srcRow = strip.data565() + static_cast<size_t>(sy) * kPanelW;
@@ -276,7 +277,7 @@ static void flushPreparedFrame(esp_lcd_panel_handle_t panel,
 #else
     (void)scratchBuf;
     for (int y0 = 0; y0 < kPanelH; y0 += stepH) {
-        const yad::Framebuffer &strip = engine.renderStrip(y0, stepH);
+        const yad::Framebuffer &strip = screen.renderStrip(y0, stepH);
         ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(
             panel, 0, strip.stripY(), kPanelW, strip.stripY() + strip.stripHeight(), strip.data565()));
         pump(strip.stripHeight());
@@ -306,7 +307,13 @@ extern "C" void app_main(void) {
     b.engineStripLines = CONFIG_YAD_STRIP_LINES;
     b.defaultHostname = CONFIG_YAD_HOSTNAME;
     b.haToken = CONFIG_YAD_HA_TOKEN;
-    b.immichApiKey = CONFIG_YAD_IMMICH_API_KEY;
+    // The Immich photo frame (extras/immich): a page switcher "links" tab "photos=app:photos"
+    // switches to it, a tap on the photo switches back.
+    b.env.emplace_back("IMMICH_API_KEY", CONFIG_YAD_IMMICH_API_KEY);
+    b.apps.push_back({"photos", [](const yad::esp32app::ScreenAppContext &c) {
+                          return yad::immich::createPhotoFrame(c.platform, c.width, c.height, c.stripLines,
+                                                               c.settingsJson);
+                      }});
     b.wifi.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
                        {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};
     b.wifi.ntpServer = CONFIG_YAD_NTP_SERVER;
@@ -346,7 +353,7 @@ extern "C" void app_main(void) {
 #endif
         return true;
     };
-    b.flushFrame = [](yad::YadEngine &engine) { flushPreparedFrame(s_panel, engine, s_lineBuf); };
+    b.flushFrame = [](yad::IScreen &screen) { flushPreparedFrame(s_panel, screen, s_lineBuf); };
 
     yad::esp32app::run(b, yad::kGeneratedDashboard);
 }

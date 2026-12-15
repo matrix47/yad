@@ -4,6 +4,7 @@
 #include "yad/net_proto.hpp"
 #include "yad/platform.hpp"
 #include "yad/providers.hpp"
+#include "yad/screen.hpp"
 #include "yad/view.hpp"
 #include <memory>
 #include <string>
@@ -11,7 +12,7 @@
 
 namespace yad {
 
-class YadEngine {
+class YadEngine : public IScreen {
 public:
     // stripHeight == 0 allocates the full width*height framebuffer (default).
     // stripHeight > 0 allocates only width*min(height, stripHeight) rows in RAM for
@@ -21,7 +22,7 @@ public:
               int height = 240,
               PixelFormat format = PixelFormat::RGB32,
               int stripHeight = 0);
-    ~YadEngine();
+    ~YadEngine() override;
 
     bool loadConfigFromJson(const char *jsonData, size_t jsonLen, std::string *error = nullptr);
     bool loadConfigFromJson(const std::string &jsonText, std::string *error = nullptr);
@@ -31,15 +32,22 @@ public:
 
     void resize(int width, int height);
     void setStripHeight(int stripHeight);
-    int stripHeight() const { return view_.stripHeight(); }
+    int stripHeight() const override { return view_.stripHeight(); }
     void setPixelFormat(PixelFormat format);
     void nextPage();
     void prevPage();
     void setPage(int idx);
     bool hasPageSwitcher() const;
     bool handleTap(int x, int y);
-    // "home", "next", "prev" or "page:<name|index>"; false when it does nothing.
+    // "home", "next", "prev", "page:<name|index>" or "app:<name>"; false when it does nothing.
     bool runTapAction(const std::string &action);
+    // The app an "app:<name>" tap action asked for ("" = none), and clears the request. The device
+    // decides what that app is (see IScreenApp); yad itself only passes the name on.
+    std::string takeAppRequest();
+    // While suspended (another app is on screen) the engine keeps its data and the Home Assistant
+    // link, frees the view's page state and framebuffer, and polls no node_exporter.
+    void setSuspended(bool suspended);
+    bool suspended() const { return suspended_; }
     int pageCount() const { return view_.pageCount(); }
     int currentPage() const { return view_.currentPage(); }
 
@@ -68,19 +76,19 @@ public:
     // Low-RAM scanline / strip rendering API:
     // 1. Call beginFrame(nowMs, nowWallSec, sampleSensors) once per frame.
     // 2. Loop y in [0, height()) calling renderLine565(y)/renderLine32(y) or renderStrip(y, lines).
-    void beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSensors = true);
+    void beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSensors = true) override;
     void beginFrame(bool sampleSensors = true, std::time_t nowWallSec = 0) {
         beginFrame(platform_.nowMs(), nowWallSec != 0 ? nowWallSec : platform_.nowWallSec(), sampleSensors);
     }
-    const Framebuffer &renderStrip(int y, int lineCount = 1);
+    const Framebuffer &renderStrip(int y, int lineCount = 1) override;
     const uint16_t *renderLine565(int y) { return renderStrip(y, 1).data565(); }
     const uint32_t *renderLine32(int y) { return renderStrip(y, 1).data32(); }
 
     const Framebuffer &framebuffer() const { return view_.framebuffer(); }
     const uint32_t *pixels32() const { return view_.pixels32(); }
     const uint16_t *pixels565() const { return view_.pixels565(); }
-    int width() const { return view_.width(); }
-    int height() const { return view_.height(); }
+    int width() const override { return view_.width(); }
+    int height() const override { return view_.height(); }
 
     bool haConnected() const { return haProto_.isConnected(); }
     const std::string &haError() const { return haStatus_; }
@@ -111,19 +119,6 @@ public:
         std::string lastSlowPoll;     // phase breakdown of the most recent slow poll
     };
     std::vector<ExporterDiag> exporterDiagnostics() const;
-
-    struct PhotoDiag {
-        bool enabled = false;
-        bool activeOnPage = false;
-        uint64_t okCount = 0;
-        uint64_t failCount = 0;
-        size_t lastBytes = 0;
-        uint32_t lastFetchMs = 0;   // search + download
-        uint32_t lastDecodeMs = 0;
-        int srcW = 0, srcH = 0, outW = 0, outH = 0;
-        std::string lastError;
-    };
-    PhotoDiag photoDiagnostics() const;
 
 private:
     struct ExporterJob {
@@ -181,41 +176,6 @@ private:
         bool hasWarmedDelta = false;
     };
 
-    struct PhotoJob {
-        enum class Phase { Idle, Search, Fetch };
-        Phase phase = Phase::Idle;
-        bool enabled = false;
-        bool activeOnPage = false;
-        ParsedUrl base;
-        std::string apiKeyHeader;
-        std::unique_ptr<ITcpTlsStream> stream;
-        HttpResponseParser http;
-        ParsedUrl reqUrl;
-        std::string tx;
-        std::string body;
-        bool bodyOverflow = false;
-        bool bodyNoMem = false;               // heap had no block for the next body growth
-        uint64_t startMs = 0;
-        uint64_t deadlineMs = 0;
-        uint64_t nextAttemptMs = 0;
-        uint64_t shownAtMs = 0;
-        Image565 shown;
-        Image565 pending;
-        bool hasPending = false;
-        bool decodeQueued = false;            // downloaded JPEG in `body`, decoded at the next frame start
-        std::vector<std::string> candidates;  // asset ids from the last random search, already filtered
-        int consecutiveFails = 0;
-        PhotoDiag diag;
-    };
-
-    void setupPhoto();
-    void updatePhotoUsageForCurrentPage(uint64_t nowMs);
-    void stepPhoto(uint64_t nowMs);
-    void startPhotoRequest(uint64_t nowMs, bool search, const std::string &assetId = {});
-    void photoFailed(uint64_t nowMs, const std::string &err);
-    void onPhotoResponse(uint64_t nowMs);
-    void decodeQueuedPhoto();
-    void beginPhotoFrame(uint64_t nowMs);
     void setupExporters();
     void updateExporterUsageForCurrentPage(uint64_t nowMs);
     void setupHa();
@@ -250,7 +210,8 @@ private:
     uint64_t haNextPingMs_ = 0;
     uint32_t haReconnectDelayMs_ = 2000;
 
-    PhotoJob photo_;
+    bool suspended_ = false;
+    std::string appRequest_;
 
     uint64_t localSeq_ = 0;
     uint64_t pageFrameSeq_ = 0;

@@ -21,7 +21,7 @@
 namespace {
 
 constexpr int kMinEngineWidth = 16;
-constexpr guint kBusyStepMs = 20;  // while an HTTP fetch / photo download is in flight
+constexpr guint kBusyStepMs = 20;  // while an HTTP fetch is in flight
 constexpr guint kIdleStepMs = 50;  // otherwise (HA WebSocket, render deadline)
 constexpr guint kReloadDebounceMs = 250;
 

@@ -20,8 +20,16 @@
 namespace yad {
 namespace esp32app {
 
-void pumpStep(YadEngine &engine) {
-    if (esp32wifi::hasIp()) engine.step();
+namespace {
+Esp32Platform *s_platform = nullptr;
+YadEngine *s_engine = nullptr;
+IScreenApp *s_app = nullptr;  // the app on screen, if any
+}  // namespace
+
+void pumpStep() {
+    if (!esp32wifi::hasIp()) return;
+    if (s_engine) s_engine->step();
+    if (s_app && s_platform) s_app->step(s_platform->nowMs());
 }
 
 namespace {
@@ -135,21 +143,13 @@ public:
         ESP_LOGI(tag_, "[wifi] ssid=%s rssi=%d ch=%d bssid=%02x:%02x:%02x:%02x:%02x:%02x",
                  esp32wifi::currentSsid(), haveAp ? static_cast<int>(apInfo.rssi) : 0, haveAp ? apInfo.primary : 0,
                  apInfo.bssid[0], apInfo.bssid[1], apInfo.bssid[2], apInfo.bssid[3], apInfo.bssid[4], apInfo.bssid[5]);
-        // stack_free: lowest free main-task stack seen so far (bytes); deep scrape/inflate/photo paths
+        // stack_free: lowest free main-task stack seen so far (bytes); deep scrape/inflate paths
         // run from engine.step(), also mid-frame, so keep an eye on it.
         ESP_LOGI(tag_, "[diag p%d] render=%llu ms ha=%d sram=%u/%u stack_free=%u |%s", engine_.currentPage() + 1,
                  static_cast<unsigned long long>(renderMs), engine_.haConnected() ? 1 : 0,
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), summary.c_str());
-        if (const auto pd = engine_.photoDiagnostics(); pd.enabled && pd.activeOnPage) {
-            ESP_LOGI(tag_, "[photo] ok=%llu fail=%llu %dx%d->%dx%d %uB fetch=%u decode=%u ms psram_free=%u%s%s",
-                     static_cast<unsigned long long>(pd.okCount), static_cast<unsigned long long>(pd.failCount),
-                     pd.srcW, pd.srcH, pd.outW, pd.outH, static_cast<unsigned>(pd.lastBytes),
-                     static_cast<unsigned>(pd.lastFetchMs), static_cast<unsigned>(pd.lastDecodeMs),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
-                     pd.lastError.empty() ? "" : " err=", pd.lastError.c_str());
-        }
         // Where the scrape time goes: conn (0 = keep-alive), ttfb = request->first byte,
         // srv = slowest collector on the host itself. ttfb >> srv => network/ESP, not the host.
         for (const auto &d : diags) {
@@ -177,19 +177,32 @@ private:
 
 }  // namespace
 
+// Internal SRAM and PSRAM at an app switch: what the switch freed or took.
+static void logHeap(const char *tag, const char *what) {
+    ESP_LOGI(tag, "[app] %s: internal free=%u largest=%u | psram free=%u largest=%u", what,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+}
+
 void run(Board &b, const GeneratedDashboard &dashboard) {
     const char *TAG = b.tag;
     heap_caps_register_failed_alloc_callback(onAllocFailed);
     if (b.displayBeforeWifi && b.initDisplay) b.initDisplay();
 
     static Esp32Platform platform;
+    s_platform = &platform;
     if (b.haToken && std::strlen(b.haToken) > 0) platform.setToken(b.haToken);
-    if (b.immichApiKey && std::strlen(b.immichApiKey) > 0) platform.setImmichApiKey(b.immichApiKey);
+    for (const auto &kv : b.env) {
+        if (!kv.second.empty()) platform.setEnv(kv.first, kv.second);
+    }
 
     // Heap-allocated once: the engine is large and app_main's stack is small.
     static YadEngine *enginePtr =
         new YadEngine(platform, b.renderW, b.renderH, PixelFormat::RGB565, b.engineStripLines);
     YadEngine &engine = *enginePtr;
+    s_engine = enginePtr;
 
     std::string hostname = b.defaultHostname ? b.defaultHostname : "";
     {
@@ -215,6 +228,43 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
 
     Diagnostics diag(TAG, engine);
 
+    // The full-screen app on screen instead of the dashboard, if any.
+    std::unique_ptr<IScreenApp> app;
+    std::string appName;
+    uint64_t lastAppDiagMs = 0;
+    const auto enterApp = [&](const std::string &name) {
+        const ScreenAppFactory *factory = nullptr;
+        for (const auto &f : b.apps) {
+            if (f.name == name) factory = &f;
+        }
+        if (!factory || !factory->create) {
+            ESP_LOGW(TAG, "[app] no app \"%s\" on this device", name.c_str());
+            return;
+        }
+        logHeap(TAG, "dashboard");
+        engine.setSuspended(true);  // free the dashboard's page state before the app allocates
+        const ScreenAppContext ctx{platform, b.renderW, b.renderH, b.engineStripLines,
+                                   std::string_view(dashboard.settingsJson, dashboard.settingsLen)};
+        app = factory->create(ctx);
+        if (!app) {
+            ESP_LOGE(TAG, "[app] %s failed to start", name.c_str());
+            engine.setSuspended(false);
+            return;
+        }
+        appName = name;
+        s_app = app.get();
+        lastAppDiagMs = 0;
+        logHeap(TAG, ("started " + name).c_str());
+    };
+    const auto leaveApp = [&]() {
+        s_app = nullptr;
+        app.reset();
+        engine.setSuspended(false);
+        diag.onPageChanged(engine.currentPage());
+        logHeap(TAG, ("left " + appName).c_str());
+        appName.clear();
+    };
+
     // Hard 1 Hz render metronome; wall-clock ticks +1 s on every scheduled render and resyncs
     // automatically when SNTP jumps.
     constexpr uint64_t kRenderPeriodMs = 1000;
@@ -227,7 +277,10 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
 
     while (true) {
         const uint64_t nowMs = platform.nowMs();
-        if (esp32wifi::hasIp()) engine.step(nowMs);
+        if (esp32wifi::hasIp()) {
+            engine.step(nowMs);
+            if (app) app->step(nowMs);
+        }
 
         bool forceRender = false;
 
@@ -240,8 +293,12 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
                 if (pressed && (nowMs - lastTouchMs) >= 260) {
                     lastTouchMs = nowMs;
                     ESP_LOGI(TAG, "Touch tap at (%d, %d)", x, y);
-                    if (engine.handleTap(x, y)) {
+                    if (app) {
+                        if (app->onTap(x, y)) leaveApp();
                         forceRender = true;
+                    } else if (engine.handleTap(x, y)) {
+                        forceRender = true;
+                        if (const std::string req = engine.takeAppRequest(); !req.empty()) enterApp(req);
                     } else if (!engine.hasPageSwitcher() && engine.pageCount() > 1) {
                         if (x < b.renderW / 2) engine.prevPage();
                         else engine.nextPage();
@@ -255,12 +312,15 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
         }
         if (hasInput && b.pollButton) {
             const Nav nav = b.pollButton(nowMs);
-            if (nav == Nav::Next) engine.nextPage();
-            if (nav == Nav::Prev) engine.prevPage();
-            if (nav != Nav::None) forceRender = true;
+            if (nav != Nav::None) {
+                if (app) leaveApp();  // any button gesture leaves an app
+                else if (nav == Nav::Next) engine.nextPage();
+                else engine.prevPage();
+                forceRender = true;
+            }
         }
 
-        if (engine.currentPage() != lastPage) {
+        if (!app && engine.currentPage() != lastPage) {
             lastPage = engine.currentPage();
             diag.onPageChanged(lastPage);
         }
@@ -281,13 +341,28 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
                 renderWallSec = platform.nowWallSec();
             }
 
-            engine.beginFrame(frameNowMs, renderWallSec, scheduledTick);
-            b.flushFrame(engine);
+            IScreen &screen = app ? static_cast<IScreen &>(*app) : static_cast<IScreen &>(engine);
+            screen.beginFrame(frameNowMs, renderWallSec, scheduledTick);
+            b.flushFrame(screen);
             const uint64_t renderMs = platform.nowMs() - frameNowMs;
-            if (scheduledTick) diag.onScheduledFrame(frameNowMs, renderMs);
+            if (scheduledTick) {
+                if (!app) {
+                    diag.onScheduledFrame(frameNowMs, renderMs);
+                } else if (frameNowMs - lastAppDiagMs >= 10000) {
+                    lastAppDiagMs = frameNowMs;
+                    ESP_LOGI(TAG, "[app %s] render=%llu ms ha=%d sram=%u/%u psram=%u/%u | %s", appName.c_str(),
+                             static_cast<unsigned long long>(renderMs), engine.haConnected() ? 1 : 0,
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
+                             app->diagnostics().c_str());
+                }
+            }
         }
 
-        vTaskDelay(pdMS_TO_TICKS((esp32wifi::hasIp() && engine.hasActiveWork()) ? 1 : b.idleDelayMs));
+        const bool busy = esp32wifi::hasIp() && (engine.hasActiveWork() || (app && app->hasActiveWork()));
+        vTaskDelay(pdMS_TO_TICKS(busy ? 1 : b.idleDelayMs));
     }
 }
 

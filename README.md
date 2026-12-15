@@ -98,9 +98,10 @@ only keeps the keys some card reads, so unused disks and interfaces cost nothing
 
 ## Tap actions and buttons
 
-Any card can carry a `tap_action` in its `card_params`: `home` (first page), `next`, `prev`, or
-`page:<name>` (a page's `name`, case-insensitive, or its 0-based index). A tap on that card runs it
-before the page's own `tap_action`. A `button` card draws a centred `icon` (default `back`, an
+Any card can carry a `tap_action` in its `card_params`: `home` (first page), `next`, `prev`,
+`page:<name>` (a page's `name`, case-insensitive, or its 0-based index), or `app:<name>` (switch to
+a full-screen app beside the dashboard; see [Apps beside the dashboard](#apps-beside-the-dashboard)).
+A tap on that card runs it before the page's own `tap_action`. A `button` card draws a centred `icon` (default `back`, an
 arrow) with an optional `label`, e.g. a square back button in a page's title row:
 
 ```json
@@ -112,41 +113,26 @@ arrow) with an optional `label`, e.g. a square back button in a page's title row
 and an indicator that opens a host's page: `"card_params": { "entity": "binary_sensor.ping_tank",
 "label": "TANK", "tap_action": "page:tank" }`.
 
-## Immich photo frame page
+## Apps beside the dashboard
 
-A `photo` card shows a random photo from an [Immich](https://immich.app) server, fitted with
-black bars, changing every `interval_ms`. The next photo is downloaded and decoded in the
-background. Nothing is fetched while the page isn't shown.
+A device can carry full-screen apps next to the dashboard, outside yad's core: yad itself knows
+nothing about them, and the desktop builds (G19, Plasma, Xfce, WeAct) never link them. A tap action
+`app:<name>` switches to one; the app switches back (the Immich photo frame on any tap). While an
+app is on screen the dashboard is suspended: it keeps its data and its Home Assistant connection,
+but frees its page state and framebuffer and polls no `node_exporter`. Coming back rebuilds the
+page as a page switch does.
+
+A `page_switcher` can list such apps as extra tabs after the pages, as `label=action` items:
 
 ```json
-"immich": {
-  "url": "http://192.168.1.10:2283",
-  "api_key": "…",                // or leave it out: see below
-  "interval_ms": 10000,
-  "album_ids": [],
-  "favorites_only": false,
-  "orientation": "landscape"
-},
-"pages": [
-  …,
-  { "name": "photos", "fullscreen": true, "tap_action": "home",
-    "rows": [{ "height": "1*", "gap": 0,
-               "columns": [{ "width": "1*", "ninepatch": "none", "card_type": "photo" }] }] }
-]
+{ "width": "1*", "card_type": "page_switcher", "card_params": { "links": "photos=app:photos" } }
 ```
 
-- `orientation`: `landscape` (wide) or `portrait` (tall) shows only photos of that shape; omit it
-  for any. Each search fetches a batch of random candidates and filters them by size.
-- API key permissions: `asset.read` (random search) and `asset.view` (preview download).
-  The key can also come from `api_key_env` (default `IMMICH_API_KEY`) or `api_key_file`. On the
-  ESP32 boards, set it in menuconfig (`YAD_IMMICH_API_KEY`, exposed as `IMMICH_API_KEY`) and leave
-  `api_key` out of `dashboard.json`, the same way the Home Assistant token stays out of it.
-- `fullscreen` drops the theme's outer margin and row gap for that page. `tap_action`
-  (`home`, `next`, `prev` or `page:<name>`) is what a tap does on a page without a page switcher.
-- Decoding: libjpeg-turbo on Linux (optional, picked up via pkg-config), `esp_new_jpeg` on ESP32.
-  Immich previews are often SOF1 JPEGs with a third Huffman table, which the baseline-only ESP32
-  decoder rejects. yad re-encodes those losslessly to standard baseline tables before decoding
-  (`jpegToBaseline`; same pixels, ~6% larger).
+On the ESP32 boards an app is registered in `app_main.cpp` (`Board::apps`, a name and a factory;
+`yad/screen.hpp` has the `IScreenApp` interface). Apps so far:
+
+- [`extras/immich`](extras/immich/README.md): an Immich photo frame (`app:photos` on the
+  JC3248W535C and Viewe boards).
 
 ## Asset & Icon Pipeline
 All `.9.png` frames, SVG icons (`assets/icons/*.svg`), and Terminus bitmap glyphs are pre-baked into `src/core/generated_assets.cpp` by `tools/gen_assets.py` (using `rsvg-convert`, Python `Pillow`, and `terminus-font`).

@@ -10,8 +10,6 @@ if(DEFINED ESP_PLATFORM)
             src/core/net_proto.cpp
             src/core/providers.cpp
             src/core/engine.cpp
-            src/core/photo.cpp
-            src/core/image.cpp
             src/core/generated_assets.cpp
             src/platforms/esp32/esp32_platform.cpp
             src/platforms/esp32/esp32_wifi.cpp
@@ -24,7 +22,6 @@ if(DEFINED ESP_PLATFORM)
             esp-tls
             lwip
             esp_timer
-            espressif__esp_new_jpeg
         PRIV_REQUIRES
             esp_wifi
             esp_netif
@@ -44,7 +41,7 @@ option(YAD_BUILD_POSIX "Build POSIX/mbedtls3 platform backend" ON)
 option(YAD_BUILD_PREVIEW "Build SDL3 zero-Qt yad_preview application" ON)
 option(YAD_BUILD_WEACT "Build headless WeAct Studio USB CDC display daemon (yad_weact)" OFF)
 option(YAD_INSTALL_SYSTEMD "Install systemd service unit when building yad_weact" ON)
-option(YAD_ENABLE_JPEG "Enable optional libturbojpeg decoding for Immich photo cards" ON)
+option(YAD_BUILD_IMMICH "Build extras/immich (the Immich photo frame app, libyad_immich)" ON)
 option(YAD_ENABLE_PIPEWIRE "Enable optional libpipewire-0.3 profiler monitor for pipewire_errors cards" ON)
 option(YAD_BUILD_KDE_APPLET "Build the Plasma 6 dashboard applet (needs Qt6 Quick, libplasma, KF6CoreAddons)" OFF)
 option(YAD_BUILD_G19_PLUGIN "Build the Logitech G19 plugin for g19daemon (needs the g19daemon plugin SDK)" OFF)
@@ -112,8 +109,6 @@ add_library(yad STATIC
     src/core/net_proto.cpp
     src/core/providers.cpp
     src/core/engine.cpp
-    src/core/photo.cpp
-    src/core/image.cpp
     "${YAD_ASSETS_CPP}"
 )
 set_target_properties(yad PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -155,14 +150,6 @@ if(YAD_BUILD_POSIX)
         MbedTLS::mbedcrypto
         dl
     )
-    # Optional JPEG decoding for Immich "photo" cards.
-    if(YAD_ENABLE_JPEG)
-        pkg_check_modules(TURBOJPEG QUIET IMPORTED_TARGET libturbojpeg)
-        if(TURBOJPEG_FOUND)
-            target_link_libraries(yad_posix PUBLIC PkgConfig::TURBOJPEG)
-            target_compile_definitions(yad_posix PRIVATE YAD_HAVE_TURBOJPEG=1)
-        endif()
-    endif()
     # Optional PipeWire profiler monitoring for "pipewire_errors" cards.
     if(YAD_ENABLE_PIPEWIRE)
         pkg_check_modules(PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
@@ -228,7 +215,13 @@ if(YAD_BUILD_XFCE_PLUGIN AND YAD_BUILD_POSIX)
     add_subdirectory(apps/xfce_plugin)
 endif()
 
-# 8. cfggen (dashboard.json -> C++ for the ESP32 apps) and a check that its output matches the
+# 8. extras/immich: the Immich photo frame, a separate app beside the dashboard (only the ESP32
+#    boards use it; built here so it keeps compiling).
+if(YAD_BUILD_IMMICH)
+    add_subdirectory(extras/immich)
+endif()
+
+# 9. cfggen (dashboard.json -> C++ for the ESP32 apps) and a check that its output matches the
 #    runtime parser for every committed config.
 if(YAD_BUILD_TESTS)
     enable_testing()

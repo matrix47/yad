@@ -267,6 +267,24 @@ static std::vector<Rect> computePageTabRects(const Rect &r, int count, int gap) 
     return rects;
 }
 
+// A page switcher's "links": extra tabs after the pages, as "label=action" items separated by
+// commas (e.g. "photos=app:photos"). The action runs as a tap action.
+struct SwitcherLink {
+    std::string label;
+    std::string action;
+};
+
+std::vector<SwitcherLink> parseSwitcherLinks(const ParamMap &p) {
+    std::vector<SwitcherLink> out;
+    for (const std::string &item : splitSpecItems(p.getString("links"))) {
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos) continue;
+        SwitcherLink link{trim(item.substr(0, eq)), trim(item.substr(eq + 1))};
+        if (!link.action.empty()) out.push_back(std::move(link));
+    }
+    return out;
+}
+
 }  // namespace
 
 struct DashboardView::CardState {
@@ -280,7 +298,6 @@ struct DashboardView::CardState {
         HaSensor,
         Placeholder,
         PageSwitcher,
-        Photo,
         PipeWireErrors,
         Button
     };
@@ -316,6 +333,7 @@ struct DashboardView::CardState {
     int cachedTxPermille = 0;  // [0..1000]
     bool cachedBool = false;
     PipeWireErrorCounts cachedPw;
+    std::vector<SwitcherLink> links;  // page_switcher: extra "links" tabs after the pages
 };
 
 DashboardView::DashboardView(int width, int height, PixelFormat format, int stripHeight)
@@ -375,12 +393,42 @@ int DashboardView::hitTestPageSwitcher(int x, int y) const {
         const Rect &r = st->contentRect;
         if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
         const int gap = std::max(0, st->col->cardParams.getInt("gap", 4));
-        const auto tabs = computePageTabRects(r, n, gap);
+        const auto tabs = computePageTabRects(r, n + static_cast<int>(st->links.size()), gap);
         for (int i = 0; i < n; ++i) {
             if (x >= tabs[i].x && x <= tabs[i].right()) return i;
         }
     }
     return -1;
+}
+
+std::string DashboardView::hitTestPageSwitcherLink(int x, int y) const {
+    const int n = static_cast<int>(config().pages.size());
+    for (const auto &st : cards_) {
+        if (st->kind != CardState::Kind::PageSwitcher || !st->col) continue;
+        const Rect &r = st->contentRect;
+        if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
+        const int gap = std::max(0, st->col->cardParams.getInt("gap", 4));
+        const auto tabs = computePageTabRects(r, n + static_cast<int>(st->links.size()), gap);
+        for (size_t i = 0; i < st->links.size(); ++i) {
+            const Rect &tr = tabs[static_cast<size_t>(n) + i];
+            if (x >= tr.x && x <= tr.right()) return st->links[i].action;
+        }
+    }
+    return {};
+}
+
+void DashboardView::release() {
+    released_ = true;
+    cards_.clear();
+    cards_.shrink_to_fit();
+    fb_.release();
+}
+
+void DashboardView::restore() {
+    if (!released_) return;
+    released_ = false;
+    fb_.resize(fb_.width(), fb_.height());
+    rebuildPage();
 }
 
 std::string DashboardView::hitTestTapAction(int x, int y) const {
@@ -408,6 +456,7 @@ bool DashboardView::hitTestPipeWireErrors(int x, int y, std::string &outMatch, s
 
 void DashboardView::rebuildPage() {
     cards_.clear();
+    if (released_) return;
     const auto &cfg = config();
     if (cfg.pages.empty()) return;
 
@@ -479,9 +528,11 @@ void DashboardView::rebuildPage() {
             }
             else if (t == "ha_binary" || t == "sensor_dot") st->kind = CardState::Kind::SensorDot;
             else if (t == "ha_sensor") st->kind = CardState::Kind::HaSensor;
-            else if (t == "page_switcher" || t == "page_bar") st->kind = CardState::Kind::PageSwitcher;
+            else if (t == "page_switcher" || t == "page_bar") {
+                st->kind = CardState::Kind::PageSwitcher;
+                st->links = parseSwitcherLinks(col.cardParams);
+            }
             else if (t == "spacer") st->kind = CardState::Kind::Spacer;
-            else if (t == "photo" || t == "immich_photo") st->kind = CardState::Kind::Photo;
             else if (t == "pipewire_errors") st->kind = CardState::Kind::PipeWireErrors;
             else if (t == "button") st->kind = CardState::Kind::Button;
             else st->kind = CardState::Kind::Placeholder;
@@ -798,10 +849,6 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 break;
             }
 
-            case CardState::Kind::Photo:
-                st.cachedText = snapshot.getString("immich.status");
-                break;
-
             case CardState::Kind::PipeWireErrors: {
                 if (pipeWire_) {
                     const std::string outMatch = p.getString("out_match", "alsa_output.");
@@ -826,17 +873,6 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
             case CardState::Kind::Spacer:
             case CardState::Kind::Button:
                 break;
-        }
-    }
-}
-
-void DashboardView::photoBoxSize(int &w, int &h) const {
-    w = h = 0;
-    for (const auto &st : cards_) {
-        if (st->kind == CardState::Kind::Photo) {
-            w = st->contentRect.w;
-            h = st->contentRect.h;
-            return;
         }
     }
 }
@@ -1338,7 +1374,7 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                                                 ? Color::fromHex(p.getString("inactive_color"), theme.muted)
                                                 : theme.muted;
 
-                const auto tabs = computePageTabRects(r, n, gap);
+                const auto tabs = computePageTabRects(r, n + static_cast<int>(st.links.size()), gap);
                 for (int i = 0; i < n; ++i) {
                     const bool active = (i == currentPage_);
                     const Rect &tr = tabs[i];
@@ -1368,22 +1404,21 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                         fb_.drawText(textBox, *fnt, fit, active ? activeColor : inactiveColor, AlignCenter);
                     }
                 }
-                fb_.setClip(r);
-                break;
-            }
-
-            case CardState::Kind::Photo: {
-                fb_.fillRect(r, Color::fromHex(p.getString("background", "#000000"), Color::rgba(0, 0, 0, 255)));
-                if (photo_ && !photo_->empty()) {
-                    const int w = std::min(photo_->width, r.w);
-                    const int h = std::min(photo_->height, r.h);
-                    const int x = r.x + (r.w - w) / 2;
-                    const int y = r.y + (r.h - h) / 2;
-                    fb_.blit565(x, y, w, h, photo_->px.data(), photo_->width);
-                } else if (const BitmapFont *f = findBitmapFont(p.getInt("font_size", theme.fontSize), false)) {
-                    fb_.drawText(r, *f, st.cachedText.empty() ? "loading photo..." : st.cachedText,
-                                 theme.muted, AlignCenter);
+                // "links" tabs: drawn like inactive pages.
+                for (size_t li = 0; li < st.links.size(); ++li) {
+                    const Rect &tr = tabs[static_cast<size_t>(n) + li];
+                    if (tr.empty()) continue;
+                    fb_.setClip(tr);
+                    if (fb_.clip().empty()) continue;
+                    if (inactiveNp) fb_.drawNinePatch(tr, *inactiveNp);
+                    else fb_.fillRect(tr, Color::rgba(22, 31, 42, 200));
+                    if (const BitmapFont *fnt = findBitmapFont(fontSize, false)) {
+                        const Rect textBox{tr.x + 3, tr.y, std::max(0, tr.w - 6), tr.h};
+                        fb_.drawText(textBox, *fnt, fb_.elideText(*fnt, st.links[li].label, textBox.w), inactiveColor,
+                                     AlignCenter);
+                    }
                 }
+                fb_.setClip(r);
                 break;
             }
 

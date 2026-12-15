@@ -191,20 +191,6 @@ struct PageConfig {
     Span<RowConfig> rows;
 };
 
-// Immich photo source for "photo" cards: a random asset every intervalMs, shown fitted with bars.
-struct ImmichConfig {
-    std::string url;                       // e.g. "http://192.168.1.10:2283"
-    std::string apiKey;                    // needs asset.read + asset.view
-    std::string apiKeyEnv = "IMMICH_API_KEY";
-    std::string apiKeyFile;
-    int intervalMs = 10000;
-    std::vector<std::string> albumIds;     // optional: pick only from these albums
-    bool favoritesOnly = false;
-    std::string orientation;               // "" (any), "landscape" or "portrait"
-    std::string size = "preview";          // thumbnail size requested from Immich
-    bool tlsVerify = true;
-};
-
 struct GeneratedDashboard;
 
 struct DashboardConfig {
@@ -214,7 +200,6 @@ struct DashboardConfig {
     int refreshMs = 1000;
     ThemeConfig theme;
     HomeAssistantConfig homeAssistant;
-    ImmichConfig immich;
     std::vector<NodeExporterTarget> nodeExporters;
     // The page tree: read-only, in flash for a generated config, else in `storage`.
     Span<PageConfig> pages;

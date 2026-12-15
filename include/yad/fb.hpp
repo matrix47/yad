@@ -30,6 +30,8 @@ public:
 
     void resize(int width, int height, int stripHeight = -1);
     void setStripCapacity(int stripHeight);
+    // Frees the pixel buffer (nothing may be drawn until then); resize() allocates it again.
+    void release() { freeBuffers(); }
     void setStripWindow(int y0, int lineCount);
     void setFormat(PixelFormat format);
     PixelFormat format() const { return format_; }

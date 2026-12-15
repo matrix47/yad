@@ -368,32 +368,6 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
         cfg.homeAssistant.tokenFile = jsonStr(ha, "token_file", cfg.homeAssistant.tokenFile);
     }
 
-    const cJSON *im = cJSON_GetObjectItemCaseSensitive(root, "immich");
-    if (cJSON_IsObject(im)) {
-        auto &ic = cfg.immich;
-        ic.url = jsonStr(im, "url");
-        ic.apiKey = jsonStr(im, "api_key");
-        ic.apiKeyEnv = jsonStr(im, "api_key_env", ic.apiKeyEnv);
-        ic.apiKeyFile = jsonStr(im, "api_key_file");
-        ic.intervalMs = std::max(2000, jsonInt(im, "interval_ms", ic.intervalMs));
-        ic.favoritesOnly = jsonBool(im, "favorites_only", false);
-        ic.size = jsonStr(im, "size", ic.size);
-        {
-            std::string o = jsonStr(im, "orientation");
-            for (char &ch : o) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            if (o == "landscape" || o == "wide" || o == "horizontal") ic.orientation = "landscape";
-            else if (o == "portrait" || o == "tall" || o == "vertical") ic.orientation = "portrait";
-            else ic.orientation.clear();
-        }
-        ic.tlsVerify = jsonBool(im, "tls_verify", true);
-        const cJSON *albums = cJSON_GetObjectItemCaseSensitive(im, "album_ids");
-        if (cJSON_IsArray(albums)) {
-            for (const cJSON *a = albums->child; a; a = a->next) {
-                if (cJSON_IsString(a) && a->valuestring && a->valuestring[0]) ic.albumIds.emplace_back(a->valuestring);
-            }
-        }
-    }
-
     parseNodeExporters(cJSON_GetObjectItemCaseSensitive(root, "node_exporters"), cfg.nodeExporters);
 
     // Only a config with a page tree gets storage: a generated config's settings JSON has none.

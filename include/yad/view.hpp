@@ -2,7 +2,6 @@
 
 #include "yad/config.hpp"
 #include "yad/fb.hpp"
-#include "yad/image.hpp"
 #include "yad/types.hpp"
 #include <ctime>
 #include <memory>
@@ -39,13 +38,11 @@ public:
     void prevPage();
     bool hasPageSwitcher() const;
 
-    // Image shown by "photo" cards (owned by the caller; nullptr/empty => status text).
-    void setPhotoSource(const Image565 *img) { photo_ = img; }
     // Live PipeWire profiler error monitor for "pipewire_errors" cards (owned by the caller).
     void setPipeWireProvider(IPipeWireProvider *pw) { pipeWire_ = pw; }
-    // Content size of the first "photo" card on the current page ({0,0} when there is none).
-    void photoBoxSize(int &w, int &h) const;
     int hitTestPageSwitcher(int x, int y) const;
+    // The tap action of a page switcher "links" tab under (x, y), or "".
+    std::string hitTestPageSwitcherLink(int x, int y) const;
     // The "tap_action" of the card under (x, y), or "" when it has none.
     std::string hitTestTapAction(int x, int y) const;
     bool hitTestPipeWireErrors(int x, int y, std::string &outMatch, std::string &inMatch) const;
@@ -63,6 +60,11 @@ public:
     const uint32_t *pixels32() const { return fb_.data32(); }
     const uint16_t *pixels565() const { return fb_.data565(); }
 
+    // Frees the page's card state and the framebuffer while something else is on screen; nothing
+    // may be rendered until restore(), which allocates them again.
+    void release();
+    void restore();
+
 private:
     struct CardState;
     void rebuildPage();
@@ -73,7 +75,7 @@ private:
     std::tm frameTm_{};
     Framebuffer fb_;
     std::vector<std::unique_ptr<CardState>> cards_;
-    const Image565 *photo_ = nullptr;
+    bool released_ = false;
     IPipeWireProvider *pipeWire_ = nullptr;
 };
 

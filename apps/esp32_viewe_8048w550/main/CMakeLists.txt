@@ -10,6 +10,7 @@ idf_component_register(
         "."
     REQUIRES
         yad
+        immich
         nvs_flash
         esp_wifi
         esp_netif

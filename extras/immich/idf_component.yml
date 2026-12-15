@@ -1,0 +1,5 @@
+version: "0.1.0"
+description: "YAD Immich photo frame (full-screen app beside the dashboard)"
+dependencies:
+  idf: ">=5.0"
+  espressif/esp_new_jpeg: "^1.0.0"

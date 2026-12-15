@@ -15,7 +15,7 @@ Standalone ESP-IDF (>= 5.2) firmware running `yad` directly on the **Guition JC3
    idf.py set-target esp32s3
    idf.py menuconfig
    ```
-   Open **YAD JC3248W535C Configuration** to set your Wi-Fi SSID/password, optional `HA_TOKEN` and Immich API key, NTP server, POSIX timezone, and orientation (`320x480` portrait default or `480x320` landscape).
+   Open **YAD JC3248W535C Configuration** to set your Wi-Fi SSID/password, optional `HA_TOKEN` and Immich API key (for the photo frame, [extras/immich](../../extras/immich/README.md)), NTP server, POSIX timezone, and orientation (`320x480` portrait default or `480x320` landscape).
 4. Build and flash over USB-C:
    ```bash
    idf.py build

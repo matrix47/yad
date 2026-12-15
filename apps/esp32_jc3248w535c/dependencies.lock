@@ -64,6 +64,6 @@ direct_dependencies:
 - espressif/esp_lcd_axs15231b
 - espressif/esp_new_jpeg
 - idf
-manifest_hash: c1b765b5fe484916d80281bff9b2680a4912b1873abd07863e759a5128ff8a1e
+manifest_hash: cbb8ecec539e156f3b53ab72bb4fff61b1e34a88e6bd1d166ff1404df49b0014
 target: esp32s3
 version: 2.0.0

@@ -50,6 +50,6 @@ direct_dependencies:
 - espressif/esp_lcd_touch_gt911
 - espressif/esp_new_jpeg
 - idf
-manifest_hash: efef31e051122a82b03f3f4c384b44fc0adf6d2c58200ad76bd8d9edc44bd6aa
+manifest_hash: b0d6ace6cde1e0ca7f9095be84795b951b58333cad76629b5e85cdc3d87bd6a2
 target: esp32s3
 version: 2.0.0

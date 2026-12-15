@@ -72,19 +72,16 @@ void YadEngine::setPixelFormat(PixelFormat format) {
 void YadEngine::nextPage() {
     view_.nextPage();
     updateExporterUsageForCurrentPage(platform_.nowMs());
-    updatePhotoUsageForCurrentPage(platform_.nowMs());
 }
 
 void YadEngine::prevPage() {
     view_.prevPage();
     updateExporterUsageForCurrentPage(platform_.nowMs());
-    updatePhotoUsageForCurrentPage(platform_.nowMs());
 }
 
 void YadEngine::setPage(int idx) {
     view_.setPage(idx);
     updateExporterUsageForCurrentPage(platform_.nowMs());
-    updatePhotoUsageForCurrentPage(platform_.nowMs());
 }
 
 bool YadEngine::hasPageSwitcher() const {
@@ -97,6 +94,7 @@ bool YadEngine::handleTap(int x, int y) {
         setPage(target);
         return true;
     }
+    if (runTapAction(view_.hitTestPageSwitcherLink(x, y))) return true;
     std::string pwOutMatch, pwInMatch;
     if (view_.hitTestPipeWireErrors(x, y, pwOutMatch, pwInMatch)) {
         if (pipeWire_) pipeWire_->resetErrors(pwOutMatch, pwInMatch);
@@ -123,10 +121,27 @@ bool YadEngine::runTapAction(const std::string &action) {
             }
         }
         return false;
+    } else if (action.rfind("app:", 0) == 0) {
+        appRequest_ = trimLower(action.substr(4));
+        return !appRequest_.empty();
     } else {
         return false;
     }
     return true;
+}
+
+std::string YadEngine::takeAppRequest() {
+    std::string out;
+    out.swap(appRequest_);
+    return out;
+}
+
+void YadEngine::setSuspended(bool suspended) {
+    if (suspended == suspended_) return;
+    suspended_ = suspended;
+    if (suspended) view_.release();
+    else view_.restore();
+    updateExporterUsageForCurrentPage(platform_.nowMs());
 }
 
 int YadEngine::getIntervalMs() const {
@@ -184,7 +199,6 @@ void YadEngine::setConfig(DashboardConfig config) {
     view_.setConfigRef(&config_);
     setupExporters();
     setupHa();
-    setupPhoto();
     setupPipeWire();
     hasLocalSample_ = false;
 }
@@ -461,7 +475,8 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
         ExporterJob &ex = *exporters_[i];
         const bool isDefaultFallback = (!localSys_ && i == 0);
         bool used = false;
-        for (const auto &row : page.rows) {
+        // Suspended: no page is on screen, so no exporter is in use.
+        for (const auto &row : suspended_ ? Span<RowConfig>() : page.rows) {
             for (const auto &col : row.columns) {
                 if (columnTargetsExporter(col, ex.target.name, isDefaultFallback, localSys_ != nullptr)) {
                     used = true;
@@ -1095,7 +1110,6 @@ void YadEngine::stepHa(uint64_t nowMs) {
 
 bool YadEngine::hasActiveWork() const {
     const uint64_t now = platform_.nowMs();
-    if (photo_.phase != PhotoJob::Phase::Idle) return true;
     for (const auto &exPtr : exporters_) {
         if (exPtr->active) return true;
         if (exPtr->usedOnCurrentPage && exPtr->scheduled && now >= exPtr->scheduledAtMs) {
@@ -1108,10 +1122,10 @@ bool YadEngine::hasActiveWork() const {
 void YadEngine::step(uint64_t nowMs) {
     stepHa(nowMs);
     stepExporters(nowMs);
-    stepPhoto(nowMs);
 }
 
 void YadEngine::beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSensors) {
+    if (suspended_) return;
     if (sampleSensors || !hasLocalSample_) {
         if (localSys_) {
             localSys_->sample(snapshot_);
@@ -1149,13 +1163,13 @@ void YadEngine::beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSe
         }
     }
 
-    beginPhotoFrame(nowMs);
     haProto_.mergeIntoSnapshot(snapshot_);
     const std::time_t wallSec = (nowWallSec != 0) ? nowWallSec : platform_.nowWallSec();
     view_.prepareFrame(snapshot_, nowMs, wallSec);
 }
 
 const Framebuffer &YadEngine::renderStrip(int y, int lineCount) {
+    if (suspended_) return view_.framebuffer();
     view_.renderStrip(snapshot_, y, lineCount);
     return view_.framebuffer();
 }

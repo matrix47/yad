@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace yad {
+namespace yad::immich {
 
 // 16-byte-aligned storage, so SIMD JPEG decoders can write straight into an Image565.
 template <class T>
@@ -69,4 +69,4 @@ void fitContain(int srcW, int srcH, int boxW, int boxH, int multiple, int &outW,
 // Bilinear resample of a packed RGB888 image into dst (dstW x dstH RGB565).
 void resampleRgb888To565(const uint8_t *src, int srcW, int srcH, int srcStride, Image565 &dst, int dstW, int dstH);
 
-}  // namespace yad
+}  // namespace yad::immich

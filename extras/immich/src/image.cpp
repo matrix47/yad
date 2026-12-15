@@ -1,4 +1,4 @@
-#include "yad/image.hpp"
+#include "yad_immich/image.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -6,7 +6,7 @@
 #include <memory>
 #include <new>
 
-namespace yad {
+namespace yad::immich {
 
 bool jpegDimensions(const uint8_t *data, size_t len, int &width, int &height, int *sofMarker) {
     width = height = 0;
@@ -97,12 +97,12 @@ void resampleRgb888To565(const uint8_t *src, int srcW, int srcH, int srcStride, 
     }
 }
 
-}  // namespace yad
+}  // namespace yad::immich
 
 // ---------------------------------------------------------------------------------------------
 // Huffman re-encoding to strict baseline
 // ---------------------------------------------------------------------------------------------
-namespace yad {
+namespace yad::immich {
 namespace {
 
 // ITU T.81 Annex K.3 standard tables.
@@ -645,4 +645,4 @@ bool jpegToBaselineInPlace(uint8_t *buf, size_t len, size_t cap, size_t &outLen,
     return true;
 }
 
-}  // namespace yad
+}  // namespace yad::immich
