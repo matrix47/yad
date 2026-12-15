@@ -56,7 +56,10 @@ function(yad_dashboard_source out_var json_path)
         ExternalProject_Add(yad_cfggen_host
             SOURCE_DIR "${YAD_ROOT_DIR}/tools/cfggen"
             BINARY_DIR "${_tool_dir}"
+            # The install prefix is explicit only to quiet CMake 4.5's CMP0225 warning: the
+            # tool is never installed.
             CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release "-DCJSON_SOURCE_DIR=${_cjson}"
+                       "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>"
             INSTALL_COMMAND ""
             BUILD_ALWAYS ON  # the sub-build is a no-op unless config.cpp or cfggen changed
             BUILD_BYPRODUCTS "${_tool}")
