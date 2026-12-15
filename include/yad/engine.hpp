@@ -157,6 +157,9 @@ private:
         bool lastReused = false;
         uint64_t pollCount = 0;
         uint64_t failCount = 0;
+        uint32_t failStreak = 0;       // failed polls in a row; drives the retry backoff
+        uint64_t lastSuccessMs = 0;    // 0 = no successful poll yet
+        bool staleCleared = false;     // this outage's stale values were already removed
         uint32_t curParseMs = 0;
         uint32_t lastParseMs = 0;
         uint32_t lastDurationMs = 0;

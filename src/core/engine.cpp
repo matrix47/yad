@@ -35,6 +35,11 @@ static constexpr uint64_t kHaPongTimeoutMs = 10000;
 // After this long disconnected, entity states are dropped so cards show "unknown" instead of
 // stale values. Long enough that a quick reconnect doesn't flicker.
 static constexpr uint64_t kHaStaleAfterMs = 30000;
+// node_exporter: with no successful poll for this long, the exporter's values are removed so its
+// cards show "--" instead of frozen numbers. Failed polls retry after 0.5 s, doubling up to 30 s.
+static constexpr uint64_t kExporterStaleAfterMs = 15000;
+static constexpr uint64_t kExporterRetryMinMs = 500;
+static constexpr uint64_t kExporterRetryMaxMs = 30000;
 
 YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat format, int stripHeight)
     : platform_(platform), view_(width, height, format, stripHeight) {
@@ -643,6 +648,9 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                             ? static_cast<uint32_t>(doneMs - ex.firstByteMs) : 0u;
         if (ex.anySuccess) {
             ex.lastError.clear();
+            ex.failStreak = 0;
+            ex.lastSuccessMs = doneMs;
+            ex.staleCleared = false;
             if (durMs > ex.maxDurationMs) ex.maxDurationMs = durMs;
             if (!ex.hasWarmedDelta) {
                 // First baseline sample: commit static metrics & counter baseline immediately,
@@ -693,10 +701,22 @@ void YadEngine::stepExporters(uint64_t nowMs) {
         }
         if (!ex.anySuccess) {
             ++ex.failCount;
-            // Retry once before the upcoming step frame if still used on page
+            ++ex.failStreak;
+            // Stale values: drop everything this exporter published (the last poll's staged keys,
+            // which include unprefixed fallback copies, plus its prefix) so cards show "--".
+            if (!ex.staleCleared && ex.lastSuccessMs != 0 && doneMs - ex.lastSuccessMs >= kExporterStaleAfterMs) {
+                for (const auto &kv : ex.staged.entries()) snapshot_.erase(kv.first);
+                if (!ex.parser.prefix().empty()) snapshot_.erasePrefix(ex.parser.prefix());
+                ex.staged.clear();
+                ex.hasPendingResult = false;
+                ex.staleCleared = true;
+            }
+            // Retry soon after a single miss, then back off so a host that's down for good costs
+            // one attempt every 30 s instead of one every few seconds.
             if (ex.usedOnCurrentPage) {
+                const uint32_t shift = std::min<uint32_t>(ex.failStreak - 1, 6);
                 ex.scheduled = true;
-                ex.scheduledAtMs = doneMs + uint64_t{500};
+                ex.scheduledAtMs = doneMs + std::min(kExporterRetryMaxMs, kExporterRetryMinMs << shift);
             }
         }
         return true;

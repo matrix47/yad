@@ -589,6 +589,16 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     raw = snapshot.getDouble(source, 0.0);
                 }
 
+                // No value at all (provider not up yet, or its data was dropped as stale): show "--"
+                // and an empty graph rather than a plausible-looking 0%.
+                if (!presenceKey.empty() && !snapshot.contains(presenceKey) && synthDetail.empty()) {
+                    st.cachedPct10 = 0;
+                    st.cachedText = "--";
+                    st.history.clear();
+                    st.hasSeq = false;
+                    break;
+                }
+
                 const double pct = std::clamp((raw / maxVal) * 100.0, 0.0, 100.0);
                 const int pct10 = std::clamp(static_cast<int>(pct * 10.0 + 0.5), 0, 1000);
                 st.cachedPct10 = pct10;
@@ -655,6 +665,18 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 }
                 st.scaleMaxBps = (maxBps > 0.0) ? maxBps : 125e6;
                 st.cachedBool = st.diskMode || anyUp;
+                if (!firstRxKey.empty() && !snapshot.contains(firstRxKey)) {
+                    // No data (not polled yet, or dropped as stale): "--" and empty graphs.
+                    st.cachedText = "--";
+                    st.cachedSubText = "--";
+                    st.cachedExtraText.clear();
+                    st.cachedRxPermille = 0;
+                    st.cachedTxPermille = 0;
+                    st.rxHist.clear();
+                    st.txHist.clear();
+                    st.hasSeq = false;
+                    break;
+                }
                 st.cachedText = formatRate(rxBps);
                 st.cachedSubText = formatRate(txBps);
                 if (st.diskMode && p.getBool("show_usage", false) && sumTotalGb > 0.0) {
