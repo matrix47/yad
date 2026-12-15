@@ -184,6 +184,7 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
 
     static Esp32Platform platform;
     if (b.haToken && std::strlen(b.haToken) > 0) platform.setToken(b.haToken);
+    if (b.immichApiKey && std::strlen(b.immichApiKey) > 0) platform.setImmichApiKey(b.immichApiKey);
 
     // Heap-allocated once: the engine is large and app_main's stack is small.
     static YadEngine *enginePtr =

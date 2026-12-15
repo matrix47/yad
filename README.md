@@ -121,7 +121,7 @@ background. Nothing is fetched while the page isn't shown.
 ```json
 "immich": {
   "url": "http://192.168.1.10:2283",
-  "api_key": "…",
+  "api_key": "…",                // or leave it out: see below
   "interval_ms": 10000,
   "album_ids": [],
   "favorites_only": false,
@@ -138,7 +138,9 @@ background. Nothing is fetched while the page isn't shown.
 - `orientation`: `landscape` (wide) or `portrait` (tall) shows only photos of that shape; omit it
   for any. Each search fetches a batch of random candidates and filters them by size.
 - API key permissions: `asset.read` (random search) and `asset.view` (preview download).
-  The key can also come from `api_key_env` (default `IMMICH_API_KEY`) or `api_key_file`.
+  The key can also come from `api_key_env` (default `IMMICH_API_KEY`) or `api_key_file`. On the
+  ESP32 boards, set it in menuconfig (`YAD_IMMICH_API_KEY`, exposed as `IMMICH_API_KEY`) and leave
+  `api_key` out of `dashboard.json`, the same way the Home Assistant token stays out of it.
 - `fullscreen` drops the theme's outer margin and row gap for that page. `tap_action`
   (`home`, `next`, `prev` or `page:<name>`) is what a tap does on a page without a page switcher.
 - Decoding: libjpeg-turbo on Linux (optional, picked up via pkg-config), `esp_new_jpeg` on ESP32.

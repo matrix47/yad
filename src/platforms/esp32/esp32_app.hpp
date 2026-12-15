@@ -22,6 +22,7 @@ struct Board {
     int engineStripLines = 0;          // 0 = full framebuffer
     const char *defaultHostname = "yad";
     const char *haToken = "";
+    const char *immichApiKey = "";     // exposed as IMMICH_API_KEY
     esp32wifi::Options wifi;           // hostname/logTag are filled in by run()
     bool displayBeforeWifi = false;    // bring the panel up before Wi-Fi (scarce-SRAM boards)
     int idleDelayMs = 10;              // loop delay when there is no network work in flight

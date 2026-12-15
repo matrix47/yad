@@ -407,6 +407,7 @@ void Esp32Platform::fillRandom(uint8_t *buf, size_t len) {
 
 std::string Esp32Platform::resolveEnv(const std::string &name) const {
     if (name == "HA_TOKEN" && !haToken_.empty()) return haToken_;
+    if (name == "IMMICH_API_KEY" && !immichApiKey_.empty()) return immichApiKey_;
     return {};
 }
 

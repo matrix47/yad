@@ -239,6 +239,7 @@ extern "C" void app_main(void) {
     b.engineStripLines = kStripLines;
     b.defaultHostname = CONFIG_YAD_HOSTNAME;
     b.haToken = CONFIG_YAD_HA_TOKEN;
+    b.immichApiKey = CONFIG_YAD_IMMICH_API_KEY;
     b.wifi.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
                        {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};
     b.wifi.ntpServer = CONFIG_YAD_NTP_SERVER;

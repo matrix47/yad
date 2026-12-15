@@ -11,6 +11,7 @@ public:
     ~Esp32Platform() override = default;
 
     void setToken(const std::string &token) { haToken_ = token; }
+    void setImmichApiKey(const std::string &key) { immichApiKey_ = key; }
     void setFileOverride(const std::string &path, const std::string &content) { files_[path] = content; }
 
     std::unique_ptr<ITcpTlsStream> createStream() override;
@@ -27,6 +28,7 @@ public:
 
 private:
     std::string haToken_;
+    std::string immichApiKey_;
     std::unordered_map<std::string, std::string> files_;
 };
 
