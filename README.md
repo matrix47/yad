@@ -95,6 +95,22 @@ A text-only line is a `btop_bar` with `"show_graph": false, "show_bar": false` a
 `detail_source`. The engine only asks node_exporter for the collectors the cards need (`collect[]`) and
 only keeps the keys some card reads, so unused disks and interfaces cost nothing.
 
+## Tap actions and buttons
+
+Any card can carry a `tap_action` in its `card_params`: `home` (first page), `next`, `prev`, or
+`page:<name>` (a page's `name`, case-insensitive, or its 0-based index). A tap on that card runs it
+before the page's own `tap_action`. A `button` card draws a centred `icon` (default `back`, an
+arrow) with an optional `label`, e.g. a square back button in a page's title row:
+
+```json
+{ "height": 18, "columns": [
+  { "width": "1*", "card_type": "placeholder", "card_params": { "label": "tank", "show_icon": false } },
+  { "width": 18, "card_type": "button", "card_params": { "icon": "back", "tap_action": "home" } } ] }
+```
+
+and an indicator that opens a host's page: `"card_params": { "entity": "binary_sensor.ping_tank",
+"label": "TANK", "tap_action": "page:tank" }`.
+
 ## Immich photo frame page
 
 A `photo` card shows a random photo from an [Immich](https://immich.app) server, fitted with
@@ -123,7 +139,7 @@ background. Nothing is fetched while the page isn't shown.
 - API key permissions: `asset.read` (random search) and `asset.view` (preview download).
   The key can also come from `api_key_env` (default `IMMICH_API_KEY`) or `api_key_file`.
 - `fullscreen` drops the theme's outer margin and row gap for that page. `tap_action`
-  (`home`, `next` or `prev`) is what a tap does on a page without a page switcher.
+  (`home`, `next`, `prev` or `page:<name>`) is what a tap does on a page without a page switcher.
 - Decoding: libjpeg-turbo on Linux (optional, picked up via pkg-config), `esp_new_jpeg` on ESP32.
   Immich previews are often SOF1 JPEGs with a third Huffman table, which the baseline-only ESP32
   decoder rejects. yad re-encodes those losslessly to standard baseline tables before decoding

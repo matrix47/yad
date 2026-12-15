@@ -46,6 +46,8 @@ public:
     // Content size of the first "photo" card on the current page ({0,0} when there is none).
     void photoBoxSize(int &w, int &h) const;
     int hitTestPageSwitcher(int x, int y) const;
+    // The "tap_action" of the card under (x, y), or "" when it has none.
+    std::string hitTestTapAction(int x, int y) const;
     bool hitTestPipeWireErrors(int x, int y, std::string &outMatch, std::string &inMatch) const;
 
     // Full-frame render (requires stripHeight == 0 or >= height).

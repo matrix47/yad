@@ -280,7 +280,8 @@ struct DashboardView::CardState {
         Placeholder,
         PageSwitcher,
         Photo,
-        PipeWireErrors
+        PipeWireErrors,
+        Button
     };
 
     Kind kind = Kind::Spacer;
@@ -381,6 +382,16 @@ int DashboardView::hitTestPageSwitcher(int x, int y) const {
     return -1;
 }
 
+std::string DashboardView::hitTestTapAction(int x, int y) const {
+    for (const auto &st : cards_) {
+        if (!st->col) continue;
+        const Rect &r = st->frameRect;
+        if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
+        return st->col->cardParams.getString("tap_action");
+    }
+    return {};
+}
+
 bool DashboardView::hitTestPipeWireErrors(int x, int y, std::string &outMatch, std::string &inMatch) const {
     for (const auto &st : cards_) {
         if (st->kind != CardState::Kind::PipeWireErrors || !st->col) continue;
@@ -471,6 +482,7 @@ void DashboardView::rebuildPage() {
             else if (t == "spacer") st->kind = CardState::Kind::Spacer;
             else if (t == "photo" || t == "immich_photo") st->kind = CardState::Kind::Photo;
             else if (t == "pipewire_errors") st->kind = CardState::Kind::PipeWireErrors;
+            else if (t == "button") st->kind = CardState::Kind::Button;
             else st->kind = CardState::Kind::Placeholder;
 
             cards_.push_back(std::move(st));
@@ -811,6 +823,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
             case CardState::Kind::Placeholder:
             case CardState::Kind::PageSwitcher:
             case CardState::Kind::Spacer:
+            case CardState::Kind::Button:
                 break;
         }
     }
@@ -1289,6 +1302,21 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                 const IconAsset *ic = (showIcon && !iconName.empty()) ? findIconAsset(iconName, iconSize) : nullptr;
                 const BitmapFont *fnt = findBitmapFont(fontSize, bold);
                 drawIconTextRow(fb_, r, ic, theme.accent, fnt, label, theme.foreground, spacing);
+                break;
+            }
+
+            case CardState::Kind::Button: {
+                // A tap target (see "tap_action"): an icon, centred, with an optional label.
+                const std::string iconName = p.getString("icon", "back");
+                const std::string label = p.getString("label");
+                const int fontSize = p.getInt("font_size", theme.fontSize);
+                const IconAsset *ic = findIconAsset(iconName, p.getInt("icon_size", 12));
+                if (label.empty()) {
+                    if (ic) fb_.drawIcon(r.x + (r.w - ic->size) / 2, r.y + (r.h - ic->size) / 2, *ic, theme.accent);
+                } else {
+                    drawIconTextRow(fb_, r, ic, theme.accent, findBitmapFont(fontSize, p.getBool("bold", false)),
+                                    label, theme.foreground, p.getInt("spacing", 3));
+                }
                 break;
             }
 

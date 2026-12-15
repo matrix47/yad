@@ -41,6 +41,8 @@ static constexpr uint64_t kExporterStaleAfterMs = 15000;
 static constexpr uint64_t kExporterRetryMinMs = 500;
 static constexpr uint64_t kExporterRetryMaxMs = 30000;
 
+static std::string trimLower(std::string s);
+
 YadEngine::YadEngine(IPlatform &platform, int width, int height, PixelFormat format, int stripHeight)
     : platform_(platform), view_(width, height, format, stripHeight) {
     localSys_ = platform_.createLocalSysProvider();
@@ -100,13 +102,30 @@ bool YadEngine::handleTap(int x, int y) {
         if (pipeWire_) pipeWire_->resetErrors(pwOutMatch, pwInMatch);
         return true;
     }
+    if (runTapAction(view_.hitTestTapAction(x, y))) return true;
     if (config_.pages.empty()) return false;
     const int idx = std::clamp(view_.currentPage(), 0, static_cast<int>(config_.pages.size()) - 1);
-    const std::string &action = config_.pages[idx].tapAction;
+    return runTapAction(config_.pages[idx].tapAction);
+}
+
+bool YadEngine::runTapAction(const std::string &action) {
+    if (action.empty()) return false;
     if (action == "home") setPage(0);
     else if (action == "next") nextPage();
     else if (action == "prev") prevPage();
-    else return false;
+    else if (action.rfind("page:", 0) == 0) {
+        // "page:<name>" (case-insensitive) or "page:<index>"
+        const std::string target = trimLower(action.substr(5));
+        for (size_t i = 0; i < config_.pages.size(); ++i) {
+            if (trimLower(config_.pages[i].name) == target || std::to_string(i) == target) {
+                setPage(static_cast<int>(i));
+                return true;
+            }
+        }
+        return false;
+    } else {
+        return false;
+    }
     return true;
 }
 

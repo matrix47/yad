@@ -38,6 +38,8 @@ public:
     void setPage(int idx);
     bool hasPageSwitcher() const;
     bool handleTap(int x, int y);
+    // "home", "next", "prev" or "page:<name|index>"; false when it does nothing.
+    bool runTapAction(const std::string &action);
     int pageCount() const { return view_.pageCount(); }
     int currentPage() const { return view_.currentPage(); }
 
