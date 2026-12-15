@@ -131,23 +131,10 @@ namespace {
 // so the views handed out stay valid while more is added.
 struct ConfigStorage {
     std::deque<std::string> strings;
-    std::unordered_set<std::string_view> stringIndex;
     std::deque<std::vector<ParamEntry>> params;
     std::deque<std::vector<ColumnConfig>> columns;
     std::deque<std::vector<RowConfig>> rows;
     std::vector<PageConfig> pages;
-    // Identical card_params objects (same keys and values in the same order) share one array.
-    std::vector<std::pair<std::string, ParamMap>> paramCache;
-
-    std::string_view str(const char *s) {
-        const std::string_view v(s ? s : "");
-        if (auto it = stringIndex.find(v); it != stringIndex.end()) return *it;
-        strings.emplace_back(v);
-        const std::string_view stored(strings.back());
-        stringIndex.insert(stored);
-        return stored;
-    }
-    std::string_view str(const std::string &s) { return str(s.c_str()); }
 
     template <typename T>
     static Span<T> keep(std::deque<std::vector<T>> &pool, std::vector<T> v) {
@@ -158,14 +145,32 @@ struct ConfigStorage {
     }
 };
 
+// Parse-time state: the storage being filled plus lookup tables that are only needed while
+// parsing, so they live on the stack and not in the config.
+struct PageParser {
+    ConfigStorage &store;
+    std::unordered_set<std::string_view> stringIndex;
+    // Identical card_params objects (same keys and values in the same order) share one array.
+    std::vector<std::pair<std::string, ParamMap>> paramCache;
+
+    std::string_view str(const char *s) {
+        const std::string_view v(s ? s : "");
+        if (auto it = stringIndex.find(v); it != stringIndex.end()) return *it;
+        store.strings.emplace_back(v);
+        const std::string_view stored(store.strings.back());
+        stringIndex.insert(stored);
+        return stored;
+    }
+};
+
 }  // namespace
 
-static std::string_view jsonSv(ConfigStorage &st, const cJSON *obj, const char *key, const char *fallback = "") {
+static std::string_view jsonSv(PageParser &st, const cJSON *obj, const char *key, const char *fallback = "") {
     const cJSON *v = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : nullptr;
     return st.str((v && cJSON_IsString(v) && v->valuestring) ? v->valuestring : fallback);
 }
 
-static ParamMap parseParamMap(ConfigStorage &st, const cJSON *obj) {
+static ParamMap parseParamMap(PageParser &st, const cJSON *obj) {
     if (!obj || !cJSON_IsObject(obj)) return {};
     std::vector<ParamEntry> entries;
     for (const cJSON *child = obj->child; child != nullptr; child = child->next) {
@@ -187,10 +192,10 @@ static ParamMap parseParamMap(ConfigStorage &st, const cJSON *obj) {
         if (it != entries.end()) it->value = pv;
         else entries.push_back({key, pv});
     }
-    return ParamMap(ConfigStorage::keep(st.params, std::move(entries)));
+    return ParamMap(ConfigStorage::keep(st.store.params, std::move(entries)));
 }
 
-static ParamMap internParams(ConfigStorage &st, const cJSON *obj) {
+static ParamMap internParams(PageParser &st, const cJSON *obj) {
     std::string keyText;
     if (obj) {
         if (char *txt = cJSON_PrintUnformatted(obj)) {
@@ -206,7 +211,7 @@ static ParamMap internParams(ConfigStorage &st, const cJSON *obj) {
     return pm;
 }
 
-static Span<RowConfig> parseRows(ConfigStorage &st, const cJSON *rowsArr) {
+static Span<RowConfig> parseRows(PageParser &st, const cJSON *rowsArr) {
     std::vector<RowConfig> rows;
     if (!rowsArr || !cJSON_IsArray(rowsArr)) return {};
     const int rowCount = cJSON_GetArraySize(rowsArr);
@@ -243,11 +248,11 @@ static Span<RowConfig> parseRows(ConfigStorage &st, const cJSON *rowsArr) {
                 col.cardParams = internParams(st, cJSON_GetObjectItemCaseSensitive(co, "card_params"));
                 columns.push_back(col);
             }
-            row.columns = ConfigStorage::keep(st.columns, std::move(columns));
+            row.columns = ConfigStorage::keep(st.store.columns, std::move(columns));
         }
         rows.push_back(row);
     }
-    return ConfigStorage::keep(st.rows, std::move(rows));
+    return ConfigStorage::keep(st.store.rows, std::move(rows));
 }
 
 static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> &out) {
@@ -391,37 +396,36 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
 
     parseNodeExporters(cJSON_GetObjectItemCaseSensitive(root, "node_exporters"), cfg.nodeExporters);
 
-    auto st = std::make_shared<ConfigStorage>();
+    // Only a config with a page tree gets storage: a generated config's settings JSON has none.
     const cJSON *pagesArr = cJSON_GetObjectItemCaseSensitive(root, "pages");
-    if (cJSON_IsArray(pagesArr)) {
-        const int n = cJSON_GetArraySize(pagesArr);
-        for (int i = 0; i < n; ++i) {
-            const cJSON *pObj = cJSON_GetArrayItem(pagesArr, i);
-            if (!cJSON_IsObject(pObj)) continue;
-            PageConfig page;
-            page.name = jsonSv(*st, pObj, "name", "Page");
-            const int pr = jsonInt(pObj, "refresh_ms", 0);
-            page.refreshMs = (pr > 0) ? std::max(100, pr) : 0;
-            page.tapAction = jsonSv(*st, pObj, "tap_action");
-            page.fullscreen = jsonBool(pObj, "fullscreen", false);
-            page.rows = parseRows(*st, cJSON_GetObjectItemCaseSensitive(pObj, "rows"));
-            st->pages.push_back(page);
-        }
-    } else {
-        const cJSON *rowsArr = cJSON_GetObjectItemCaseSensitive(root, "rows");
-        if (cJSON_IsArray(rowsArr)) {
+    const cJSON *rowsArr = cJSON_IsArray(pagesArr) ? nullptr : cJSON_GetObjectItemCaseSensitive(root, "rows");
+    if (cJSON_IsArray(pagesArr) || cJSON_IsArray(rowsArr)) {
+        auto store = std::make_shared<ConfigStorage>();
+        PageParser st{*store, {}, {}};
+        if (cJSON_IsArray(pagesArr)) {
+            const int n = cJSON_GetArraySize(pagesArr);
+            for (int i = 0; i < n; ++i) {
+                const cJSON *pObj = cJSON_GetArrayItem(pagesArr, i);
+                if (!cJSON_IsObject(pObj)) continue;
+                PageConfig page;
+                page.name = jsonSv(st, pObj, "name", "Page");
+                const int pr = jsonInt(pObj, "refresh_ms", 0);
+                page.refreshMs = (pr > 0) ? std::max(100, pr) : 0;
+                page.tapAction = jsonSv(st, pObj, "tap_action");
+                page.fullscreen = jsonBool(pObj, "fullscreen", false);
+                page.rows = parseRows(st, cJSON_GetObjectItemCaseSensitive(pObj, "rows"));
+                store->pages.push_back(page);
+            }
+        } else {
             PageConfig page;
             page.name = "Main";
-            page.rows = parseRows(*st, rowsArr);
-            st->pages.push_back(page);
+            page.rows = parseRows(st, rowsArr);
+            store->pages.push_back(page);
         }
+        store->pages.shrink_to_fit();
+        cfg.pages = Span<PageConfig>(store->pages.data(), store->pages.size());
+        cfg.storage = std::move(store);
     }
-    st->pages.shrink_to_fit();
-    st->paramCache.clear();
-    st->paramCache.shrink_to_fit();
-    st->stringIndex = {};
-    cfg.pages = Span<PageConfig>(st->pages.data(), st->pages.size());
-    cfg.storage = std::move(st);
 
     cJSON_Delete(root);
     out = std::move(cfg);
@@ -435,6 +439,7 @@ bool DashboardConfig::loadFromJson(const std::string &jsonText, DashboardConfig 
 bool DashboardConfig::loadGenerated(const GeneratedDashboard &gen, DashboardConfig &out, std::string *error) {
     DashboardConfig cfg;
     if (!loadFromJson(gen.settingsJson, gen.settingsLen, cfg, error)) return false;
+    // cfggen strips "pages"/"rows" from the settings, so normally no storage was made.
     cfg.pages = gen.pages;
     cfg.storage.reset();
     out = std::move(cfg);
@@ -458,7 +463,7 @@ std::vector<std::string> extractWatchedEntities(const DashboardConfig &config) {
         for (const auto &row : page.rows) {
             for (const auto &col : row.columns) {
                 auto addIf = [&](std::string s) {
-                    if (!s.empty()) set.insert(s);
+                    if (!s.empty()) set.insert(std::move(s));
                 };
                 addIf(col.cardParams.getString("entity"));
                 addIf(col.cardParams.getString("condition_entity"));

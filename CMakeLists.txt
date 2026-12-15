@@ -49,7 +49,13 @@ option(YAD_ENABLE_PIPEWIRE "Enable optional libpipewire-0.3 profiler monitor for
 option(YAD_BUILD_KDE_APPLET "Build the Plasma 6 dashboard applet (needs Qt6 Quick, libplasma, KF6CoreAddons)" OFF)
 option(YAD_BUILD_G19_PLUGIN "Build the Logitech G19 plugin for g19daemon (needs the g19daemon plugin SDK)" OFF)
 option(YAD_BUILD_XFCE_PLUGIN "Build the Xfce 4 panel plugin (needs libxfce4panel-2.0, libxfce4util, GTK 3)" OFF)
-option(YAD_BUILD_TESTS "Build cfggen and check its output against the runtime JSON parser (ctest)" ON)
+# cfggen runs at build time, so the tests need a native build; off by default when cross-compiling.
+if(CMAKE_CROSSCOMPILING)
+    set(_yad_tests_default OFF)
+else()
+    set(_yad_tests_default ON)
+endif()
+option(YAD_BUILD_TESTS "Build cfggen and check its output against the runtime JSON parser (ctest)" ${_yad_tests_default})
 set(YAD_REGEN_ASSETS "AUTO" CACHE STRING "Regenerate C++ asset tables via tools/gen_assets.py (AUTO, ON, OFF)")
 
 find_package(PkgConfig REQUIRED)
@@ -227,7 +233,7 @@ endif()
 if(YAD_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tools/cfggen)
-    file(GLOB YAD_TEST_CONFIGS
+    file(GLOB YAD_TEST_CONFIGS CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/configs/*.json"
         "${CMAKE_CURRENT_SOURCE_DIR}/apps/*/main/dashboard.example.json")
     foreach(cfg IN LISTS YAD_TEST_CONFIGS)

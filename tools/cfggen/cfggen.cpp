@@ -16,8 +16,9 @@
 #include <cJSON.h>
 #endif
 
-#include <cinttypes>
+#include <cmath>
 #include <cstdio>
+#include <stdexcept>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -46,14 +47,18 @@ std::string cStr(std::string_view s) {
 }
 
 std::string sv(std::string_view s) {
+    if (s.empty()) return "std::string_view()";
     return "std::string_view(" + cStr(s) + ", " + std::to_string(s.size()) + ")";
 }
 
 std::string num(double v) {
+    // A JSON number past the double range (1e400) parses to inf; there is no literal for it,
+    // and the layout would convert it to int anyway.
+    if (!std::isfinite(v)) throw std::runtime_error("number out of range");
     char buf[40];
     std::snprintf(buf, sizeof(buf), "%.17g", v);
     std::string s = buf;
-    if (s.find_first_of(".eEn") == std::string::npos) s += ".0";
+    if (s.find_first_of(".eE") == std::string::npos) s += ".0";
     return s;
 }
 
@@ -208,15 +213,23 @@ int main(int argc, char **argv) {
 
     // Everything but the page tree, re-serialized compactly for loadGenerated.
     cJSON *root = cJSON_ParseWithLength(json.data(), json.size());
-    cJSON_DeleteItemFromObjectCaseSensitive(root, "pages");
-    cJSON_DeleteItemFromObjectCaseSensitive(root, "rows");
+    // Delete every copy: a duplicated key would otherwise be parsed (and dropped) at boot.
+    while (cJSON_GetObjectItemCaseSensitive(root, "pages")) cJSON_DeleteItemFromObjectCaseSensitive(root, "pages");
+    while (cJSON_GetObjectItemCaseSensitive(root, "rows")) cJSON_DeleteItemFromObjectCaseSensitive(root, "rows");
     char *settings = cJSON_PrintUnformatted(root);
     const std::string settingsJson = settings ? settings : "{}";
     cJSON_free(settings);
     cJSON_Delete(root);
 
-    const std::string base = inPath.substr(inPath.find_last_of('/') + 1);
-    const std::string src = emit(cfg, settingsJson, symbol, base);
+    const size_t slash = inPath.find_last_of("/\\");
+    const std::string base = slash == std::string::npos ? inPath : inPath.substr(slash + 1);
+    std::string src;
+    try {
+        src = emit(cfg, settingsJson, symbol, base);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "cfggen: %s: %s\n", inPath.c_str(), e.what());
+        return 1;
+    }
 
     // Leave an unchanged file alone, so the build does not recompile it.
     std::string old;

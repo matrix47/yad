@@ -2,7 +2,7 @@
 # ExternalProject by the ESP-IDF apps (cmake/yad_dashboard.cmake), where cJSON comes from
 # ESP-IDF's own sources via CJSON_SOURCE_DIR.
 cmake_minimum_required(VERSION 3.16)
-project(yad_cfggen LANGUAGES C CXX)
+project(yad_cfggen LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,7 @@ add_executable(cfggen
 target_include_directories(cfggen PRIVATE ${_yad_root}/include)
 
 if(CJSON_SOURCE_DIR)
+    enable_language(C)  # only to build cJSON.c; with system libcjson no C compiler is needed
     target_sources(cfggen PRIVATE ${CJSON_SOURCE_DIR}/cJSON.c)
     target_include_directories(cfggen PRIVATE ${CJSON_SOURCE_DIR})
 elseif(TARGET PkgConfig::CJSON)
