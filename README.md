@@ -8,8 +8,9 @@ Zero-Qt, C++17 embedded dashboard engine and preview tool targeting:
 - **WeAct Studio USB displays** (`yad_weact` over USB CDC `1a86:fe0c`, e.g. Display FS V1 0.96" `80×160` & 3.5" `320×480`)
 - **Logitech G19** (`apps/g19_plugin`, a `g19daemon` plugin statically linking `libyad.a`)
 - **KDE Plasma 6** panel / desktop applet (`apps/kde_applet`)
+- **Xfce 4** panel plugin (`apps/xfce_plugin`)
 
-Only the G19 plugin and the Plasma applet use Qt; `libyad` itself does not.
+Only the G19 plugin and the Plasma applet use Qt, and the Xfce plugin GTK 3; `libyad` itself uses neither.
 
 ![YAD default dashboard](docs/screenshot.png)
 
@@ -205,6 +206,30 @@ cut off. The settings are the dashboard JSON (default `~/.config/G19Daemon/dashb
 width, an integer pixel scale and whether to read this machine's `/proc`/NVML. The JSON is reloaded
 when it changes. Click as on the touch screen, scroll to switch pages, or use the context menu.
 Resizing restarts the history graphs.
+
+## Xfce panel plugin
+
+`apps/xfce_plugin` is an Xfce 4.20 panel plugin, "YAD Dashboard" (module `yad-dashboard`), the Plasma
+applet's twin. It needs libxfce4panel-2.0, libxfce4util and GTK 3, and runs out of process
+(`X-XFCE-Internal=FALSE`) on X11, so a crash can't take the panel down.
+
+```bash
+cmake -S . -B build -DYAD_BUILD_XFCE_PLUGIN=ON
+cmake --build build
+sudo cmake --install build --prefix /usr   # then: xfce4-panel -r, and add "YAD Dashboard"
+```
+
+It installs `/usr/lib/xfce4/panel/plugins/libyad-dashboard.so` and
+`/usr/share/xfce4/panel/plugins/yad-dashboard.desktop`. The build also lays out
+`build/xfce4/{lib,share}` so a test panel can load it uninstalled with
+`XDG_DATA_DIRS=$PWD/build/xfce4/share:/usr/share`.
+
+Sizing and settings are the Plasma applet's: in a **deskbar** or vertical panel the plugin spans the
+full panel width (every row of a deskbar, e.g. 6 rows × 42 px = 252 px) and is as tall as the
+configured height; in a horizontal panel it is the configured width. Properties (right click) sets the
+dashboard JSON, height, width, pixel scale and local sensors, saved in
+`~/.config/xfce4/panel/yad-dashboard-<id>.rc`. Click as on the touch screen, scroll to switch pages,
+or use the right-click menu. The JSON is reloaded when it changes.
 
 ## PipeWire errors (`pipewire_errors`)
 
