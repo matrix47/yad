@@ -1,4 +1,5 @@
 #include "yad/providers.hpp"
+#include "yad/ha_values.hpp"
 
 #if __has_include(<cjson/cJSON.h>)
 #include <cjson/cJSON.h>
@@ -403,10 +404,7 @@ void NodeExporterParser::processLine(std::string_view line) {
         std::string_view gpuIdx = "0";
         extractLabel(labels, "gpu", gpuIdx);
         auto &g = curGpus_[std::string(gpuIdx)];
-        if (name == "node_gpu_info") {
-            std::string_view modelSv;
-            if (extractLabel(labels, "model", modelSv)) g.model.assign(modelSv.data(), modelSv.size());
-        } else if (name == "node_gpu_suspended") {
+        if (name == "node_gpu_suspended") {
             g.suspended = (val > 0.5) ? 1 : 0;
         } else if (name == "node_gpu_utilization_ratio") {
             g.utilPct = val * 100.0;
@@ -568,12 +566,11 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     if (sawSystemdFailed_) {
         out.set(pfx + "health.systemd_ok", systemdFailed_ < 0.5);
     }
-    char hb[32];
     if (sawMd_) {
-        // OK = no array degraded and no failed member; detail "5/5" = active/required members.
+        // OK = no array degraded and no failed member; the health.md detail line shows "5/5".
         out.set(pfx + "health.md_ok", mdDegraded_ < 0.5 && mdFailed_ < 0.5);
-        std::snprintf(hb, sizeof(hb), "%.0f/%.0f", mdActive_, mdRequired_);
-        out.set(pfx + "health.md", hb);
+        out.set(pfx + "health.md_active", mdActive_);
+        out.set(pfx + "health.md_required", mdRequired_);
     }
     if (bootTimeSec_ > 0.0 && scrapeTimeSec_ > bootTimeSec_) {
         const long up = static_cast<long>(scrapeTimeSec_ - bootTimeSec_);
@@ -607,7 +604,6 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
             out.set(ap + "up", isUp);
             out.set(ap + "rx_bps", rxBps);
             out.set(ap + "tx_bps", txBps);
-            out.set(ap + "iface", dev);
         }
     }
     if (sawPhysNet) {
@@ -621,7 +617,6 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         for (const auto &[idx, g] : curGpus_) {
             const std::string gp = pfx + "gpu." + idx + ".";
             double memPct = -1.0;
-            if (!g.model.empty()) out.set(gp + "model", g.model);
             out.set(gp + "suspended", g.suspended != 0);
             if (g.utilPct >= 0.0) {
                 out.set(gp + "util", g.utilPct);
@@ -649,7 +644,6 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
             if (g.fanPct >= 0.0) out.set(gp + "fan_pct", g.fanPct);
 
             if (idx == "0") {
-                if (!g.model.empty()) out.set(pfx + "gpu.model", g.model);
                 if (g.utilPct >= 0.0) out.set(pfx + "gpu.util", g.utilPct);
                 if (g.tempC >= 0.0) out.set(pfx + "gpu.temp", g.tempC);
                 if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {
@@ -805,6 +799,24 @@ void HaProtocol::onDisconnected() {
     authenticated_ = false;
 }
 
+// A state as a number or bool; text ("unavailable", "home", "sunny") is an empty value.
+static SnapshotValue haStateValue(const char *text) {
+    std::string_view t = text;
+    while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.remove_prefix(1);
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.remove_suffix(1);
+    if (t == "on" || t == "true") return SnapshotValue::fromBool(true);
+    if (t == "off" || t == "false") return SnapshotValue::fromBool(false);
+    if (!t.empty() && t.size() < 32) {
+        char buf[32];
+        t.copy(buf, t.size());
+        buf[t.size()] = '\0';
+        char *end = nullptr;
+        const double v = std::strtod(buf, &end);
+        if (end == buf + t.size() && std::isfinite(v)) return SnapshotValue::fromDouble(v);
+    }
+    return SnapshotValue{};
+}
+
 static bool applyHaStateAndAttrs(const std::string &entityId,
                                  const cJSON *st,
                                  const cJSON *attrs,
@@ -812,7 +824,15 @@ static bool applyHaStateAndAttrs(const std::string &entityId,
     bool changed = false;
     const std::string baseKey = "ha." + entityId;
     if (cJSON_IsString(st) && st->valuestring) {
-        changed |= states.setIfChanged(baseKey, SnapshotValue::fromString(st->valuestring));
+        changed |= states.setIfChanged(baseKey, haStateValue(st->valuestring));
+        const WeatherCondition cond = weatherConditionFromText(st->valuestring);
+        const std::string condKey = baseKey + ".condition";
+        if (cond != WeatherCondition::None) {
+            changed |= states.setIfChanged(condKey, SnapshotValue::fromDouble(static_cast<double>(cond)));
+        } else if (states.contains(condKey)) {
+            states.erase(condKey);
+            changed = true;
+        }
     } else if (cJSON_IsNumber(st)) {
         changed |= states.setIfChanged(baseKey, SnapshotValue::fromDouble(st->valuedouble));
     } else if (cJSON_IsBool(st)) {
@@ -822,13 +842,15 @@ static bool applyHaStateAndAttrs(const std::string &entityId,
     if (cJSON_IsObject(attrs)) {
         for (const cJSON *a = attrs->child; a != nullptr; a = a->next) {
             if (!a->string) continue;
-            const std::string attrKey = baseKey + "." + a->string;
             if (cJSON_IsString(a) && a->valuestring) {
-                changed |= states.setIfChanged(attrKey, SnapshotValue::fromString(a->valuestring));
+                if (!isHaUnitAttribute(a->string)) continue;  // friendly_name, icon, attribution, ...
+                const int unit = haUnitCode(a->valuestring);
+                if (unit == 0) continue;
+                changed |= states.setIfChanged(baseKey + "." + a->string, SnapshotValue::fromDouble(unit));
             } else if (cJSON_IsNumber(a)) {
-                changed |= states.setIfChanged(attrKey, SnapshotValue::fromDouble(a->valuedouble));
+                changed |= states.setIfChanged(baseKey + "." + a->string, SnapshotValue::fromDouble(a->valuedouble));
             } else if (cJSON_IsBool(a)) {
-                changed |= states.setIfChanged(attrKey, SnapshotValue::fromBool(cJSON_IsTrue(a)));
+                changed |= states.setIfChanged(baseKey + "." + a->string, SnapshotValue::fromBool(cJSON_IsTrue(a)));
             }
         }
     }
@@ -1043,7 +1065,7 @@ void HaProtocol::mergeIntoSnapshot(Snapshot &out) const {
     for (const auto &[k, v] : states_.entries()) {
         if (v.type == SnapshotValue::Type::Double) out.set(k, v.dVal);
         else if (v.type == SnapshotValue::Type::Bool) out.set(k, v.bVal);
-        else if (v.type == SnapshotValue::Type::String) out.set(k, v.sVal);
+        else out.setIfChanged(k, v);  // present, no value: "unavailable" or text
     }
 }
 

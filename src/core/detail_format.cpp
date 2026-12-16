@@ -7,7 +7,7 @@ namespace yad {
 
 namespace {
 
-enum class Kind { None, PctTemp, Load, Mem, Swap, Disk, GpuMem, Power, Uptime, DriveTemp };
+enum class Kind { None, PctTemp, Load, Mem, Swap, Disk, GpuMem, Power, Uptime, DriveTemp, Md };
 
 struct Spec {
     Kind kind = Kind::None;
@@ -41,6 +41,9 @@ Spec classify(std::string_view key) {
     if (endsWith(key, "sys.uptime") && (key.size() == 10 || key[key.size() - 11] == '.')) {
         cut("uptime");
         s.kind = Kind::Uptime;
+    } else if (endsWith(key, "health.md") && (key.size() == 9 || key[key.size() - 10] == '.')) {
+        cut("md");
+        s.kind = Kind::Md;
     } else if (endsWith(key, "drives.temp_detail") && (key.size() == 18 || key[key.size() - 19] == '.')) {
         cut("temp_detail");
         s.kind = Kind::DriveTemp;
@@ -111,6 +114,10 @@ bool detailInputs(std::string_view key, std::vector<std::string> *inputs) {
             break;
         case Kind::Uptime: add("uptime_s"); break;
         case Kind::DriveTemp: add("temp_max"); break;
+        case Kind::Md:
+            add("md_active");
+            add("md_required");
+            break;
         case Kind::None: break;
     }
     return true;
@@ -211,6 +218,12 @@ bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t 
             double t = 0.0;
             if (!num("temp_max", t)) return false;
             std::snprintf(buf, n, "%.0f\xC2\xB0" "C", t);
+            return true;
+        }
+        case Kind::Md: {  // md RAID members: active/required
+            double active = 0.0, required = 0.0;
+            if (!num("md_active", active) || !num("md_required", required)) return false;
+            std::snprintf(buf, n, "%.0f/%.0f", active, required);
             return true;
         }
         case Kind::None: break;

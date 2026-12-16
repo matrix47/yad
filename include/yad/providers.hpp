@@ -132,7 +132,6 @@ private:
     double gpuMemFreeBytes_ = -1.0;
 
     struct NodeGpuSample {
-        std::string model;
         double utilPct = -1.0;
         double tempC = -1.0;
         double memUsedBytes = -1.0;

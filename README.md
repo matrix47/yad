@@ -86,8 +86,9 @@ Besides `cpu.*`, `load.*`, `mem.*`, `swap.*`, `gpu.*`, `net.*` and `disk.*`, nod
 
 - `sys.uptime_s`, from `node_boot_time_seconds` and `node_time_seconds` (the `sys.uptime` detail line
   shows it as `3d22h`, `19h32m`).
-- `health.md_ok` (no md RAID array degraded and no failed member) and `health.md` (`5/5` active/required
-  members), from the `mdadm` collector.
+- `health.md_ok` (no md RAID array degraded and no failed member), `health.md_active` and
+  `health.md_required` (members; the `health.md` detail line shows them as `5/5`), from the `mdadm`
+  collector.
 - `drives.temp_max`: the hottest `drivetemp` sensor, e.g. a `btop_bar` with `"max_value": 60` (the
   `drives.temp_detail` line shows `36°C`).
 - `health.btrfs_ok`, `health.systemd_ok`, `health.volt_ok` as before. The `systemd` collector is large
@@ -100,8 +101,14 @@ Detail lines are not published as text: providers publish numbers and the card f
 (`include/yad/detail_format.hpp`). `detail_source` names it like a key: `cpu.detail` and
 `gpu[.<n>].detail` (`12% 54°C`), `load.detail` (`0.59 4.2G`, from `load.1m` and `cpu.freq_hz`),
 `mem.detail`, `swap.detail`, `disk[.<item>].detail` and `gpu[.<n>].mem_detail` (`3.2/16G`),
-`gpu[.<n>].power_detail` (`180/320W`), `sys.uptime` and `drives.temp_detail`, each with an optional
-host prefix (`matrix.mem.detail`). Any other key shows its value as is. The engine only asks node_exporter for the collectors the cards need (`collect[]`) and
+`gpu[.<n>].power_detail` (`180/320W`), `sys.uptime`, `drives.temp_detail` and `health.md`, each with an optional
+host prefix (`matrix.mem.detail`). Any other key shows its value as is.
+
+The snapshot holds only numbers and bools. Home Assistant states come in as `ha.<entity>`: a number
+(`21.5`), a bool (`on`/`off`), or an empty value for `unavailable` and other text, which a
+`sensor_dot` shows in its unknown colour. A weather condition (`sunny`) goes to
+`ha.<entity>.condition` as a code, unit attributes (`unit_of_measurement`, `temperature_unit`) as a
+unit code, and other text attributes (`friendly_name`) are dropped (`include/yad/ha_values.hpp`). The engine only asks node_exporter for the collectors the cards need (`collect[]`) and
 only keeps the keys some card reads, so unused disks and interfaces cost nothing.
 
 ## Tap actions and buttons

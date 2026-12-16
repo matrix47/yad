@@ -106,12 +106,13 @@ struct SizeSpec {
     double value = 1.0;
 };
 
+// A snapshot value is a number, a bool, or empty (present without a value, e.g. an unavailable
+// Home Assistant entity). There are no strings: text is formatted by the card that shows it.
 struct SnapshotValue {
-    enum class Type { None, Double, Bool, String };
+    enum class Type : uint8_t { None, Double, Bool };
     Type type = Type::None;
-    double dVal = 0.0;
     bool bVal = false;
-    std::string sVal;
+    double dVal = 0.0;
 
     static SnapshotValue fromDouble(double v) {
         SnapshotValue out;
@@ -125,12 +126,6 @@ struct SnapshotValue {
         out.bVal = v;
         return out;
     }
-    static SnapshotValue fromString(std::string v) {
-        SnapshotValue out;
-        out.type = Type::String;
-        out.sVal = std::move(v);
-        return out;
-    }
 
     double asDouble(double fallback = 0.0, bool *ok = nullptr) const {
         if (type == Type::Double) {
@@ -141,17 +136,6 @@ struct SnapshotValue {
             if (ok) *ok = true;
             return bVal ? 1.0 : 0.0;
         }
-        if (type == Type::String && !sVal.empty()) {
-            char *end = nullptr;
-            double v = std::strtod(sVal.c_str(), &end);
-            if (end && end != sVal.c_str()) {
-                while (*end == ' ' || *end == '\t') ++end;
-                if (*end == '\0') {
-                    if (ok) *ok = true;
-                    return v;
-                }
-            }
-        }
         if (ok) *ok = false;
         return fallback;
     }
@@ -159,22 +143,7 @@ struct SnapshotValue {
     bool asBool(bool fallback = false) const {
         if (type == Type::Bool) return bVal;
         if (type == Type::Double) return dVal != 0.0;
-        if (type == Type::String) {
-            if (sVal == "true" || sVal == "on" || sVal == "1") return true;
-            if (sVal == "false" || sVal == "off" || sVal == "0") return false;
-        }
         return fallback;
-    }
-
-    std::string asString() const {
-        if (type == Type::String) return sVal;
-        if (type == Type::Bool) return bVal ? "true" : "false";
-        if (type == Type::Double) {
-            char buf[48];
-            std::snprintf(buf, sizeof(buf), "%.6g", dVal);
-            return std::string(buf);
-        }
-        return {};
     }
 
     bool operator==(const SnapshotValue &o) const {
@@ -183,7 +152,6 @@ struct SnapshotValue {
             case Type::None: return true;
             case Type::Double: return dVal == o.dVal;
             case Type::Bool: return bVal == o.bVal;
-            case Type::String: return sVal == o.sVal;
         }
         return false;
     }
@@ -213,8 +181,9 @@ public:
 
     void set(const std::string &key, double v) { if (keep(key)) map_[key] = SnapshotValue::fromDouble(v); }
     void set(const std::string &key, bool v) { if (keep(key)) map_[key] = SnapshotValue::fromBool(v); }
-    void set(const std::string &key, const std::string &v) { if (keep(key)) map_[key] = SnapshotValue::fromString(v); }
-    void set(const std::string &key, const char *v) { if (keep(key)) map_[key] = SnapshotValue::fromString(v ? v : ""); }
+    // No text values; without these a string literal would silently become a bool.
+    void set(const std::string &key, const std::string &v) = delete;
+    void set(const std::string &key, const char *v) = delete;
 
     bool setIfChanged(const std::string &key, const SnapshotValue &val) {
         auto it = map_.find(key);
@@ -238,11 +207,6 @@ public:
 
     bool getBool(const std::string &key, bool fallback = false) const {
         if (const SnapshotValue *v = find(key)) return v->asBool(fallback);
-        return fallback;
-    }
-
-    std::string getString(const std::string &key, const std::string &fallback = {}) const {
-        if (const SnapshotValue *v = find(key)) return v->asString();
         return fallback;
     }
 

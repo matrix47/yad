@@ -5,7 +5,7 @@
 // Providers only publish numbers; the card formats the detail line from them. Configs keep naming
 // the line by its key, as `detail_source`: "<pfx>cpu.detail", "load.detail", "mem.detail",
 // "swap.detail", "disk[.<item>].detail", "gpu[.<n>].detail", "gpu[.<n>].mem_detail",
-// "gpu[.<n>].power_detail", "sys.uptime", "drives.temp_detail" (<pfx> is an exporter's host
+// "gpu[.<n>].power_detail", "sys.uptime", "drives.temp_detail", "health.md" (<pfx> is an exporter's host
 // prefix such as "matrix."). Those keys are not in the snapshot.
 
 #include "yad/types.hpp"

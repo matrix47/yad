@@ -10,6 +10,7 @@ if(DEFINED ESP_PLATFORM)
             src/core/net_proto.cpp
             src/core/providers.cpp
             src/core/detail_format.cpp
+            src/core/ha_values.cpp
             src/core/engine.cpp
             src/core/generated_assets.cpp
             src/platforms/esp32/esp32_platform.cpp
@@ -110,6 +111,7 @@ add_library(yad STATIC
     src/core/net_proto.cpp
     src/core/providers.cpp
     src/core/detail_format.cpp
+    src/core/ha_values.cpp
     src/core/engine.cpp
     "${YAD_ASSETS_CPP}"
 )
@@ -249,4 +251,8 @@ if(YAD_BUILD_TESTS)
     add_executable(detail_format_test tests/detail_format_test.cpp)
     target_link_libraries(detail_format_test PRIVATE yad)
     add_test(NAME detail_format COMMAND detail_format_test)
+
+    add_executable(ha_values_test tests/ha_values_test.cpp)
+    target_link_libraries(ha_values_test PRIVATE yad)
+    add_test(NAME ha_values COMMAND ha_values_test)
 endif()

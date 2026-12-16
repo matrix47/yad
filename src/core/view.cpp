@@ -1,6 +1,7 @@
 #include "yad/view.hpp"
 #include "yad/assets.hpp"
 #include "yad/detail_format.hpp"
+#include "yad/ha_values.hpp"
 #include "yad/platform.hpp"
 
 #include <algorithm>
@@ -157,18 +158,35 @@ struct WeatherVisual {
     Color tint;
 };
 
-static WeatherVisual weatherConditionVisual(const std::string &cond, Color fallbackTint) {
-    const std::string c = toLower(trim(cond));
-    if (c == "sunny") return {"weather_sunny", Color::rgba(0xf5, 0xc4, 0x51)};
-    if (c == "clear-night") return {"weather_night", Color::rgba(0xa8, 0xc7, 0xfa)};
-    if (c == "partlycloudy") return {"weather_partlycloudy", Color::rgba(0xf5, 0xc4, 0x51)};
-    if (c == "cloudy") return {"weather_cloudy", Color::rgba(0x9f, 0xb3, 0xc8)};
-    if (c == "rainy" || c == "pouring") return {"weather_rainy", Color::rgba(0x00, 0xa5, 0xdb)};
-    if (c.find("lightning") != std::string::npos) return {"weather_lightning", Color::rgba(0xff, 0xd1, 0x66)};
-    if (c.find("snow") != std::string::npos || c == "hail") return {"weather_snowy", Color::rgba(0xdc, 0xee, 0xff)};
-    if (c == "fog") return {"weather_fog", Color::rgba(0x9f, 0xb3, 0xc8)};
-    if (c.find("wind") != std::string::npos) return {"weather_windy", Color::rgba(0x64, 0xd2, 0xff)};
+static WeatherVisual weatherConditionVisual(WeatherCondition c, Color fallbackTint) {
+    switch (c) {
+        case WeatherCondition::Sunny: return {"weather_sunny", Color::rgba(0xf5, 0xc4, 0x51)};
+        case WeatherCondition::ClearNight: return {"weather_night", Color::rgba(0xa8, 0xc7, 0xfa)};
+        case WeatherCondition::PartlyCloudy: return {"weather_partlycloudy", Color::rgba(0xf5, 0xc4, 0x51)};
+        case WeatherCondition::Cloudy: return {"weather_cloudy", Color::rgba(0x9f, 0xb3, 0xc8)};
+        case WeatherCondition::Rainy:
+        case WeatherCondition::Pouring: return {"weather_rainy", Color::rgba(0x00, 0xa5, 0xdb)};
+        case WeatherCondition::Lightning:
+        case WeatherCondition::LightningRainy: return {"weather_lightning", Color::rgba(0xff, 0xd1, 0x66)};
+        case WeatherCondition::Snowy:
+        case WeatherCondition::SnowyRainy:
+        case WeatherCondition::Hail: return {"weather_snowy", Color::rgba(0xdc, 0xee, 0xff)};
+        case WeatherCondition::Fog: return {"weather_fog", Color::rgba(0x9f, 0xb3, 0xc8)};
+        case WeatherCondition::Windy:
+        case WeatherCondition::WindyVariant: return {"weather_windy", Color::rgba(0x64, 0xd2, 0xff)};
+        case WeatherCondition::Exceptional:
+        case WeatherCondition::None: break;
+    }
     return {"weather", fallbackTint};
+}
+
+static WeatherCondition conditionOf(const Snapshot &snapshot, const std::string &entityKey) {
+    return static_cast<WeatherCondition>(static_cast<int>(snapshot.getDouble(entityKey + ".condition", 0.0)));
+}
+
+static bool isFahrenheit(const Snapshot &snapshot, const std::string &unitKey) {
+    static const int kF = haUnitCode("\xC2\xB0" "F");
+    return static_cast<int>(snapshot.getDouble(unitKey, 0.0)) == kF;
 }
 
 static int resolvePixels(const SizeSpec &spec, int availableTotal) {
@@ -576,7 +594,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
 
                 if (!st.hasThrottle || minUpdateMs == 0 || (nowMs - st.lastThrottleMs) >= minUpdateMs) {
                     std::string text = "--" + unit;
-                    std::string cond;
+                    WeatherCondition cond = WeatherCondition::None;
                     const std::string stateKey = "ha." + entity;
                     const std::string tempAttrKey = stateKey + ".temperature";
 
@@ -586,24 +604,24 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                         bool ok = false;
                         double temp = snapshot.getDouble(tempAttrKey, 0.0, &ok);
                         if (ok) {
-                            if (snapshot.getString(stateKey + ".temperature_unit") == "°F" && unit == "°C") {
+                            if (isFahrenheit(snapshot, stateKey + ".temperature_unit") && unit == "°C") {
                                 temp = (temp - 32.0) * 5.0 / 9.0;
                             }
                             text = formatFixed(temp, precision, unit);
                         }
-                        cond = snapshot.getString(stateKey);
+                        cond = conditionOf(snapshot, stateKey);
                     } else if (snapshot.contains(stateKey)) {
                         hasEntityData = true;
                         bool ok = false;
                         double val = snapshot.getDouble(stateKey, 0.0, &ok);
                         if (ok) {
-                            if (snapshot.getString(stateKey + ".unit_of_measurement") == "°F" && unit == "°C") {
+                            if (isFahrenheit(snapshot, stateKey + ".unit_of_measurement") && unit == "°C") {
                                 val = (val - 32.0) * 5.0 / 9.0;
                             }
                             text = formatFixed(val, precision, unit);
                         }
                     }
-                    if (!condEntity.empty()) cond = snapshot.getString("ha." + condEntity);
+                    if (!condEntity.empty()) cond = conditionOf(snapshot, "ha." + condEntity);
                     const WeatherVisual vis = weatherConditionVisual(cond, theme.accent);
                     st.cachedText = text;
                     st.cachedIcon = vis.icon;
@@ -633,12 +651,12 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     if (lastDot != std::string::npos && lastDot > 5) {
                         const auto items = splitSpecItems(rawSource.substr(5, lastDot - 5));
                         double sumUsedGb = 0.0, sumTotalGb = 0.0;
-                        std::vector<std::string> seenDevs;
+                        std::vector<double> seenDevs;
                         for (const auto &it : items) {
                             const std::string dp = resolveMetricKey(p, "disk." + it + ".");
                             if (presenceKey == source) presenceKey = dp + "used_pct";
-                            const std::string dev = snapshot.getString(dp + "dev");
-                            if (!dev.empty()) {
+                            const double dev = snapshot.getDouble(dp + "dev_id", -1.0);
+                            if (dev >= 0.0) {
                                 if (std::find(seenDevs.begin(), seenDevs.end(), dev) != seenDevs.end()) continue;
                                 seenDevs.push_back(dev);
                             }
@@ -670,8 +688,12 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 char detailBuf[48];
                 if (!detailSource.empty() && formatDetail(snapshot, detailSource, detailBuf, sizeof(detailBuf))) {
                     st.cachedText = detailBuf;
-                } else if (!detailSource.empty() && snapshot.contains(detailSource)) {
-                    st.cachedText = snapshot.getString(detailSource);
+                } else if (const SnapshotValue *dv = detailSource.empty() ? nullptr : snapshot.find(detailSource)) {
+                    // Any other key: its value as is.
+                    if (dv->type == SnapshotValue::Type::Double) std::snprintf(detailBuf, sizeof(detailBuf), "%.6g", dv->dVal);
+                    else if (dv->type == SnapshotValue::Type::Bool) std::snprintf(detailBuf, sizeof(detailBuf), "%s", dv->bVal ? "true" : "false");
+                    else detailBuf[0] = '\0';
+                    st.cachedText = detailBuf;
                 } else if (!synthDetail.empty()) {
                     st.cachedText = synthDetail;
                 } else if (unit == "%") {
@@ -698,7 +720,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 double sumUsedGb = 0.0, sumTotalGb = 0.0;
                 bool anyUp = false;
                 std::string firstRxKey;
-                std::vector<std::string> seenDevs;
+                std::vector<double> seenDevs;
 
                 for (const auto &item : items) {
                     const std::string prefix = resolveMetricKey(p, (st.diskMode ? "disk." : "net.") + item + ".");
@@ -706,8 +728,8 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     const std::string txKey = prefix + (st.diskMode ? "wr_bps" : "tx_bps");
                     if (firstRxKey.empty()) firstRxKey = rxKey;
                     if (st.diskMode) {
-                        const std::string dev = snapshot.getString(prefix + "dev");
-                        if (!dev.empty()) {
+                        const double dev = snapshot.getDouble(prefix + "dev_id", -1.0);
+                        if (dev >= 0.0) {
                             if (std::find(seenDevs.begin(), seenDevs.end(), dev) != seenDevs.end()) continue;
                             seenDevs.push_back(dev);
                         }
@@ -785,13 +807,17 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 const int fontSize = std::clamp(p.getInt("font_size", theme.fontSize), 6, 24);
 
                 const std::string key = !source.empty() ? source : (!entity.empty() ? ("ha." + entity) : "");
-                std::string curState = defaultState;
-                if (!key.empty() && snapshot.contains(key)) {
-                    curState = toLower(trim(snapshot.getString(key)));
+                // On: true or 1; off: false or 0; anything else (an empty value: unavailable) is unknown.
+                int on = -1;
+                if (const SnapshotValue *v = key.empty() ? nullptr : snapshot.find(key)) {
+                    if (v->type == SnapshotValue::Type::Bool) on = v->bVal ? 1 : 0;
+                    else if (v->type == SnapshotValue::Type::Double && (v->dVal == 1.0 || v->dVal == 0.0)) on = v->dVal == 1.0 ? 1 : 0;
+                } else if (defaultState == "on" || defaultState == "true" || defaultState == "1") {
+                    on = 1;
+                } else if (defaultState == "off" || defaultState == "false" || defaultState == "0") {
+                    on = 0;
                 }
-                Color ledColor = unknownColor;
-                if (curState == "on" || curState == "true" || curState == "1") ledColor = onColor;
-                else if (curState == "off" || curState == "false" || curState == "0") ledColor = offColor;
+                Color ledColor = on == 1 ? onColor : (on == 0 ? offColor : unknownColor);
                 st.cachedTint = ledColor;
 
                 const int textX = r.x + dotSize + 2;
@@ -832,16 +858,14 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     bool hasEntityData = false;
                     if (!entity.empty() && snapshot.contains(key)) {
                         hasEntityData = true;
-                        const std::string raw = trim(snapshot.getString(key));
-                        if (!raw.empty() && raw != "unavailable" && raw != "unknown") {
-                            bool ok = false;
-                            const double num = snapshot.getDouble(key, 0.0, &ok);
-                            const std::string u = unit.empty() ? snapshot.getString(key + ".unit_of_measurement") : unit;
-                            if (ok) {
-                                valText = formatFixed(num, precision, u);
-                            } else {
-                                valText = raw + u;
-                            }
+                        const SnapshotValue *v = snapshot.find(key);
+                        if (v->type == SnapshotValue::Type::Double) {
+                            const std::string u = unit.empty()
+                                ? std::string(haUnitText(static_cast<int>(snapshot.getDouble(key + ".unit_of_measurement", 0.0))))
+                                : unit;
+                            valText = formatFixed(v->dVal, precision, u);
+                        } else if (v->type == SnapshotValue::Type::Bool) {
+                            valText = v->bVal ? "on" : "off";
                         }
                     }
                     st.cachedText = prefix.empty() ? valText : (prefix + " " + valText);

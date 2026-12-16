@@ -319,6 +319,10 @@ private:
             DiskMeta m;
             m.serial = udevSerialOf(dev);
             m.rotational = readFirstLine("/sys/block/" + dev + "/queue/rotational") == "1";
+            unsigned major = 0, minor = 0;
+            if (std::sscanf(readFirstLine("/sys/block/" + dev + "/dev").c_str(), "%u:%u", &major, &minor) == 2) {
+                m.devId = double((major << 20) | minor);
+            }
             diskMeta_[dev] = std::move(m);
         }
         ::closedir(dir);
@@ -351,7 +355,7 @@ private:
                 out.set(pfx + "rd_bps", rdBps);
                 out.set(pfx + "wr_bps", wrBps);
                 out.set(pfx + "max_bps", maxBps);
-                out.set(pfx + "dev", dev);
+                out.set(pfx + "dev_id", meta.devId);
             }
         }
         for (const auto &[mp, dev] : mountDisk_) {
@@ -361,7 +365,7 @@ private:
             out.set(pfx + "rd_bps", it->second.rdBps);
             out.set(pfx + "wr_bps", it->second.wrBps);
             out.set(pfx + "max_bps", it->second.maxBps);
-            out.set(pfx + "dev", dev);
+            out.set(pfx + "dev_id", devIdOf(dev));
         }
     }
 
@@ -373,7 +377,7 @@ private:
         const auto now = std::chrono::steady_clock::now();
         if (hasDiskSample_ && now - lastDiskTime_ < std::chrono::seconds(5)) {
             for (const auto &kv : diskCache_) writeDiskUsage(out, kv.first, kv.second.used, kv.second.total);
-            for (const auto &[pfx, dev] : diskDevTag_) out.set(pfx + "dev", dev);
+            for (const auto &[pfx, dev] : diskDevTag_) out.set(pfx + "dev_id", devIdOf(dev));
             return;
         }
         lastDiskTime_ = now;
@@ -430,7 +434,14 @@ private:
             }
         }
         for (const auto &kv : diskCache_) writeDiskUsage(out, kv.first, kv.second.used, kv.second.total);
-        for (const auto &[pfx, dev] : diskDevTag_) out.set(pfx + "dev", dev);
+        for (const auto &[pfx, dev] : diskDevTag_) out.set(pfx + "dev_id", devIdOf(dev));
+    }
+
+    // The disk's major:minor as one number; cards use it to count a disk once when a config
+    // names it under several aliases (kernel name, serial, mountpoint).
+    double devIdOf(const std::string &disk) const {
+        auto it = diskMeta_.find(disk);
+        return it != diskMeta_.end() ? it->second.devId : -1.0;
     }
 
     static bool isVirtualNetDevice(const std::string &d) {
@@ -499,7 +510,6 @@ private:
             out.set("net.auto.up", bestUp);
             out.set("net.auto.rx_bps", bestRx);
             out.set("net.auto.tx_bps", bestTx);
-            out.set("net.auto.iface", bestIface);
         }
     }
 
@@ -513,7 +523,7 @@ private:
     std::unordered_map<std::string, NetPrev> prevNet_;
     std::chrono::steady_clock::time_point lastNetTime_;
     struct DiskUsage { double used = 0.0; double total = 0.0; };
-    struct DiskMeta { std::string serial; bool rotational = false; };
+    struct DiskMeta { std::string serial; bool rotational = false; double devId = -1.0; };
     std::unordered_map<std::string, DiskMeta> diskMeta_;
     std::unordered_map<std::string, NetPrev> prevDiskIo_;  // rx = read bytes, tx = written bytes
     std::unordered_map<std::string, DiskUsage> diskCache_;

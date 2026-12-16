@@ -121,7 +121,11 @@ int main() {
 
     // not a detail line, or its numbers are missing
     expect(s, "cpu.total", nullptr);
-    expect(s, "health.md", nullptr);
+    expect(s, "health.md", nullptr);  // no numbers yet
+    s.set("nas.health.md_active", 4.0);
+    s.set("nas.health.md_required", 5.0);
+    expect(s, "nas.health.md", "4/5");
+    expect(s, "nas.health.md_ok", nullptr);
     expect(s, "nohost.mem.detail", nullptr);
     expect(s, "xmem.detail", nullptr);
     expect(s, "gpux.detail", nullptr);
@@ -132,8 +136,9 @@ int main() {
     expectInputs("disk./volume1.detail", {"disk./volume1.used_gb", "disk./volume1.total_gb"});
     expectInputs("gpu.0.power_detail", {"gpu.0.power_w", "gpu.0.power_limit_w"});
     expectInputs("sys.uptime", {"sys.uptime_s"});
-    if (detailInputs("health.md")) {
-        std::printf("FAIL health.md is not a detail line\n");
+    expectInputs("health.md", {"health.md_active", "health.md_required"});
+    if (detailInputs("health.md_ok") || detailInputs("cpu.total")) {
+        std::printf("FAIL health.md_ok / cpu.total are not detail lines\n");
         ++g_failures;
     }
 
