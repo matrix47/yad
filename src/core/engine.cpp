@@ -1,4 +1,5 @@
 #include "yad/engine.hpp"
+#include "yad/detail_format.hpp"
 
 #if __has_include(<cjson/cJSON.h>)
 #include <cjson/cJSON.h>
@@ -391,7 +392,14 @@ static bool buildExporterInterest(const DashboardConfig &cfg, const std::string 
                 if (cp.empty()) addExact("_seq");
                 if (ct == "btop_bar" || ct == "ha_binary" || ct == "sensor_dot") {
                     addExact(stripHost(p.getString("source")));
-                    addExact(stripHost(p.getString("detail_source")));
+                    // A detail line ("mem.detail") is formatted by the card from numeric keys.
+                    const std::string d = stripHost(p.getString("detail_source"));
+                    std::vector<std::string> inputs;
+                    if (detailInputs(d, &inputs)) {
+                        for (const auto &k : inputs) addExact(k);
+                    } else {
+                        addExact(d);
+                    }
                 } else if (ct == "net_activity") {
                     const std::string spec = p.getString("iface", "eth0");
                     size_t pos = 0;

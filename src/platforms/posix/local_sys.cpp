@@ -140,27 +140,17 @@ private:
         }
 
         out.set("cpu.total", cpuPct);
-        char buf[48];
         if (!cpuTempPath_.empty()) {
             const std::string ts = readFirstLine(cpuTempPath_);
             char *end = nullptr;
             const double milliC = std::strtod(ts.c_str(), &end);
-            if (end && end != ts.c_str() && milliC > 0) {
-                const double tempC = milliC / 1000.0;
-                out.set("cpu.temp", tempC);
-                std::snprintf(buf, sizeof(buf), "%d%% %d°C",
-                              static_cast<int>(std::llround(cpuPct)),
-                              static_cast<int>(std::llround(tempC)));
-                out.set("cpu.detail", buf);
-                return;
-            }
+            if (end && end != ts.c_str() && milliC > 0) out.set("cpu.temp", milliC / 1000.0);
         }
-        std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(std::llround(cpuPct)));
-        out.set("cpu.detail", buf);
     }
 
     // Same keys as the node_exporter provider: load.1m, load.pct (1-minute load per online CPU)
-    // and load.detail ("0.59 4.2G", the fastest core's current clock when cpufreq reports one).
+    // and cpu.freq_hz (the fastest core's current clock when cpufreq reports one), which the
+    // load.detail line shows ("0.59 4.2G").
     void sampleLoad(Snapshot &out) {
         const std::string line = readFirstLine("/proc/loadavg");
         char *end = nullptr;
@@ -186,10 +176,7 @@ private:
         for (const auto &path : cpuFreqPaths_) {
             maxKHz = std::max(maxKHz, std::strtod(readFirstLine(path).c_str(), nullptr));
         }
-        char buf[48];
-        if (maxKHz >= 1e5) std::snprintf(buf, sizeof(buf), "%.2f %.1fG", load1, maxKHz / 1e6);
-        else std::snprintf(buf, sizeof(buf), "%.2f", load1);
-        out.set("load.detail", buf);
+        if (maxKHz >= 1e5) out.set("cpu.freq_hz", maxKHz * 1e3);
     }
 
     void sampleMemory(Snapshot &out) {
@@ -215,9 +202,6 @@ private:
             out.set("mem.used_pct", pct);
             out.set("mem.used_gb", usedGb);
             out.set("mem.total_gb", totalGb);
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-            out.set("mem.detail", buf);
         }
         if (swapTotalKb > 0) {
             const uint64_t usedKb = swapTotalKb > swapFreeKb ? (swapTotalKb - swapFreeKb) : 0;
@@ -227,18 +211,16 @@ private:
             out.set("swap.used_pct", pct);
             out.set("swap.used_gb", usedGb);
             out.set("swap.total_gb", totalGb);
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-            out.set("swap.detail", buf);
         } else {
             out.set("swap.used_pct", 0.0);
-            out.set("swap.detail", "0G");
+            out.set("swap.total_gb", 0.0);  // the detail line shows "0G"
         }
     }
 
     void sampleGpu(Snapshot &out) {
         if (!nvmlAttempted_) initNvml();
         if (nvmlReady_) {
+            out.set("gpu.present", true);
             NvmlUtilization util{0, 0};
             if (fnGetUtil_(nvmlDev_, &util) == 0) out.set("gpu.util", double(util.gpu));
             double tempC = -1.0;
@@ -256,15 +238,10 @@ private:
                     const double usedGb = mem.used / (1024.0 * 1024.0 * 1024.0);
                     const double totalGb = mem.total / (1024.0 * 1024.0 * 1024.0);
                     out.set("gpu.mem_pct", pct);
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-                    out.set("gpu.mem_detail", buf);
+                    out.set("gpu.mem_used_gb", usedGb);
+                    out.set("gpu.mem_total_gb", totalGb);
                 }
             }
-            char buf[48];
-            if (tempC >= 0) std::snprintf(buf, sizeof(buf), "%u%% %d°C", util.gpu, static_cast<int>(std::llround(tempC)));
-            else std::snprintf(buf, sizeof(buf), "%u%%", util.gpu);
-            out.set("gpu.detail", buf);
             return;
         }
 
@@ -276,10 +253,8 @@ private:
                 const std::string busyStr = readFirstLine(devBase + "/gpu_busy_percent");
                 if (!busyStr.empty()) {
                     const double busy = std::strtod(busyStr.c_str(), nullptr);
+                    out.set("gpu.present", true);
                     out.set("gpu.util", busy);
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(std::llround(busy)));
-                    out.set("gpu.detail", buf);
 
                     const std::string uStr = readFirstLine(devBase + "/mem_info_vram_used");
                     const std::string tStr = readFirstLine(devBase + "/mem_info_vram_total");
@@ -288,10 +263,8 @@ private:
                         const uint64_t vt = std::strtoull(tStr.c_str(), nullptr, 10);
                         if (vt > 0) {
                             out.set("gpu.mem_pct", (100.0 * vu) / double(vt));
-                            std::snprintf(buf, sizeof(buf), "%.1f/%.0fG",
-                                          vu / (1024.0 * 1024.0 * 1024.0),
-                                          vt / (1024.0 * 1024.0 * 1024.0));
-                            out.set("gpu.mem_detail", buf);
+                            out.set("gpu.mem_used_gb", vu / (1024.0 * 1024.0 * 1024.0));
+                            out.set("gpu.mem_total_gb", vt / (1024.0 * 1024.0 * 1024.0));
                         }
                     }
                     ::closedir(dir);
@@ -302,9 +275,8 @@ private:
         }
 
         out.set("gpu.util", 0.0);
-        out.set("gpu.detail", "N/A");
+        out.set("gpu.present", false);  // the detail lines show "N/A"
         out.set("gpu.mem_pct", 0.0);
-        out.set("gpu.mem_detail", "N/A");
     }
 
     // Map a block device name (partition or whole disk) to its whole-disk name.
@@ -393,7 +365,7 @@ private:
         }
     }
 
-    // Filesystem usage per whole disk: disk.<dev>.{used_pct,used_gb,total_gb,detail}
+    // Filesystem usage per whole disk: disk.<dev>.{used_pct,used_gb,total_gb}
     // (all mounted partitions of the disk summed), the same under disk.<udev serial>.
     // for stable naming, disk.<mountpoint>. for mountpoint lookup (e.g. "/", "/mnt/data"),
     // plus disk.* for "/" to match the node_exporter keys. Usage moves slowly, so only re-stat every few seconds.

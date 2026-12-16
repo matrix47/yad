@@ -64,8 +64,8 @@ in the header when the card is short). Options in `card_params`:
 
 Both the local provider and node_exporter (`diskstats` + `filesystem` collectors) publish, under
 `disk.<serial>.` and `disk.<kernel name>.`: `rd_bps`, `wr_bps`, `max_bps`, and the space used across all
-of the disk's mounted partitions as `used_pct`, `used_gb`, `total_gb` and `detail` (`152/450G`), for
-`btop_bar` cards with `"show_graph": false`.
+of the disk's mounted partitions as `used_pct`, `used_gb` and `total_gb` (the `detail` line shows
+them as `152/450G`), for `btop_bar` cards with `"show_graph": false`.
 
 ## Usage bars
 
@@ -84,16 +84,24 @@ A `color` on the card replaces the thermal colours in every style.
 
 Besides `cpu.*`, `load.*`, `mem.*`, `swap.*`, `gpu.*`, `net.*` and `disk.*`, node_exporter hosts publish:
 
-- `sys.uptime` (`3d22h`, `19h32m`) and `sys.uptime_s`, from `node_boot_time_seconds` and `node_time_seconds`.
+- `sys.uptime_s`, from `node_boot_time_seconds` and `node_time_seconds` (the `sys.uptime` detail line
+  shows it as `3d22h`, `19h32m`).
 - `health.md_ok` (no md RAID array degraded and no failed member) and `health.md` (`5/5` active/required
   members), from the `mdadm` collector.
-- `drives.temp_max` and `drives.temp_detail` (`36°C`): the hottest `drivetemp` sensor, e.g. a `btop_bar`
-  with `"max_value": 60`.
+- `drives.temp_max`: the hottest `drivetemp` sensor, e.g. a `btop_bar` with `"max_value": 60` (the
+  `drives.temp_detail` line shows `36°C`).
 - `health.btrfs_ok`, `health.systemd_ok`, `health.volt_ok` as before. The `systemd` collector is large
   (80-150 KB per scrape) unless node_exporter runs with `--collector.systemd.unit-include`.
 
 A text-only line is a `btop_bar` with `"show_graph": false, "show_bar": false` and the text in
-`detail_source`. The engine only asks node_exporter for the collectors the cards need (`collect[]`) and
+`detail_source`.
+
+Detail lines are not published as text: providers publish numbers and the card formats the line
+(`include/yad/detail_format.hpp`). `detail_source` names it like a key: `cpu.detail` and
+`gpu[.<n>].detail` (`12% 54°C`), `load.detail` (`0.59 4.2G`, from `load.1m` and `cpu.freq_hz`),
+`mem.detail`, `swap.detail`, `disk[.<item>].detail` and `gpu[.<n>].mem_detail` (`3.2/16G`),
+`gpu[.<n>].power_detail` (`180/320W`), `sys.uptime` and `drives.temp_detail`, each with an optional
+host prefix (`matrix.mem.detail`). Any other key shows its value as is. The engine only asks node_exporter for the collectors the cards need (`collect[]`) and
 only keeps the keys some card reads, so unused disks and interfaces cost nothing.
 
 ## Tap actions and buttons

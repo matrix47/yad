@@ -11,7 +11,7 @@
 namespace yad {
 
 // Disk usage keys shared by the local and node_exporter providers:
-// <pfx>used_pct, used_gb, total_gb and detail ("152/447G", "1.6/14.5T").
+// <pfx>used_pct, used_gb and total_gb (the "<pfx>detail" line shows them: "152/447G", "1.6/14.5T").
 void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, double totalBytes);
 // Whole-disk kernel name for a partition name: sdb1 -> sdb, nvme0n1p3 -> nvme0n1, mmcblk0p1 -> mmcblk0.
 std::string diskOfPartition(std::string_view dev);

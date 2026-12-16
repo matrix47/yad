@@ -9,6 +9,7 @@ if(DEFINED ESP_PLATFORM)
             src/core/view.cpp
             src/core/net_proto.cpp
             src/core/providers.cpp
+            src/core/detail_format.cpp
             src/core/engine.cpp
             src/core/generated_assets.cpp
             src/platforms/esp32/esp32_platform.cpp
@@ -108,6 +109,7 @@ add_library(yad STATIC
     src/core/view.cpp
     src/core/net_proto.cpp
     src/core/providers.cpp
+    src/core/detail_format.cpp
     src/core/engine.cpp
     "${YAD_ASSETS_CPP}"
 )
@@ -222,7 +224,7 @@ if(YAD_BUILD_IMMICH)
 endif()
 
 # 9. cfggen (dashboard.json -> C++ for the ESP32 apps) and a check that its output matches the
-#    runtime parser for every committed config.
+#    runtime parser for every committed config; unit tests.
 if(YAD_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tools/cfggen)
@@ -243,4 +245,8 @@ if(YAD_BUILD_TESTS)
         target_link_libraries(cfggen_rt_${id} PRIVATE yad)
         add_test(NAME cfggen_${id} COMMAND cfggen_rt_${id} "${cfg}")
     endforeach()
+
+    add_executable(detail_format_test tests/detail_format_test.cpp)
+    target_link_libraries(detail_format_test PRIVATE yad)
+    add_test(NAME detail_format COMMAND detail_format_test)
 endif()

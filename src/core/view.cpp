@@ -1,5 +1,6 @@
 #include "yad/view.hpp"
 #include "yad/assets.hpp"
+#include "yad/detail_format.hpp"
 #include "yad/platform.hpp"
 
 #include <algorithm>
@@ -666,7 +667,10 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 const double pct = std::clamp((raw / maxVal) * 100.0, 0.0, 100.0);
                 const int pct10 = std::clamp(static_cast<int>(pct * 10.0 + 0.5), 0, 1000);
                 st.cachedPct10 = pct10;
-                if (!detailSource.empty() && snapshot.contains(detailSource)) {
+                char detailBuf[48];
+                if (!detailSource.empty() && formatDetail(snapshot, detailSource, detailBuf, sizeof(detailBuf))) {
+                    st.cachedText = detailBuf;
+                } else if (!detailSource.empty() && snapshot.contains(detailSource)) {
                     st.cachedText = snapshot.getString(detailSource);
                 } else if (!synthDetail.empty()) {
                     st.cachedText = synthDetail;

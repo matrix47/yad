@@ -23,12 +23,6 @@ void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, dou
     out.set(pfx + "used_pct", std::clamp((100.0 * usedBytes) / totalBytes, 0.0, 100.0));
     out.set(pfx + "used_gb", usedGb);
     out.set(pfx + "total_gb", totalGb);
-    char buf[32];
-    if (totalGb >= 1000.0) std::snprintf(buf, sizeof(buf), "%.1f/%.1fT", usedGb / 1024.0, totalGb / 1024.0);
-    else if (totalGb >= 100.0) std::snprintf(buf, sizeof(buf), "%.0f/%.0fG", usedGb, totalGb);
-    else if (totalGb >= 10.0) std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-    else std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", usedGb, totalGb);
-    out.set(pfx + "detail", buf);
 }
 
 std::string diskOfPartition(std::string_view dev) {
@@ -472,16 +466,7 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     out.set(pfx + "_seq", static_cast<double>(pollSeq_));
     if (sawCpu_) {
         out.set(pfx + "cpu.total", cpuPct);
-        char buf[48];
-        if (cpuTempC_ >= 0.0) {
-            out.set(pfx + "cpu.temp", cpuTempC_);
-            std::snprintf(buf, sizeof(buf), "%d%% %d°C",
-                          static_cast<int>(std::llround(cpuPct)),
-                          static_cast<int>(std::llround(cpuTempC_)));
-        } else {
-            std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(std::llround(cpuPct)));
-        }
-        out.set(pfx + "cpu.detail", buf);
+        if (cpuTempC_ >= 0.0) out.set(pfx + "cpu.temp", cpuTempC_);
     }
 
     if (sawLoad_) {
@@ -490,14 +475,8 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         const double loadPct = std::clamp((100.0 * load1) / static_cast<double>(nCpu), 0.0, 100.0);
         out.set(pfx + "load.1m", load1);
         out.set(pfx + "load.pct", loadPct);
-        char buf[48];
         const double freqHz = (maxCpuFreqHz_ >= 1e8) ? maxCpuFreqHz_ : fallbackCpuFreqHz_;
-        if (freqHz >= 1e8) {
-            std::snprintf(buf, sizeof(buf), "%.2f %.1fG", load1, freqHz / 1e9);
-        } else {
-            std::snprintf(buf, sizeof(buf), "%.2f", load1);
-        }
-        out.set(pfx + "load.detail", buf);
+        if (freqHz >= 1e8) out.set(pfx + "cpu.freq_hz", freqHz);
     }
 
     if (sawMem_ && memTotalBytes_ > 0.0) {
@@ -509,13 +488,6 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
         out.set(pfx + "mem.used_pct", pct);
         out.set(pfx + "mem.used_gb", usedGb);
         out.set(pfx + "mem.total_gb", totalGb);
-        char buf[32];
-        if (totalGb < 2.0) {
-            std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", usedGb, totalGb);
-        } else {
-            std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-        }
-        out.set(pfx + "mem.detail", buf);
 
         if (swapTotalBytes_ > 0.0) {
             const double swapUsed = std::max(0.0, swapTotalBytes_ - swapFreeBytes_);
@@ -525,19 +497,9 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
             out.set(pfx + "swap.used_pct", swapPct);
             out.set(pfx + "swap.used_gb", sUsedGb);
             out.set(pfx + "swap.total_gb", sTotalGb);
-            if (sTotalGb < 1.0) {
-                const double sUsedMb = swapUsed / (1024.0 * 1024.0);
-                const double sTotalMb = swapTotalBytes_ / (1024.0 * 1024.0);
-                std::snprintf(buf, sizeof(buf), "%.0f/%.0fM", sUsedMb, sTotalMb);
-            } else if (sTotalGb < 2.0) {
-                std::snprintf(buf, sizeof(buf), "%.1f/%.1fG", sUsedGb, sTotalGb);
-            } else {
-                std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", sUsedGb, sTotalGb);
-            }
-            out.set(pfx + "swap.detail", buf);
         } else {
             out.set(pfx + "swap.used_pct", 0.0);
-            out.set(pfx + "swap.detail", "0G");
+            out.set(pfx + "swap.total_gb", 0.0);  // the detail line shows "0G"
         }
     }
 
@@ -615,17 +577,9 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     }
     if (bootTimeSec_ > 0.0 && scrapeTimeSec_ > bootTimeSec_) {
         const long up = static_cast<long>(scrapeTimeSec_ - bootTimeSec_);
-        out.set(pfx + "sys.uptime_s", static_cast<double>(up));
-        if (up >= 86400) std::snprintf(hb, sizeof(hb), "%ldd%ldh", up / 86400, (up % 86400) / 3600);
-        else if (up >= 3600) std::snprintf(hb, sizeof(hb), "%ldh%02ldm", up / 3600, (up % 3600) / 60);
-        else std::snprintf(hb, sizeof(hb), "%ldm", up / 60);
-        out.set(pfx + "sys.uptime", hb);
+        out.set(pfx + "sys.uptime_s", static_cast<double>(up));  // the "sys.uptime" detail line
     }
-    if (driveTempMaxC_ >= 0.0) {
-        out.set(pfx + "drives.temp_max", driveTempMaxC_);
-        std::snprintf(hb, sizeof(hb), "%.0f\xC2\xB0" "C", driveTempMaxC_);
-        out.set(pfx + "drives.temp_detail", hb);
-    }
+    if (driveTempMaxC_ >= 0.0) out.set(pfx + "drives.temp_max", driveTempMaxC_);
 
     double allNetRxBps = 0.0, allNetTxBps = 0.0;
     bool allNetUp = false, sawPhysNet = false;
@@ -666,24 +620,12 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     if (!curGpus_.empty()) {
         for (const auto &[idx, g] : curGpus_) {
             const std::string gp = pfx + "gpu." + idx + ".";
-            // Built locally (not read back from `out`): a filtered Snapshot may drop the per-GPU keys.
-            std::string detail, memDetail, powerDetail;
             double memPct = -1.0;
             if (!g.model.empty()) out.set(gp + "model", g.model);
             out.set(gp + "suspended", g.suspended != 0);
             if (g.utilPct >= 0.0) {
                 out.set(gp + "util", g.utilPct);
-                char buf[48];
-                if (g.tempC >= 0.0) {
-                    out.set(gp + "temp", g.tempC);
-                    std::snprintf(buf, sizeof(buf), "%d%% %d°C",
-                                  static_cast<int>(std::llround(g.utilPct)),
-                                  static_cast<int>(std::llround(g.tempC)));
-                } else {
-                    std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(std::llround(g.utilPct)));
-                }
-                detail = buf;
-                out.set(gp + "detail", detail);
+                if (g.tempC >= 0.0) out.set(gp + "temp", g.tempC);
             }
             if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {
                 const double pct = (100.0 * g.memUsedBytes) / g.memTotalBytes;
@@ -691,23 +633,15 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
                 const double totalGb = g.memTotalBytes / (1024.0 * 1024.0 * 1024.0);
                 memPct = pct;
                 out.set(gp + "mem_pct", pct);
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-                memDetail = buf;
-                out.set(gp + "mem_detail", memDetail);
+                out.set(gp + "mem_used_gb", usedGb);
+                out.set(gp + "mem_total_gb", totalGb);
             }
             if (g.powerW >= 0.0) {
                 out.set(gp + "power_w", g.powerW);
-                char buf[32];
                 if (g.powerLimitW > 0.0) {
                     out.set(gp + "power_limit_w", g.powerLimitW);
                     out.set(gp + "power_pct", (100.0 * g.powerW) / g.powerLimitW);
-                    std::snprintf(buf, sizeof(buf), "%.0f/%.0fW", g.powerW, g.powerLimitW);
-                } else {
-                    std::snprintf(buf, sizeof(buf), "%.0fW", g.powerW);
                 }
-                powerDetail = buf;
-                out.set(gp + "power_detail", powerDetail);
             }
             if (g.memUtilPct >= 0.0) out.set(gp + "mem_util", g.memUtilPct);
             if (g.encPct >= 0.0) out.set(gp + "enc_pct", g.encPct);
@@ -716,40 +650,22 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
 
             if (idx == "0") {
                 if (!g.model.empty()) out.set(pfx + "gpu.model", g.model);
-                if (g.utilPct >= 0.0) {
-                    out.set(pfx + "gpu.util", g.utilPct);
-                    out.set(pfx + "gpu.detail", detail);
-                }
+                if (g.utilPct >= 0.0) out.set(pfx + "gpu.util", g.utilPct);
                 if (g.tempC >= 0.0) out.set(pfx + "gpu.temp", g.tempC);
                 if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {
                     out.set(pfx + "gpu.mem_pct", memPct);
-                    out.set(pfx + "gpu.mem_detail", memDetail);
+                    out.set(pfx + "gpu.mem_used_gb", g.memUsedBytes / (1024.0 * 1024.0 * 1024.0));
+                    out.set(pfx + "gpu.mem_total_gb", g.memTotalBytes / (1024.0 * 1024.0 * 1024.0));
                 }
                 if (g.powerW >= 0.0) {
                     out.set(pfx + "gpu.power_w", g.powerW);
-                    out.set(pfx + "gpu.power_detail", powerDetail);
+                    if (g.powerLimitW > 0.0) out.set(pfx + "gpu.power_limit_w", g.powerLimitW);
                 }
             }
         }
     } else {
-        if (gpuUtilPct_ >= 0.0) {
-            out.set(pfx + "gpu.util", gpuUtilPct_);
-            char buf[48];
-            if (gpuTempC_ >= 0.0) {
-                out.set(pfx + "gpu.temp", gpuTempC_);
-                std::snprintf(buf, sizeof(buf), "%d%% %d°C",
-                              static_cast<int>(std::llround(gpuUtilPct_)),
-                              static_cast<int>(std::llround(gpuTempC_)));
-            } else {
-                std::snprintf(buf, sizeof(buf), "%d%%", static_cast<int>(std::llround(gpuUtilPct_)));
-            }
-            out.set(pfx + "gpu.detail", buf);
-        } else if (gpuTempC_ >= 0.0) {
-            out.set(pfx + "gpu.temp", gpuTempC_);
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%d°C", static_cast<int>(std::llround(gpuTempC_)));
-            out.set(pfx + "gpu.detail", buf);
-        }
+        if (gpuUtilPct_ >= 0.0) out.set(pfx + "gpu.util", gpuUtilPct_);
+        if (gpuTempC_ >= 0.0) out.set(pfx + "gpu.temp", gpuTempC_);
 
         if (gpuMemUsedBytes_ >= 0.0 && (gpuMemTotalBytes_ > 0.0 || gpuMemFreeBytes_ >= 0.0)) {
             const double total = (gpuMemTotalBytes_ > 0.0) ? gpuMemTotalBytes_ : (gpuMemUsedBytes_ + gpuMemFreeBytes_);
@@ -758,9 +674,8 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
                 const double usedGb = gpuMemUsedBytes_ / (1024.0 * 1024.0 * 1024.0);
                 const double totalGb = total / (1024.0 * 1024.0 * 1024.0);
                 out.set(pfx + "gpu.mem_pct", pct);
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "%.1f/%.0fG", usedGb, totalGb);
-                out.set(pfx + "gpu.mem_detail", buf);
+                out.set(pfx + "gpu.mem_used_gb", usedGb);
+                out.set(pfx + "gpu.mem_total_gb", totalGb);
             }
         }
     }
