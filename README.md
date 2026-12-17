@@ -185,6 +185,9 @@ cmake --build build-stats --target yad_preview
 
 Cards resolve their params and snapshot keys when a page is built and format their text into
 fixed buffers, so preparing and drawing a frame allocate nothing; building a page still does.
+The snapshot is a fixed table of the keys some card reads (collected from every page when the
+config is set): cards read it by key id, a provider writing any other key is ignored, and setting
+a value never allocates.
 
 ## WeAct Studio USB display (`yad_weact`)
 

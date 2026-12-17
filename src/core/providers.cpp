@@ -1144,12 +1144,8 @@ std::string HaProtocol::buildCallService(const std::string &domain,
 }
 
 void HaProtocol::mergeIntoSnapshot(Snapshot &out) const {
-    out.set("ha._connected", connected_);
-    for (const auto &[k, v] : states_.entries()) {
-        if (v.type == SnapshotValue::Type::Double) out.set(k, v.dVal);
-        else if (v.type == SnapshotValue::Type::Bool) out.set(k, v.bVal);
-        else out.setIfChanged(k, v);  // present, no value: "unavailable" or text
-    }
+    out.set("ha._connected", connected_);  // e.g. a sensor_dot showing the link
+    out.mergeFrom(states_);
 }
 
 }  // namespace yad

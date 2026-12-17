@@ -199,6 +199,10 @@ bool YadEngine::loadConfigFromFile(const std::string &path, std::string *error) 
 void YadEngine::setConfig(DashboardConfig config) {
     config_ = std::move(config);
     view_.setConfigRef(&config_);
+    // Only the keys the cards read are kept: in the snapshot, each exporter's staged results and
+    // the Home Assistant states.
+    snapshot_.useKeys(view_.keyTable());
+    haProto_.useKeys(view_.keyTable());
     setupExporters();
     setupHa();
     setupPipeWire();
@@ -396,83 +400,6 @@ static std::vector<DiskSum> collectDiskSums(const DashboardConfig &cfg, const st
     return sums;
 }
 
-static bool buildExporterInterest(const DashboardConfig &cfg, const std::string &exporterName,
-                                  bool isDefaultFallback, bool hasLocalSys, const std::string &pfx,
-                                  KeyFilter &out) {
-    out = KeyFilter{};
-    std::string cp = pfx;  // key prefix of the column being scanned
-    auto addExact = [&](const std::string &raw) {
-        if (raw.empty()) return;
-        const std::string k = cp + raw;
-        if (std::find(out.exact.begin(), out.exact.end(), k) == out.exact.end()) out.exact.push_back(k);
-    };
-    auto addPrefix = [&](const std::string &raw) {
-        const std::string k = cp + raw;
-        if (std::find(out.prefixes.begin(), out.prefixes.end(), k) == out.prefixes.end()) out.prefixes.push_back(k);
-    };
-    auto stripHost = [&](std::string k) {
-        if (!cp.empty() && k.compare(0, cp.size(), cp) == 0) k.erase(0, cp.size());
-        return k;
-    };
-    addExact("_seq");
-    for (const auto &page : cfg.pages) {
-        for (const auto &row : page.rows) {
-            for (const auto &col : row.columns) {
-                if (!columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys)) continue;
-                const std::string ct = trimLower(col.cardType);
-                const ParamMap &p = col.cardParams;
-                // Cards naming a host read "<host>.<key>"; host-less cards (default fallback) read "<key>".
-                const std::string host = trimLower(p.contains("node_exporter") ? p.getString("node_exporter")
-                                                                              : p.getString("source_host"));
-                cp = (host.empty() || host == "local") ? std::string() : pfx;
-                if (cp.empty()) addExact("_seq");
-                DiskSum sum;
-                if (parseDiskSum(diskSumSpec(col, cp), sum)) {
-                    // A disk sum: the card reads only the sum's keys, which the parser computes.
-                    addPrefix("disk." + sum.name + ".");
-                } else if (ct == "btop_bar" || ct == "ha_binary" || ct == "sensor_dot") {
-                    addExact(stripHost(p.getString("source")));
-                    // A detail line ("mem.detail") is formatted by the card from numeric keys.
-                    const std::string d = stripHost(p.getString("detail_source"));
-                    std::vector<std::string> inputs;
-                    if (detailInputs(d, &inputs)) {
-                        for (const auto &k : inputs) addExact(k);
-                    } else {
-                        addExact(d);
-                    }
-                } else if (ct == "net_activity") {
-                    const std::string spec = p.getString("iface", "eth0");
-                    size_t pos = 0;
-                    while (pos <= spec.size()) {
-                        const size_t sep = spec.find_first_of("+,", pos);
-                        const std::string item = trimLower(spec.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos));
-                        if (!item.empty()) addPrefix("net." + item + ".");
-                        if (sep == std::string::npos) break;
-                        pos = sep + 1;
-                    }
-                } else if (ct == "disk_activity") {
-                    const std::string spec = p.getString("disk", "auto");
-                    size_t pos = 0;
-                    while (pos <= spec.size()) {
-                        const size_t sep = spec.find_first_of("+,", pos);
-                        std::string item = spec.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos);
-                        size_t a = 0, b = item.size();
-                        while (a < b && (item[a] == ' ' || item[a] == '\t')) ++a;
-                        while (b > a && (item[b - 1] == ' ' || item[b - 1] == '\t')) --b;
-                        item = item.substr(a, b - a);
-                        if (!item.empty()) addPrefix("disk." + item + ".");
-                        if (sep == std::string::npos) break;
-                        pos = sep + 1;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
 void YadEngine::setupExporters() {
     for (auto &ex : exporters_) {
         if (ex->stream) ex->stream->close();
@@ -510,10 +437,10 @@ void YadEngine::setupExporters() {
         job->useFiltered = t.collectFilter;
         const std::string pfx = (t.name.empty() || t.name == "default") ? std::string() : (t.name + ".");
         job->parser.setPrefix(pfx);
-        if (!pfx.empty() &&
-            buildExporterInterest(config_, t.name, isDefaultFallback, localSys_ != nullptr, pfx, job->interest)) {
-            job->staged.setFilter(&job->interest);
-        }
+        // Its results: the keys under its prefix, or every key for an exporter that also writes
+        // unprefixed keys (the default one, or the fallback for a board without local sensors).
+        job->staged.useKeys((pfx.empty() || isDefaultFallback) ? view_.keyTable()
+                                                               : keySubset(view_.keyTable(), pfx));
         job->parser.setFallbackCpuFreqHz(t.cpuFreqGhz * 1e9);
         job->parser.setLoadBaseline(t.loadBaseline);
         job->diskSums = collectDiskSums(config_, pfx, [&](const ColumnConfig &col) {
@@ -566,8 +493,7 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
                 ex.parser.setLoadBaseline(ex.target.loadBaseline);
                 ex.parser.setDiskSums(ex.diskSums);
                 ex.hasWarmedDelta = false;
-                ex.staged = Snapshot();
-                if (!ex.interest.exact.empty() || !ex.interest.prefixes.empty()) ex.staged.setFilter(&ex.interest);
+                ex.staged.clear();
                 ex.http.releaseBuffers();
                 std::string().swap(ex.txPending);
             }
@@ -755,7 +681,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 const bool defaultFallback = (!localSys_ && idx == 0);
                 ex.staged.clear();
                 ex.parser.endPoll(doneMs / 1000.0, ex.staged, defaultFallback);  // filtered like every poll
-                for (const auto &kv : ex.staged.entries()) snapshot_.setIfChanged(kv.first, kv.second);
+                snapshot_.mergeFrom(ex.staged);
                 ex.staged.clear();
                 ex.hasWarmedDelta = true;
                 ++ex.pollCount;
@@ -802,7 +728,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             // Stale values: drop everything this exporter published (the last poll's staged keys,
             // which include unprefixed fallback copies, plus its prefix) so cards show "--".
             if (!ex.staleCleared && ex.lastSuccessMs != 0 && doneMs - ex.lastSuccessMs >= kExporterStaleAfterMs) {
-                for (const auto &kv : ex.staged.entries()) snapshot_.erase(kv.first);
+                snapshot_.eraseKeysOf(ex.staged);
                 if (!ex.parser.prefix().empty()) snapshot_.erasePrefix(ex.parser.prefix());
                 ex.staged.clear();
                 ex.hasPendingResult = false;
@@ -1211,9 +1137,7 @@ void YadEngine::beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSe
             if (!isStepFrame) continue;
 
             if (ex.hasPendingResult) {
-                for (const auto &kv : ex.staged.entries()) {
-                    snapshot_.setIfChanged(kv.first, kv.second);
-                }
+                snapshot_.mergeFrom(ex.staged);
                 ex.hasPendingResult = false;
                 ++ex.pollCount;
             }

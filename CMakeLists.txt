@@ -11,6 +11,7 @@ if(DEFINED ESP_PLATFORM)
             src/core/providers.cpp
             src/core/detail_format.cpp
             src/core/ha_values.cpp
+            src/core/snapshot.cpp
             src/core/engine.cpp
             src/core/generated_assets.cpp
             src/platforms/esp32/esp32_platform.cpp
@@ -112,6 +113,7 @@ add_library(yad STATIC
     src/core/providers.cpp
     src/core/detail_format.cpp
     src/core/ha_values.cpp
+    src/core/snapshot.cpp
     src/core/engine.cpp
     "${YAD_ASSETS_CPP}"
 )
@@ -260,4 +262,8 @@ if(YAD_BUILD_TESTS)
     add_executable(disk_sum_test tests/disk_sum_test.cpp)
     target_link_libraries(disk_sum_test PRIVATE yad)
     add_test(NAME disk_sum COMMAND disk_sum_test)
+
+    add_executable(snapshot_test tests/snapshot_test.cpp)
+    target_link_libraries(snapshot_test PRIVATE yad)
+    add_test(NAME snapshot COMMAND snapshot_test)
 endif()

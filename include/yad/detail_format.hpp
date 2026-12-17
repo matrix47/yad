@@ -26,9 +26,9 @@ struct DetailLine {
 // Resolves `key`; false (and out.kind == 0) if it is not a detail line.
 bool prepareDetail(std::string_view key, DetailLine &out);
 
-// Formats a resolved line from the snapshot into buf (NUL-terminated); false if its numbers are
-// missing. Builds no strings.
-bool formatDetail(const Snapshot &snapshot, const DetailLine &line, char *buf, size_t bufSize);
+// Formats a line of `kind` into buf (NUL-terminated) from the values of its keys, in
+// DetailLine::keys order (null: missing); false if its numbers are missing. Builds no strings.
+bool formatDetailValues(int kind, const SnapshotValue *const values[3], char *buf, size_t bufSize);
 
 // True if `key` names a detail line. Appends the numeric snapshot keys it is formatted from to
 // `inputs` (if given), so exporters keep them.

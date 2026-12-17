@@ -136,18 +136,18 @@ bool detailInputs(std::string_view key, std::vector<std::string> *inputs) {
     return true;
 }
 
-bool formatDetail(const Snapshot &snap, const DetailLine &line, char *buf, size_t n) {
+bool formatDetailValues(int lineKind, const SnapshotValue *const values[3], char *buf, size_t n) {
     if (n == 0) return false;
     buf[0] = '\0';
-    const Kind kind = static_cast<Kind>(line.kind);
+    const Kind kind = static_cast<Kind>(lineKind);
     if (kind == Kind::None) return false;
     auto num = [&](int i, double &out) {
         bool ok = false;
-        out = snap.getDouble(line.keys[i], 0.0, &ok);
+        out = values[i] ? values[i]->asDouble(0.0, &ok) : 0.0;
         return ok;
     };
     // A provider that knows there is no such device says so with "<base>present" = false.
-    auto absent = [&](int i) { return snap.contains(line.keys[i]) && !snap.getBool(line.keys[i], true); };
+    auto absent = [&](int i) { return values[i] && !values[i]->asBool(true); };
 
     switch (kind) {
         case Kind::PctTemp: {
@@ -245,7 +245,10 @@ bool formatDetail(const Snapshot &snap, const DetailLine &line, char *buf, size_
 bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t n) {
     if (n > 0) buf[0] = '\0';
     DetailLine line;
-    return prepareDetail(key, line) && formatDetail(snap, line, buf, n);
+    if (!prepareDetail(key, line)) return false;
+    const SnapshotValue *values[3];
+    for (int i = 0; i < 3; ++i) values[i] = line.keys[i].empty() ? nullptr : snap.find(line.keys[i]);
+    return formatDetailValues(line.kind, values, buf, n);
 }
 
 }  // namespace yad

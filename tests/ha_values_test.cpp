@@ -94,9 +94,9 @@ int main() {
     expectEmpty(s3, "ha.weather.home");
     expectMissing(s3, "ha.weather.home.condition");
 
-    for (const auto &kv : s3.entries()) {
-        if (kv.first.find("friendly_name") != std::string::npos) fail("text attribute kept: " + kv.first);
-    }
+    s3.forEach([&](std::string_view key, const SnapshotValue &) {
+        if (key.find("friendly_name") != std::string_view::npos) fail("text attribute kept: " + std::string(key));
+    });
 
     if (weatherConditionFromText("clear-night") != WeatherCondition::ClearNight) fail("clear-night");
     if (weatherConditionFromText("home") != WeatherCondition::None) fail("home is no condition");

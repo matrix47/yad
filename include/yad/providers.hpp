@@ -200,6 +200,8 @@ public:
                                  const std::string &entityId,
                                  const std::string &serviceDataJson = "{}");
 
+    // Keeps only the "ha." keys of `keys` (the ones cards read).
+    void useKeys(const std::shared_ptr<const KeyTable> &keys) { states_.useKeys(keySubset(keys, "ha.")); }
     void mergeIntoSnapshot(Snapshot &out) const;
     // Forgets every entity state, e.g. once the connection has been down too long to trust them.
     void clearStates() { states_.clear(); }

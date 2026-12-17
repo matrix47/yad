@@ -30,6 +30,9 @@ public:
 
     void setConfig(const DashboardConfig &config);
     void setConfigRef(const DashboardConfig *config);
+    // The snapshot keys the config's cards read (all pages), built when the config is set. A
+    // snapshot using this table is read by key id; any other snapshot is read by key name.
+    std::shared_ptr<const KeyTable> keyTable() const { return keys_; }
     const DashboardConfig &config() const { return activeConfig_ ? *activeConfig_ : ownedConfig_; }
 
     int pageCount() const { return static_cast<int>(config().pages.size()); }
@@ -68,12 +71,14 @@ public:
 
 private:
     void rebuildPage();
+    void buildKeyTable();
 
     DashboardConfig ownedConfig_;
     const DashboardConfig *activeConfig_ = &ownedConfig_;
     int currentPage_ = 0;
     std::tm frameTm_{};
     Framebuffer fb_;
+    std::shared_ptr<KeyTable> keys_;
     std::vector<std::unique_ptr<CardState>> cards_;
     bool released_ = false;
     IPipeWireProvider *pipeWire_ = nullptr;

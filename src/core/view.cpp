@@ -247,13 +247,47 @@ WeatherVisual weatherConditionVisual(WeatherCondition c, Color fallbackTint) {
     return {"weather", fallbackTint};
 }
 
-WeatherCondition conditionOf(const Snapshot &snapshot, const std::string &conditionKey) {
-    return static_cast<WeatherCondition>(static_cast<int>(snapshot.getDouble(conditionKey, 0.0)));
+// A card's snapshot key ids: added to the table while a config's keys are collected, looked up
+// when a page is built. An empty name is no key.
+struct KeyResolver {
+    KeyTable *build = nullptr;
+    const KeyTable *lookup = nullptr;
+    KeyId operator()(std::string_view name) const {
+        if (name.empty()) return -1;
+        if (build) return build->add(name);
+        return lookup ? lookup->find(name) : -1;
+    }
+};
+
+// Reads cards' keys from a snapshot: by id when it uses the view's key table, else by name.
+struct KeyReader {
+    const Snapshot &snapshot;
+    const KeyTable *keys;
+    bool sameTable;
+
+    const SnapshotValue *find(KeyId id) const {
+        if (id < 0 || !keys) return nullptr;
+        return sameTable ? snapshot.find(id) : snapshot.find(keys->key(id));
+    }
+    bool has(KeyId id) const { return find(id) != nullptr; }
+    double num(KeyId id, double fallback = 0.0, bool *ok = nullptr) const {
+        if (const SnapshotValue *v = find(id)) return v->asDouble(fallback, ok);
+        if (ok) *ok = false;
+        return fallback;
+    }
+    bool flag(KeyId id, bool fallback = false) const {
+        const SnapshotValue *v = find(id);
+        return v ? v->asBool(fallback) : fallback;
+    }
+};
+
+WeatherCondition conditionOf(const KeyReader &rd, KeyId conditionKey) {
+    return static_cast<WeatherCondition>(static_cast<int>(rd.num(conditionKey, 0.0)));
 }
 
-bool isFahrenheit(const Snapshot &snapshot, const std::string &unitKey) {
+bool isFahrenheit(const KeyReader &rd, KeyId unitKey) {
     static const int kF = haUnitCode("\xC2\xB0" "F");
-    return static_cast<int>(snapshot.getDouble(unitKey, 0.0)) == kF;
+    return static_cast<int>(rd.num(unitKey, 0.0)) == kF;
 }
 
 int resolvePixels(const SizeSpec &spec, int availableTotal) {
@@ -321,19 +355,15 @@ void drawIconTextRow(Framebuffer &fb,
 }
 
 // True when a new sample arrived: the source's "_seq" moved on (or, without one, the value is there).
-bool consumeMetricSample(const Snapshot &snapshot,
-                         const std::string &seqKey,
-                         const std::string &presenceKey,
-                         bool &hasSeq,
-                         double &lastSeq) {
-    if (snapshot.contains(seqKey)) {
-        const double seq = snapshot.getDouble(seqKey, -1.0);
+bool consumeMetricSample(const KeyReader &rd, KeyId seqKey, KeyId presenceKey, bool &hasSeq, double &lastSeq) {
+    if (rd.has(seqKey)) {
+        const double seq = rd.num(seqKey, -1.0);
         if (hasSeq && seq == lastSeq) return false;
         lastSeq = seq;
         hasSeq = true;
         return true;
     }
-    return presenceKey.empty() || snapshot.contains(presenceKey);
+    return presenceKey < 0 || rd.has(presenceKey);
 }
 
 std::vector<Rect> computePageTabRects(const Rect &r, int count, int gap) {
@@ -411,8 +441,8 @@ struct ClockCard : CardState {
 
 struct WeatherCard : CardState {
     WeatherCard() : CardState(Kind::Weather) {}
-    std::string stateKey, tempKey, tempUnitKey, uomKey, conditionKey;
-    std::string condEntityConditionKey;  // "condition_entity": its condition wins
+    KeyId stateKey = -1, tempKey = -1, tempUnitKey = -1, uomKey = -1, conditionKey = -1;
+    KeyId condEntityConditionKey = -1;  // "condition_entity": its condition wins
     std::string_view unit;
     bool unitIsCelsius = false;
     int precision = 1;
@@ -433,12 +463,13 @@ struct BtopBarCard : CardState {
     BtopBarCard() : CardState(Kind::BtopBar) {}
     enum class BarStyle { Segments, Solid, Gradient, Rail };
 
-    std::string valueKey;  // the source, or a disk sum's used_pct; its presence means "has data"
+    KeyId valueKey = -1;  // the source, or a disk sum's used_pct; its presence means "has data"
     bool diskSum = false;
-    std::string usedGbKey, totalGbKey;  // disk sum only
-    std::string seqKey;
-    std::string detailKey;
-    DetailLine detail;
+    KeyId usedGbKey = -1, totalGbKey = -1;  // disk sum only
+    KeyId seqKey = -1;
+    KeyId detailKey = -1;
+    int detailKind = 0;  // a detail line (DetailLine::kind), formatted from detailInputs
+    KeyId detailInputs[3] = {-1, -1, -1};
     std::string_view unit;
     bool unitIsPct = true;
     double maxVal = 100.0;
@@ -463,11 +494,11 @@ struct ActivityCard : CardState {
     enum class Scale { Log, Window, Linear, Other };  // Other: log graph, quarter grid lines
 
     struct Item {
-        std::string rx, tx, usedGb, totalGb, maxBps, up;
+        KeyId rx = -1, tx = -1, usedGb = -1, totalGb = -1, maxBps = -1, up = -1;
     };
     bool diskMode = false;  // disk_activity: read/write instead of rx/tx
     std::vector<Item> items;
-    std::string seqKey;
+    KeyId seqKey = -1;
     double fixedMaxBps = 0.0;  // from max_mbps / max_mbs; 0: auto
     bool showUsage = false;
 
@@ -500,7 +531,7 @@ struct SensorDotCard : CardState {
     SensorDotCard() : CardState(Kind::SensorDot) {}
     enum class Overflow { Clip, Scroll, Elide };
 
-    std::string key;
+    KeyId key = -1;
     int defaultOn = -1;  // the state shown while the key is missing
     Color onColor, offColor, unknownColor;
     int dotSize = 5;
@@ -520,7 +551,7 @@ struct SensorDotCard : CardState {
 
 struct HaSensorCard : IconTextCard {
     HaSensorCard() : IconTextCard(Kind::HaSensor) {}
-    std::string key, uomKey;  // empty: no entity
+    KeyId key = -1, uomKey = -1;  // -1: no entity
     std::string_view prefix, unit;
     int precision = 1;
     uint64_t minUpdateMs = 10000;
@@ -554,6 +585,8 @@ struct PipeWireCard : CardState {
     const IconAsset *icon = nullptr;
     const BitmapFont *valFont = nullptr, *boldFont = nullptr;
     Color alertColor, iconColor, labelColor;
+    // Without a live PipeWire provider: pw.connected, pw.out.{1m,10m,total}, pw.in.{1m,10m,total}
+    KeyId pwKeys[7] = {-1, -1, -1, -1, -1, -1, -1};
     PipeWireErrorCounts counts;
 };
 
@@ -589,7 +622,8 @@ std::unique_ptr<CardState> makeCard(std::string_view type) {
 }
 
 // Everything a card reads from its params, resolved once for its rect.
-void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb, int currentPage) {
+void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb, int currentPage,
+               const KeyResolver &keys) {
     const ThemeConfig &theme = cfg.theme;
     const ParamMap &p = st.col->cardParams;
     const Rect &r = st.contentRect;
@@ -611,13 +645,14 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
 
         case Kind::Weather: {
             auto &c = static_cast<WeatherCard &>(st);
-            c.stateKey = "ha." + std::string(p.getText("entity", "weather.home"));
-            c.tempKey = c.stateKey + ".temperature";
-            c.tempUnitKey = c.stateKey + ".temperature_unit";
-            c.uomKey = c.stateKey + ".unit_of_measurement";
-            c.conditionKey = c.stateKey + ".condition";
+            const std::string stateKey = "ha." + std::string(p.getText("entity", "weather.home"));
+            c.stateKey = keys(stateKey);
+            c.tempKey = keys(stateKey + ".temperature");
+            c.tempUnitKey = keys(stateKey + ".temperature_unit");
+            c.uomKey = keys(stateKey + ".unit_of_measurement");
+            c.conditionKey = keys(stateKey + ".condition");
             if (const std::string_view ce = p.getText("condition_entity"); !ce.empty()) {
-                c.condEntityConditionKey = "ha." + std::string(ce) + ".condition";
+                c.condEntityConditionKey = keys("ha." + std::string(ce) + ".condition");
             }
             c.unit = p.getText("unit", "°C");
             c.unitIsCelsius = c.unit == "°C";
@@ -635,7 +670,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
         case Kind::BtopBar: {
             auto &c = static_cast<BtopBarCard &>(st);
             const std::string_view rawSource = p.getText("source");
-            c.valueKey = resolveMetricKey(p, rawSource);
+            std::string valueKey = resolveMetricKey(p, rawSource);
             // A disk sum ("disk.<a+b>.used_pct"): the provider publishes it under disk.<a+b>.,
             // each filesystem counted once; the detail line shows used/total.
             DiskSum sum;
@@ -644,13 +679,18 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
                 parseDiskSum(rawSource.substr(5, lastDot - 5), sum)) {
                 const std::string dp = resolveMetricKey(p, "disk." + sum.name + ".");
                 c.diskSum = true;
-                c.valueKey = dp + "used_pct";
-                c.usedGbKey = dp + "used_gb";
-                c.totalGbKey = dp + "total_gb";
+                valueKey = dp + "used_pct";
+                c.usedGbKey = keys(dp + "used_gb");
+                c.totalGbKey = keys(dp + "total_gb");
             }
-            c.seqKey = resolveMetricKey(p, "_seq");
-            c.detailKey = resolveMetricKey(p, p.getText("detail_source"));
-            if (!c.detailKey.empty()) prepareDetail(c.detailKey, c.detail);
+            c.valueKey = keys(valueKey);
+            c.seqKey = keys(resolveMetricKey(p, "_seq"));
+            const std::string detailKey = resolveMetricKey(p, p.getText("detail_source"));
+            c.detailKey = keys(detailKey);
+            if (DetailLine line; !detailKey.empty() && prepareDetail(detailKey, line)) {
+                c.detailKind = line.kind;
+                for (int i = 0; i < 3; ++i) c.detailInputs[i] = keys(line.keys[i]);
+            }
             c.unit = p.getText("unit", "%");
             c.unitIsPct = c.unit == "%";
             c.maxVal = std::max(0.001, p.getDouble("max_value", 100.0));
@@ -692,11 +732,19 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             for (const std::string_view item : items) {
                 const std::string prefix =
                     resolveMetricKey(p, std::string(c.diskMode ? "disk." : "net.").append(item).append(1, '.'));
-                c.items.push_back({prefix + (c.diskMode ? "rd_bps" : "rx_bps"),
-                                   prefix + (c.diskMode ? "wr_bps" : "tx_bps"),
-                                   prefix + "used_gb", prefix + "total_gb", prefix + "max_bps", prefix + "up"});
+                ActivityCard::Item it;
+                it.rx = keys(prefix + (c.diskMode ? "rd_bps" : "rx_bps"));
+                it.tx = keys(prefix + (c.diskMode ? "wr_bps" : "tx_bps"));
+                if (c.diskMode) {
+                    it.usedGb = keys(prefix + "used_gb");
+                    it.totalGb = keys(prefix + "total_gb");
+                    it.maxBps = keys(prefix + "max_bps");
+                } else {
+                    it.up = keys(prefix + "up");
+                }
+                c.items.push_back(it);
             }
-            c.seqKey = resolveMetricKey(p, "_seq");
+            c.seqKey = keys(resolveMetricKey(p, "_seq"));
             // Scale top: net "max_mbps" is Mbit/s; disk "max_mbs" is MB/s, else the provider's
             // per-device hint (HDD / SATA SSD / NVMe), else 1 Gbit/s.
             if (c.diskMode) {
@@ -746,7 +794,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             auto &c = static_cast<SensorDotCard &>(st);
             const std::string_view entity = p.getText("entity");
             const std::string source = resolveMetricKey(p, p.getText("source"));
-            c.key = !source.empty() ? source : (!entity.empty() ? "ha." + std::string(entity) : std::string());
+            c.key = keys(!source.empty() ? source : (!entity.empty() ? "ha." + std::string(entity) : std::string()));
             const std::string_view defaultState = p.getText("default_state", "unknown");
             if (iequals(defaultState, "on") || iequals(defaultState, "true") || defaultState == "1") c.defaultOn = 1;
             else if (iequals(defaultState, "off") || iequals(defaultState, "false") || defaultState == "0") c.defaultOn = 0;
@@ -775,8 +823,9 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             auto &c = static_cast<HaSensorCard &>(st);
             const std::string_view entity = p.getText("entity");
             if (!entity.empty()) {
-                c.key = "ha." + std::string(entity);
-                c.uomKey = c.key + ".unit_of_measurement";
+                const std::string key = "ha." + std::string(entity);
+                c.key = keys(key);
+                c.uomKey = keys(key + ".unit_of_measurement");
             }
             c.prefix = p.getText("prefix");
             c.unit = p.getText("unit");
@@ -848,6 +897,9 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             auto &c = static_cast<PipeWireCard &>(st);
             c.outMatch = std::string(p.getText("out_match", "alsa_output."));
             c.inMatch = std::string(p.getText("in_match", "alsa_input."));
+            static const char *const kPwKeys[7] = {"pw.connected", "pw.out.1m", "pw.out.10m", "pw.out.total",
+                                                   "pw.in.1m", "pw.in.10m", "pw.in.total"};
+            for (int i = 0; i < 7; ++i) c.pwKeys[i] = keys(kPwKeys[i]);
             const int defaultFontSize = (!p.contains("font_size") && (r.h < 28 || r.w < 126)) ? 12 : theme.fontSize;
             const int fontSize = std::clamp(p.getInt("font_size", defaultFontSize), 6, 24);
             const int iconSize = std::clamp(p.getInt("icon_size", fontSize), 8, 24);
@@ -889,6 +941,7 @@ void DashboardView::setConfig(const DashboardConfig &config) {
     ownedConfig_ = config;
     activeConfig_ = &ownedConfig_;
     if (currentPage_ >= static_cast<int>(this->config().pages.size())) currentPage_ = 0;
+    buildKeyTable();
     rebuildPage();
 }
 
@@ -896,6 +949,7 @@ void DashboardView::setConfigRef(const DashboardConfig *config) {
     ownedConfig_ = DashboardConfig{};
     activeConfig_ = config ? config : &ownedConfig_;
     if (currentPage_ >= static_cast<int>(this->config().pages.size())) currentPage_ = 0;
+    buildKeyTable();
     rebuildPage();
 }
 
@@ -988,6 +1042,24 @@ bool DashboardView::hitTestPipeWireErrors(int x, int y, std::string &outMatch, s
     return false;
 }
 
+void DashboardView::buildKeyTable() {
+    // Every card of every page, set up once to collect the keys it reads.
+    auto table = std::make_shared<KeyTable>();
+    const KeyResolver collect{table.get(), nullptr};
+    const auto &cfg = config();
+    for (size_t pi = 0; pi < cfg.pages.size(); ++pi) {
+        for (const auto &row : cfg.pages[pi].rows) {
+            for (const auto &col : row.columns) {
+                std::unique_ptr<CardState> st = makeCard(col.cardType);
+                st->col = &col;
+                st->contentRect = {0, 0, fb_.width(), fb_.height()};
+                setupCard(*st, cfg, fb_, static_cast<int>(pi), collect);
+            }
+        }
+    }
+    keys_ = std::move(table);
+}
+
 void DashboardView::rebuildPage() {
     cards_.clear();
     if (released_) return;
@@ -1051,7 +1123,7 @@ void DashboardView::rebuildPage() {
                 std::max(0, fh - m.top - m.bottom)
             };
 
-            setupCard(*st, cfg, fb_, currentPage_);
+            setupCard(*st, cfg, fb_, currentPage_, KeyResolver{nullptr, keys_.get()});
             cards_.push_back(std::move(st));
             curX += cellW + row.gap;
         }
@@ -1064,6 +1136,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
     localtime_r(&nowWallSec, &frameTm_);
 
     const ThemeConfig &theme = config().theme;
+    const KeyReader rd{snapshot, keys_.get(), snapshot.keyTable() == keys_.get()};
 
     for (auto &stPtr : cards_) {
         CardState &st = *stPtr;
@@ -1084,25 +1157,25 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 c.text.set(c.placeholder.view());
                 WeatherCondition cond = WeatherCondition::None;
                 bool hasEntityData = false;
-                if (snapshot.contains(c.tempKey)) {
+                if (rd.has(c.tempKey)) {
                     hasEntityData = true;
                     bool ok = false;
-                    double temp = snapshot.getDouble(c.tempKey, 0.0, &ok);
+                    double temp = rd.num(c.tempKey, 0.0, &ok);
                     if (ok) {
-                        if (c.unitIsCelsius && isFahrenheit(snapshot, c.tempUnitKey)) temp = (temp - 32.0) * 5.0 / 9.0;
+                        if (c.unitIsCelsius && isFahrenheit(rd, c.tempUnitKey)) temp = (temp - 32.0) * 5.0 / 9.0;
                         formatFixed(c.text, temp, c.precision, c.unit);
                     }
-                    cond = conditionOf(snapshot, c.conditionKey);
-                } else if (snapshot.contains(c.stateKey)) {
+                    cond = conditionOf(rd, c.conditionKey);
+                } else if (rd.has(c.stateKey)) {
                     hasEntityData = true;
                     bool ok = false;
-                    double val = snapshot.getDouble(c.stateKey, 0.0, &ok);
+                    double val = rd.num(c.stateKey, 0.0, &ok);
                     if (ok) {
-                        if (c.unitIsCelsius && isFahrenheit(snapshot, c.uomKey)) val = (val - 32.0) * 5.0 / 9.0;
+                        if (c.unitIsCelsius && isFahrenheit(rd, c.uomKey)) val = (val - 32.0) * 5.0 / 9.0;
                         formatFixed(c.text, val, c.precision, c.unit);
                     }
                 }
-                if (!c.condEntityConditionKey.empty()) cond = conditionOf(snapshot, c.condEntityConditionKey);
+                if (c.condEntityConditionKey >= 0) cond = conditionOf(rd, c.condEntityConditionKey);
                 const WeatherVisual vis = weatherConditionVisual(cond, theme.accent);
                 c.icon = findIconAsset(vis.icon, c.iconSize);
                 c.tint = vis.tint;
@@ -1116,16 +1189,16 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
             case Kind::BtopBar: {
                 if (r.w < 16 || r.h < 14) break;
                 auto &c = static_cast<BtopBarCard &>(st);
-                const double raw = snapshot.getDouble(c.valueKey, 0.0);
+                const double raw = rd.num(c.valueKey, 0.0);
                 TextBuf<32> synthDetail;
                 if (c.diskSum) {
-                    const double totalGb = snapshot.getDouble(c.totalGbKey, 0.0);
-                    if (totalGb > 0.0) formatCapacityGiB(synthDetail, snapshot.getDouble(c.usedGbKey, 0.0), totalGb);
+                    const double totalGb = rd.num(c.totalGbKey, 0.0);
+                    if (totalGb > 0.0) formatCapacityGiB(synthDetail, rd.num(c.usedGbKey, 0.0), totalGb);
                 }
 
                 // No value at all (provider not up yet, or its data was dropped as stale): show "--"
                 // and an empty graph rather than a plausible-looking 0%.
-                if (!c.valueKey.empty() && !snapshot.contains(c.valueKey) && synthDetail.empty()) {
+                if (c.valueKey >= 0 && !rd.has(c.valueKey) && synthDetail.empty()) {
                     c.pct10 = 0;
                     c.text.set("--");
                     c.history.clear();
@@ -1136,9 +1209,11 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 const double pct = std::clamp((raw / c.maxVal) * 100.0, 0.0, 100.0);
                 const int pct10 = std::clamp(static_cast<int>(pct * 10.0 + 0.5), 0, 1000);
                 c.pct10 = pct10;
-                if (c.detail.kind != 0 && formatDetail(snapshot, c.detail, c.text.s, sizeof(c.text.s))) {
+                const SnapshotValue *inputs[3] = {rd.find(c.detailInputs[0]), rd.find(c.detailInputs[1]),
+                                                  rd.find(c.detailInputs[2])};
+                if (c.detailKind != 0 && formatDetailValues(c.detailKind, inputs, c.text.s, sizeof(c.text.s))) {
                     // a detail line
-                } else if (const SnapshotValue *dv = c.detailKey.empty() ? nullptr : snapshot.find(c.detailKey)) {
+                } else if (const SnapshotValue *dv = rd.find(c.detailKey)) {
                     // Any other key: its value as is.
                     if (dv->type == SnapshotValue::Type::Double) c.text.format("%.6g", dv->dVal);
                     else if (dv->type == SnapshotValue::Type::Bool) c.text.set(dv->bVal ? "true" : "false");
@@ -1150,7 +1225,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 } else {
                     formatFixed(c.text, raw, 1, c.unit);
                 }
-                if (consumeMetricSample(snapshot, c.seqKey, c.valueKey, c.hasSeq, c.lastSeq)) {
+                if (consumeMetricSample(rd, c.seqKey, c.valueKey, c.hasSeq, c.lastSeq)) {
                     c.history.push(static_cast<uint16_t>(pct10));
                 }
                 break;
@@ -1164,14 +1239,14 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 bool anyUp = false;
                 for (const auto &item : c.items) {
                     if (c.diskMode) {
-                        sumUsedGb += snapshot.getDouble(item.usedGb, 0.0);
-                        sumTotalGb += snapshot.getDouble(item.totalGb, 0.0);
-                        autoMaxBps = std::max(autoMaxBps, snapshot.getDouble(item.maxBps, 0.0));
+                        sumUsedGb += rd.num(item.usedGb, 0.0);
+                        sumTotalGb += rd.num(item.totalGb, 0.0);
+                        autoMaxBps = std::max(autoMaxBps, rd.num(item.maxBps, 0.0));
                     } else {
-                        anyUp = anyUp || snapshot.getBool(item.up, false);
+                        anyUp = anyUp || rd.flag(item.up, false);
                     }
-                    rxBps += snapshot.getDouble(item.rx, 0.0);
-                    txBps += snapshot.getDouble(item.tx, 0.0);
+                    rxBps += rd.num(item.rx, 0.0);
+                    txBps += rd.num(item.tx, 0.0);
                 }
 
                 const double maxBps = c.fixedMaxBps > 0.0 ? c.fixedMaxBps : (c.diskMode ? autoMaxBps : 0.0);
@@ -1179,8 +1254,8 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 c.up = c.diskMode || anyUp;
                 const char *rxGlyph = c.diskMode ? "R" : "↓";
                 const char *txGlyph = c.diskMode ? "W" : "↑";
-                const std::string &firstRxKey = c.items.front().rx;
-                if (!snapshot.contains(firstRxKey)) {
+                const KeyId firstRxKey = c.items.front().rx;
+                if (!rd.has(firstRxKey)) {
                     // No data (not polled yet, or dropped as stale): "--" and empty graphs.
                     c.rxRate.set("--");
                     c.txRate.set("--");
@@ -1205,7 +1280,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 } else {
                     c.extraText.clear();
                 }
-                if (consumeMetricSample(snapshot, c.seqKey, firstRxKey, c.hasSeq, c.lastSeq)) {
+                if (consumeMetricSample(rd, c.seqKey, firstRxKey, c.hasSeq, c.lastSeq)) {
                     const double curMax = std::max(rxBps, txBps);
                     c.autoPeakBps = std::max(128.0 * 1024.0, std::max(curMax, c.autoPeakBps * 0.92));
                     c.rxHist.push(static_cast<float>(std::max(0.0, rxBps)));
@@ -1223,7 +1298,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 auto &c = static_cast<SensorDotCard &>(st);
                 // On: true or 1; off: false or 0; anything else (an empty value: unavailable) is unknown.
                 int on = -1;
-                if (const SnapshotValue *v = c.key.empty() ? nullptr : snapshot.find(c.key)) {
+                if (const SnapshotValue *v = rd.find(c.key)) {
                     if (v->type == SnapshotValue::Type::Bool) on = v->bVal ? 1 : 0;
                     else if (v->type == SnapshotValue::Type::Double && (v->dVal == 1.0 || v->dVal == 0.0)) on = v->dVal == 1.0 ? 1 : 0;
                 } else {
@@ -1250,11 +1325,11 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 TextBuf<48> val;
                 val.set("--");
                 bool hasEntityData = false;
-                if (const SnapshotValue *v = c.key.empty() ? nullptr : snapshot.find(c.key)) {
+                if (const SnapshotValue *v = rd.find(c.key)) {
                     hasEntityData = true;
                     if (v->type == SnapshotValue::Type::Double) {
                         const std::string_view u = c.unit.empty()
-                            ? std::string_view(haUnitText(static_cast<int>(snapshot.getDouble(c.uomKey, 0.0))))
+                            ? std::string_view(haUnitText(static_cast<int>(rd.num(c.uomKey, 0.0))))
                             : c.unit;
                         formatFixed(val, v->dVal, c.precision, u);
                     } else if (v->type == SnapshotValue::Type::Bool) {
@@ -1276,13 +1351,14 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     c.counts = pipeWire_->queryErrors(c.outMatch, c.inMatch);
                 } else {
                     PipeWireErrorCounts n;
-                    n.connected = snapshot.getBool("pw.connected", false);
-                    n.out1m = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.out.1m", 0.0)));
-                    n.out10m = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.out.10m", 0.0)));
-                    n.outTotal = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.out.total", 0.0)));
-                    n.in1m = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.in.1m", 0.0)));
-                    n.in10m = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.in.10m", 0.0)));
-                    n.inTotal = static_cast<uint32_t>(std::max(0.0, snapshot.getDouble("pw.in.total", 0.0)));
+                    auto count = [&](int i) { return static_cast<uint32_t>(std::max(0.0, rd.num(c.pwKeys[i], 0.0))); };
+                    n.connected = rd.flag(c.pwKeys[0], false);
+                    n.out1m = count(1);
+                    n.out10m = count(2);
+                    n.outTotal = count(3);
+                    n.in1m = count(4);
+                    n.in10m = count(5);
+                    n.inTotal = count(6);
                     c.counts = n;
                 }
                 break;
