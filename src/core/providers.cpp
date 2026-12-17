@@ -16,14 +16,35 @@
 
 namespace yad {
 
-void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, double totalBytes) {
-    if (totalBytes <= 0.0) return;
+// <pfx><name>, in a stack buffer; nullptr view when it does not fit.
+namespace {
+class SuffixKey {
+public:
+    explicit SuffixKey(std::string_view pfx) : base_(pfx.size() <= sizeof(buf_) - 16 ? pfx.size() : 0), ok_(base_ == pfx.size()) {
+        pfx.copy(buf_, base_);
+    }
+    std::string_view operator()(const char *name) {
+        const size_t n = std::strlen(name);
+        std::memcpy(buf_ + base_, name, n);
+        return ok_ ? std::string_view(buf_, base_ + n) : std::string_view();
+    }
+
+private:
+    char buf_[256];
+    size_t base_;
+    bool ok_;
+};
+}  // namespace
+
+void writeDiskUsage(Snapshot &out, std::string_view pfx, double usedBytes, double totalBytes) {
+    if (totalBytes <= 0.0 || pfx.empty()) return;  // empty: a name too long for a key
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     const double usedGb = std::max(0.0, usedBytes) / kGiB;
     const double totalGb = totalBytes / kGiB;
-    out.set(pfx + "used_pct", std::clamp((100.0 * usedBytes) / totalBytes, 0.0, 100.0));
-    out.set(pfx + "used_gb", usedGb);
-    out.set(pfx + "total_gb", totalGb);
+    SuffixKey key(pfx);
+    out.set(key("used_pct"), std::clamp((100.0 * usedBytes) / totalBytes, 0.0, 100.0));
+    out.set(key("used_gb"), usedGb);
+    out.set(key("total_gb"), totalGb);
 }
 
 bool parseDiskSum(std::string_view spec, DiskSum &out) {
@@ -45,27 +66,37 @@ bool parseDiskSum(std::string_view spec, DiskSum &out) {
     return out.items.size() >= 2;
 }
 
-void DiskSumTotals::addFs(const std::string &fsId, double usedBytes, double totalBytes) {
-    if (totalBytes <= 0.0 || std::find(fs_.begin(), fs_.end(), fsId) != fs_.end()) return;
-    fs_.push_back(fsId);
+bool DiskSumTotals::Names::add(std::string_view s) {
+    for (int i = 0; i < n; ++i) {
+        if (s == name[i]) return false;
+    }
+    if (n == kMax || s.size() >= sizeof(name[0])) return false;
+    s.copy(name[n], s.size());
+    name[n][s.size()] = '\0';
+    ++n;
+    return true;
+}
+
+void DiskSumTotals::addFs(std::string_view fsId, double usedBytes, double totalBytes) {
+    if (totalBytes <= 0.0 || !fs_.add(fsId)) return;
     used_ += std::max(0.0, usedBytes);
     total_ += totalBytes;
 }
 
-void DiskSumTotals::addDisk(const std::string &disk, double rdBps, double wrBps, double maxBps) {
-    if (std::find(disks_.begin(), disks_.end(), disk) != disks_.end()) return;
-    disks_.push_back(disk);
+void DiskSumTotals::addDisk(std::string_view disk, double rdBps, double wrBps, double maxBps) {
+    if (!disks_.add(disk)) return;
     rd_ += rdBps;
     wr_ += wrBps;
     max_ = std::max(max_, maxBps);
 }
 
-void DiskSumTotals::write(Snapshot &out, const std::string &pfx) const {
-    if (!fs_.empty()) writeDiskUsage(out, pfx, used_, total_);
-    if (!disks_.empty()) {
-        out.set(pfx + "rd_bps", rd_);
-        out.set(pfx + "wr_bps", wr_);
-        out.set(pfx + "max_bps", max_);
+void DiskSumTotals::write(Snapshot &out, std::string_view pfx) const {
+    if (fs_.n > 0) writeDiskUsage(out, pfx, used_, total_);
+    if (disks_.n > 0 && !pfx.empty()) {
+        SuffixKey key(pfx);
+        out.set(key("rd_bps"), rd_);
+        out.set(key("wr_bps"), wr_);
+        out.set(key("max_bps"), max_);
     }
 }
 

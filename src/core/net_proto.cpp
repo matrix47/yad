@@ -63,7 +63,7 @@ static bool buildHuff(HuffTable &ht, const uint8_t *lens, int numSyms) {
 
 static bool inflateGzipBuffer(const uint8_t *src,
                               size_t len,
-                              const std::function<void(const char *, size_t)> &onChunk) {
+                              FunctionRef<void(const char *, size_t)> onChunk) {
     if (!src || len < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8) return false;
     const uint8_t flg = src[3];
     size_t pos = 10;
@@ -448,7 +448,7 @@ void HttpResponseParser::releaseBuffers() {
 
 void HttpResponseParser::emitBody(const char *data,
                                   size_t len,
-                                  const std::function<void(const char *, size_t)> &onBodyChunk) {
+                                  FunctionRef<void(const char *, size_t)> onBodyChunk) {
     if (!data || len == 0 || !onBodyChunk) return;
     wireBytes_ += len;
     if (!gzipEncoded_) {
@@ -503,7 +503,7 @@ void HttpResponseParser::emitBody(const char *data,
 #endif
 }
 
-void HttpResponseParser::finishBody(const std::function<void(const char *, size_t)> &onBodyChunk) {
+void HttpResponseParser::finishBody(FunctionRef<void(const char *, size_t)> onBodyChunk) {
 #ifndef YAD_HAS_ZLIB
     if (gzipEncoded_ && state_ != State::Error) {
         const bool ok = inflateGzipBuffer(
@@ -525,7 +525,7 @@ void HttpResponseParser::finishBody(const std::function<void(const char *, size_
 HttpResponseParser::State HttpResponseParser::feed(
     const char *data,
     size_t len,
-    const std::function<void(const char *, size_t)> &onBodyChunk) {
+    FunctionRef<void(const char *, size_t)> onBodyChunk) {
     if (state_ == State::Done || state_ == State::Error) return state_;
     if (data && len > 0) buf_.append(data, len);
 
@@ -644,7 +644,7 @@ HttpResponseParser::State HttpResponseParser::feed(
     return state_;
 }
 
-void HttpResponseParser::finishEof(const std::function<void(const char *, size_t)> &onBodyChunk) {
+void HttpResponseParser::finishEof(FunctionRef<void(const char *, size_t)> onBodyChunk) {
     if (state_ == State::Body && bodyMode_ == BodyMode::UntilEof) {
         finishBody(onBodyChunk);
     } else if (state_ != State::Done) {
@@ -732,7 +732,7 @@ std::string WebSocketFramer::encodePingFrame(const uint8_t maskKey[4]) const {
 
 void WebSocketFramer::feed(const char *data,
                            size_t len,
-                           const std::function<void(const std::string &)> &onText,
+                           FunctionRef<void(const std::string &)> onText,
                            std::string &outTx) {
     if (state_ == State::Closed || state_ == State::Error) return;
     if (data && len > 0) rxBuf_.append(data, len);

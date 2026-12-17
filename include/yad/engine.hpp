@@ -5,6 +5,7 @@
 #include "yad/platform.hpp"
 #include "yad/providers.hpp"
 #include "yad/screen.hpp"
+#include "yad/text_buf.hpp"
 #include "yad/view.hpp"
 #include <memory>
 #include <string>
@@ -91,12 +92,13 @@ public:
     int height() const override { return view_.height(); }
 
     bool haConnected() const { return haProto_.isConnected(); }
-    const std::string &haError() const { return haStatus_; }
+    const char *haError() const { return haStatus_.c_str(); }  // "" for none
     size_t exporterCount() const { return exporters_.size(); }
     bool hasLocalProvider() const { return localSys_ != nullptr; }
 
+    // One exporter's numbers; the texts stay valid until the next step().
     struct ExporterDiag {
-        std::string name;
+        const char *name = "";
         bool activeOnPage = false;
         uint32_t lastDurationMs = 0;
         uint32_t maxDurationMs = 0;
@@ -105,20 +107,20 @@ public:
         uint64_t pollCount = 0;
         uint64_t failCount = 0;
         uint64_t lastCompleteMs = 0;
-        std::string lastError;
+        const char *lastError = "";  // "" for none
         // Phase breakdown of the last poll (answers "is it the host, the network or us?"):
         uint32_t lastConnectMs = 0;   // TCP/TLS connect; 0 when a keep-alive socket was reused
         uint32_t lastTtfbMs = 0;      // request written -> first response byte (host + RTT + our read latency)
         uint32_t lastBodyMs = 0;      // first byte -> response complete
         int32_t serverMs = -1;        // slowest host collector (node_scrape_collector_duration_seconds)
-        std::string slowCollector;
+        const char *slowCollector = "";
         bool reusedKeepAlive = false;
         bool filtered = true;         // false => collect[] got HTTP 400, fell back to the full /metrics
         uint64_t kaAbortCount = 0;    // stalled keep-alive sockets abandoned + re-requested
         uint64_t slowPollCount = 0;   // polls slower than kSlowPollMs
-        std::string lastSlowPoll;     // phase breakdown of the most recent slow poll
+        const char *lastSlowPoll = "";  // phase breakdown of the most recent slow poll
     };
-    std::vector<ExporterDiag> exporterDiagnostics() const;
+    ExporterDiag exporterDiagnostics(size_t index) const;  // index < exporterCount()
 
 private:
     struct ExporterJob {
@@ -147,10 +149,10 @@ private:
         uint32_t lastTtfbMs = 0;
         uint32_t lastBodyMs = 0;
         int32_t lastServerMs = -1;
-        std::string lastSlowCollector;
+        TextBuf<48> lastSlowCollector;
         uint64_t kaAbortCount = 0;
         uint64_t slowPollCount = 0;
-        std::string lastSlowPoll;
+        TextBuf<160> lastSlowPoll;
         bool lastReused = false;
         uint64_t pollCount = 0;
         uint64_t failCount = 0;
@@ -163,7 +165,7 @@ private:
         uint32_t maxDurationMs = 0;
         size_t curBytes = 0;
         size_t lastBytes = 0;
-        std::string lastError;
+        TextBuf<96> lastError;
         int activeSlot = 0;
         int framesUntilUpdate = 0;
         bool scheduled = false;
@@ -174,6 +176,18 @@ private:
         bool useFiltered = true;
         bool usedOnCurrentPage = false;
         bool hasWarmedDelta = false;
+    };
+
+    // Streams made when the config is set and reused: a connection takes one and puts it back,
+    // so connecting allocates nothing.
+    class StreamPool {
+    public:
+        void fill(IPlatform &platform, size_t n);
+        std::unique_ptr<ITcpTlsStream> take(IPlatform &platform);
+        void put(std::unique_ptr<ITcpTlsStream> &stream);  // closes it; null is fine
+
+    private:
+        std::vector<std::unique_ptr<ITcpTlsStream>> free_;
     };
 
     void setupExporters();
@@ -192,6 +206,7 @@ private:
     std::unique_ptr<IPipeWireProvider> pipeWire_;
 
     std::vector<std::unique_ptr<ExporterJob>> exporters_;
+    StreamPool streams_;
 
     // Home Assistant WebSocket state
     HaProtocol haProto_;
@@ -199,7 +214,7 @@ private:
     std::unique_ptr<ITcpTlsStream> haStream_;
     WebSocketFramer haWs_;
     std::string haTxPending_;
-    std::string haStatus_;
+    TextBuf<64> haStatus_;
     bool haEnabled_ = false;
     bool haInitialDelay_ = false;
     uint64_t haNextReconnectMs_ = 0;

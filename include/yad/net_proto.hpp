@@ -2,7 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include "yad/function_ref.hpp"
 #include <string>
 #include <vector>
 
@@ -32,8 +32,8 @@ public:
     void reset();
     // reset() plus freeing the header/line buffer it keeps for reuse (for an idle connection).
     void releaseBuffers();
-    State feed(const char *data, size_t len, const std::function<void(const char *, size_t)> &onBodyChunk);
-    void finishEof(const std::function<void(const char *, size_t)> &onBodyChunk = {});
+    State feed(const char *data, size_t len, FunctionRef<void(const char *, size_t)> onBodyChunk);
+    void finishEof(FunctionRef<void(const char *, size_t)> onBodyChunk = {});
 
     State state() const { return state_; }
     int statusCode() const { return statusCode_; }
@@ -48,8 +48,8 @@ private:
     enum class BodyMode { Unknown, ContentLength, Chunked, UntilEof };
     struct GzipCtx;
 
-    void emitBody(const char *data, size_t len, const std::function<void(const char *, size_t)> &onBodyChunk);
-    void finishBody(const std::function<void(const char *, size_t)> &onBodyChunk);
+    void emitBody(const char *data, size_t len, FunctionRef<void(const char *, size_t)> onBodyChunk);
+    void finishBody(FunctionRef<void(const char *, size_t)> onBodyChunk);
 
     State state_ = State::Headers;
     BodyMode bodyMode_ = BodyMode::Unknown;
@@ -91,7 +91,7 @@ public:
     // Feeds incoming bytes. Calls onText(msg) for complete text frames and appends any auto-responses (e.g. Pong) to outTx.
     void feed(const char *data,
               size_t len,
-              const std::function<void(const std::string &)> &onText,
+              FunctionRef<void(const std::string &)> onText,
               std::string &outTx);
 
     std::string encodeTextFrame(const std::string &payload, const uint8_t maskKey[4]) const;

@@ -171,7 +171,7 @@ static int runAllocStats(yad::YadEngine &engine, yad::IPlatform &platform, int s
     allocstats::stop();
 
     std::printf("\n%d s: %d frames, %d page switches, Home Assistant %s\n\n", seconds, frames, switches,
-                engine.haConnected() ? "connected" : (engine.haError().empty() ? "not connected" : engine.haError().c_str()));
+                engine.haConnected() ? "connected" : (engine.haError()[0] == '\0' ? "not connected" : engine.haError()));
     std::printf("  %-26s %9s %11s %12s %10s\n", "phase", "allocs", "bytes", "allocs/each", "bytes/each");
     uint64_t total = 0, totalBytes = 0;
     for (Phase p : {Phase::Step, Phase::Frame, Phase::Render, Phase::PageSwitch, Phase::LocalSensors,
@@ -392,7 +392,7 @@ int main(int argc, char *argv[]) {
                       "YAD [%s %dx%d %dx%s] | p.%d/%d | HA: %s | [Arrows:Page R:Reload F:Fmt 1-4:Zoom]",
                       fmtName, width, height, zoom, stripTag,
                       engine.currentPage() + 1, std::max(1, engine.pageCount()),
-                      engine.haError().empty() ? (engine.haConnected() ? "ok" : "off") : engine.haError().c_str());
+                      engine.haError()[0] == '\0' ? (engine.haConnected() ? "ok" : "off") : engine.haError());
         SDL_SetWindowTitle(window, title);
     };
 

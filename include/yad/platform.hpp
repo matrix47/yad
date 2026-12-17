@@ -6,6 +6,7 @@
 #include <ctime>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace yad {
 
@@ -15,7 +16,8 @@ public:
 
     virtual ~ITcpTlsStream() = default;
 
-    virtual bool beginConnect(const std::string &host, uint16_t port, bool useTls, bool tlsVerify) = 0;
+    // Reusable: a stream is created once and connected again after close().
+    virtual bool beginConnect(std::string_view host, uint16_t port, bool useTls, bool tlsVerify) = 0;
     // Advances non-blocking DNS/connect/TLS handshake.
     virtual State pollConnect() = 0;
     // Returns >0 bytes read, 0 if would-block, -1 on EOF/error.
@@ -24,7 +26,8 @@ public:
     virtual int write(const uint8_t *buf, size_t len) = 0;
     virtual void close() = 0;
     virtual State state() const = 0;
-    virtual std::string lastError() const = 0;
+    // What went wrong last ("" for nothing), valid until the stream is used again.
+    virtual const char *lastError() const = 0;
 };
 
 class ILocalSysProvider {

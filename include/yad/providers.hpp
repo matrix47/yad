@@ -12,7 +12,7 @@ namespace yad {
 
 // Disk usage keys shared by the local and node_exporter providers:
 // <pfx>used_pct, used_gb and total_gb (the "<pfx>detail" line shows them: "152/447G", "1.6/14.5T").
-void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, double totalBytes);
+void writeDiskUsage(Snapshot &out, std::string_view pfx, double usedBytes, double totalBytes);
 
 // A disk spec with two or more items ("/+/mnt/data", "sda, sdb") as a DiskSum; false for one item.
 bool parseDiskSum(std::string_view spec, DiskSum &out);
@@ -20,14 +20,21 @@ bool parseDiskSum(std::string_view spec, DiskSum &out);
 // Adds up one DiskSum: a filesystem or disk already added is skipped.
 class DiskSumTotals {
 public:
-    void addFs(const std::string &fsId, double usedBytes, double totalBytes);
-    void addDisk(const std::string &disk, double rdBps, double wrBps, double maxBps);
+    void addFs(std::string_view fsId, double usedBytes, double totalBytes);
+    void addDisk(std::string_view disk, double rdBps, double wrBps, double maxBps);
     // <pfx>{used_pct,used_gb,total_gb} once a filesystem was added, <pfx>{rd_bps,wr_bps,max_bps}
     // once a disk was; max_bps is the largest of the disks' hints.
-    void write(Snapshot &out, const std::string &pfx) const;
+    void write(Snapshot &out, std::string_view pfx) const;
 
 private:
-    std::vector<std::string> fs_, disks_;
+    // The names counted so far, in fixed slots (a sum names a handful of items).
+    static constexpr int kMax = 16;
+    struct Names {
+        char name[kMax][48] = {};
+        int n = 0;
+        bool add(std::string_view s);  // false when it is already there (or no slot is left)
+    };
+    Names fs_, disks_;
     double used_ = 0.0, total_ = 0.0, rd_ = 0.0, wr_ = 0.0, max_ = 0.0;
 };
 // Whole-disk kernel name for a partition name: sdb1 -> sdb, nvme0n1p3 -> nvme0n1, mmcblk0p1 -> mmcblk0.

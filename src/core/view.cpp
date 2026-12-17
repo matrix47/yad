@@ -1,4 +1,5 @@
 #include "yad/view.hpp"
+#include "yad/text_buf.hpp"
 #include "yad/assets.hpp"
 #include "yad/detail_format.hpp"
 #include "yad/ha_values.hpp"
@@ -141,27 +142,6 @@ Color activityTxColor10(int pm) {
     if (pm < 800) return lerpColor1024(violet, magenta, ((pm - 500) * 1024) / 300);
     return lerpColor1024(magenta, pink, ((pm - 800) * 1024) / 200);
 }
-
-// Text a card shows, written each frame into a fixed buffer (cut if it does not fit).
-template <size_t N>
-struct TextBuf {
-    char s[N] = {};
-
-    bool empty() const { return s[0] == '\0'; }
-    void clear() { s[0] = '\0'; }
-    std::string_view view() const { return s; }
-    void set(std::string_view v) {
-        const size_t n = std::min(v.size(), N - 1);
-        std::memcpy(s, v.data(), n);
-        s[n] = '\0';
-    }
-    void format(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
-        va_list ap;
-        va_start(ap, fmt);
-        std::vsnprintf(s, N, fmt, ap);
-        va_end(ap);
-    }
-};
 
 // The last `capacity` samples, oldest first, in storage from the page's arena.
 template <typename T>

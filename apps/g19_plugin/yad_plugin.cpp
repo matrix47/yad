@@ -185,24 +185,24 @@ void YadPlugin::retuneStepTimer() {
 }
 
 void YadPlugin::logExporterDiagnostics() {
-    const auto diags = engine_->exporterDiagnostics();
-    seenSlow_.resize(diags.size(), 0);
-    seenFail_.resize(diags.size(), 0);
-    for (size_t i = 0; i < diags.size(); ++i) {
-        const auto &d = diags[i];
+    const size_t count = engine_->exporterCount();
+    seenSlow_.resize(count, 0);
+    seenFail_.resize(count, 0);
+    for (size_t i = 0; i < count; ++i) {
+        const yad::YadEngine::ExporterDiag d = engine_->exporterDiagnostics(i);
         if (d.failCount != seenFail_[i]) {
             seenFail_[i] = d.failCount;
             qWarning().noquote() << QStringLiteral("[yad fail %1] fails=%2 err=%3")
-                                        .arg(QString::fromStdString(d.name))
+                                        .arg(QString::fromUtf8(d.name))
                                         .arg(d.failCount)
-                                        .arg(QString::fromStdString(d.lastError));
+                                        .arg(QString::fromUtf8(d.lastError));
         }
         if (d.slowPollCount != seenSlow_[i]) {
             seenSlow_[i] = d.slowPollCount;
             qWarning().noquote() << QStringLiteral("[yad slow %1] #%2 %3")
-                                        .arg(QString::fromStdString(d.name))
+                                        .arg(QString::fromUtf8(d.name))
                                         .arg(d.slowPollCount)
-                                        .arg(QString::fromStdString(d.lastSlowPoll));
+                                        .arg(QString::fromUtf8(d.lastSlowPoll));
         }
     }
 }

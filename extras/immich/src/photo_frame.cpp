@@ -427,7 +427,7 @@ void PhotoFrame::step(uint64_t nowMs) {
     }
     const auto st = stream_->pollConnect();
     if (st == ITcpTlsStream::State::Error || st == ITcpTlsStream::State::Idle) {
-        failed(nowMs, stream_->lastError().empty() ? "connect failed" : stream_->lastError());
+        failed(nowMs, stream_->lastError()[0] ? stream_->lastError() : "connect failed");
         return;
     }
     if (st != ITcpTlsStream::State::Open) return;

@@ -190,6 +190,11 @@ keeping the biggest), so switching pages allocates nothing either.
 The snapshot is a fixed table of the keys some card reads (collected from every page when the
 config is set): cards read it by key id, a provider writing any other key is ignored, and setting
 a value never allocates.
+Network streams are made when the config is set and reused for every connection; host names,
+DNS answers (a fixed table) and error texts live in fixed buffers, and callbacks are passed as
+non-owning references. The desktop local sensors read files into stack buffers, list directories
+with `getdents64` and keep per-interface and per-disk state in fixed tables. What still allocates
+at runtime is the HTTP and node_exporter parsing and the Home Assistant messages.
 
 ## WeAct Studio USB display (`yad_weact`)
 

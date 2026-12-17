@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,9 +60,8 @@ public:
     }
 
     void onPageChanged(int page) {
-        const auto diags = engine_.exporterDiagnostics();
-        for (size_t i = 0; i < trackers_.size() && i < diags.size(); ++i) {
-            trackers_[i].lastSeenPollCount = diags[i].pollCount;
+        for (size_t i = 0; i < trackers_.size() && i < engine_.exporterCount(); ++i) {
+            trackers_[i].lastSeenPollCount = engine_.exporterDiagnostics(i).pollCount;
             trackers_[i].lastChartFrameMs = 0;
             trackers_[i].updatesOnPage = 0;
         }
@@ -81,7 +81,7 @@ public:
         }
 
         const bool haNow = engine_.haConnected();
-        if (haNow != lastHaConnected_ || (!haNow && engine_.haError() != lastHaErr_)) {
+        if (haNow != lastHaConnected_ || (!haNow && lastHaErr_ != engine_.haError())) {
             lastHaConnected_ = haNow;
             lastHaErr_ = engine_.haError();
             ESP_LOGI(tag_, "[ha] connected=%d status=%s sram=%u/%u", haNow ? 1 : 0, lastHaErr_.c_str(),
@@ -89,20 +89,20 @@ public:
                      static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         }
 
-        const auto diags = engine_.exporterDiagnostics();
-        for (size_t i = 0; i < diags.size() && i < trackers_.size(); ++i) {
-            const auto &d = diags[i];
+        const size_t count = std::min(engine_.exporterCount(), trackers_.size());
+        for (size_t i = 0; i < count; ++i) {
+            const YadEngine::ExporterDiag d = engine_.exporterDiagnostics(i);
             auto &tr = trackers_[i];
             if (d.failCount != tr.lastSeenFailCount) {
                 tr.lastSeenFailCount = d.failCount;
-                ESP_LOGW(tag_, "[fail %s] fails=%llu dur=%u ms err=%s", d.name.c_str(),
+                ESP_LOGW(tag_, "[fail %s] fails=%llu dur=%u ms err=%s", d.name,
                          static_cast<unsigned long long>(d.failCount), static_cast<unsigned>(d.lastDurationMs),
-                         d.lastError.c_str());
+                         d.lastError);
             }
             if (d.slowPollCount != tr.lastSeenSlowCount) {
                 tr.lastSeenSlowCount = d.slowPollCount;
-                ESP_LOGW(tag_, "[slow %s] #%llu %s", d.name.c_str(),
-                         static_cast<unsigned long long>(d.slowPollCount), d.lastSlowPoll.c_str());
+                ESP_LOGW(tag_, "[slow %s] #%llu %s", d.name,
+                         static_cast<unsigned long long>(d.slowPollCount), d.lastSlowPoll);
             }
             if (!d.activeOnPage || d.pollCount == tr.lastSeenPollCount) continue;
             const uint64_t chartDt = (tr.lastChartFrameMs > 0) ? (frameNowMs - tr.lastChartFrameMs) : 0;
@@ -112,13 +112,13 @@ public:
             ++tr.updatesOnPage;
             if (tr.updatesOnPage <= 3) {
                 ESP_LOGI(tag_, "[poll %s] #%llu scrape=%u ms (gz=%u ms, %u B) ready_lead=%llu ms chart_dt=%llu ms",
-                         d.name.c_str(), static_cast<unsigned long long>(d.pollCount),
+                         d.name, static_cast<unsigned long long>(d.pollCount),
                          static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastParseMs),
                          static_cast<unsigned>(d.lastBytes), static_cast<unsigned long long>(ageMs),
                          static_cast<unsigned long long>(chartDt));
             } else if (chartDt < 1500 || chartDt > 2500 || d.lastDurationMs > 800) {
                 ESP_LOGW(tag_, "[cadence %s] chart_dt=%llu ms scrape=%u ms (gz=%u ms, max=%u ms, fails=%llu) ready_lead=%llu ms render=%llu ms",
-                         d.name.c_str(), static_cast<unsigned long long>(chartDt),
+                         d.name, static_cast<unsigned long long>(chartDt),
                          static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastParseMs),
                          static_cast<unsigned>(d.maxDurationMs), static_cast<unsigned long long>(d.failCount),
                          static_cast<unsigned long long>(ageMs), static_cast<unsigned long long>(renderMs));
@@ -127,14 +127,13 @@ public:
 
         if (frameNowMs - lastDiagLogMs_ < 10000) return;
         lastDiagLogMs_ = frameNowMs;
-        std::string summary;
-        for (const auto &d : diags) {
+        TextBuf<512> summary;
+        for (size_t i = 0; i < count; ++i) {
+            const YadEngine::ExporterDiag d = engine_.exporterDiagnostics(i);
             if (!d.activeOnPage) continue;
-            char item[80];
-            std::snprintf(item, sizeof(item), " %s=%u(gz%u)/%ums(f=%llu)", d.name.c_str(),
-                          static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastParseMs),
-                          static_cast<unsigned>(d.maxDurationMs), static_cast<unsigned long long>(d.failCount));
-            summary += item;
+            summary.appendf(" %s=%u(gz%u)/%ums(f=%llu)", d.name,
+                            static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastParseMs),
+                            static_cast<unsigned>(d.maxDurationMs), static_cast<unsigned long long>(d.failCount));
         }
         // Live link quality: if a stall coincides with rssi dropping (or ch/bssid changing),
         // it's the radio, not the code or the hosts.
@@ -152,16 +151,17 @@ public:
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), summary.c_str());
         // Where the scrape time goes: conn (0 = keep-alive), ttfb = request->first byte,
         // srv = slowest collector on the host itself. ttfb >> srv => network/ESP, not the host.
-        for (const auto &d : diags) {
+        for (size_t i = 0; i < count; ++i) {
+            const YadEngine::ExporterDiag d = engine_.exporterDiagnostics(i);
             if (!d.activeOnPage) continue;
             ESP_LOGI(tag_, "[timing %s] total=%u conn=%u%s ttfb=%u srv=%d(%s) body=%u gz=%u ms %uB%s ka_abort=%llu%s%s",
-                     d.name.c_str(), static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastConnectMs),
+                     d.name, static_cast<unsigned>(d.lastDurationMs), static_cast<unsigned>(d.lastConnectMs),
                      d.reusedKeepAlive ? "(ka)" : "", static_cast<unsigned>(d.lastTtfbMs),
-                     static_cast<int>(d.serverMs), d.slowCollector.empty() ? "-" : d.slowCollector.c_str(),
+                     static_cast<int>(d.serverMs), d.slowCollector[0] ? d.slowCollector : "-",
                      static_cast<unsigned>(d.lastBodyMs), static_cast<unsigned>(d.lastParseMs),
                      static_cast<unsigned>(d.lastBytes), d.filtered ? "" : " UNFILTERED(collect[] rejected)",
-                     static_cast<unsigned long long>(d.kaAbortCount), d.lastError.empty() ? "" : " err=",
-                     d.lastError.c_str());
+                     static_cast<unsigned long long>(d.kaAbortCount), d.lastError[0] ? " err=" : "",
+                     d.lastError);
         }
     }
 
@@ -172,7 +172,7 @@ private:
     uint32_t frameCount_ = 0;
     uint64_t lastDiagLogMs_ = 0;
     bool lastHaConnected_ = false;
-    std::string lastHaErr_;
+    TextBuf<64> lastHaErr_;
 };
 
 }  // namespace

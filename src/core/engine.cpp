@@ -205,6 +205,8 @@ void YadEngine::setConfig(DashboardConfig config) {
     haProto_.useKeys(view_.keyTable());
     setupExporters();
     setupHa();
+    // Each exporter holds at most two streams (a request and an idle keep-alive one), HA one.
+    streams_.fill(platform_, 2 * exporters_.size() + (haEnabled_ ? 1 : 0));
     setupPipeWire();
     hasLocalSample_ = false;
 }
@@ -402,8 +404,8 @@ static std::vector<DiskSum> collectDiskSums(const DashboardConfig &cfg, const st
 
 void YadEngine::setupExporters() {
     for (auto &ex : exporters_) {
-        if (ex->stream) ex->stream->close();
-        if (ex->keepAliveStream) ex->keepAliveStream->close();
+        streams_.put(ex->stream);
+        streams_.put(ex->keepAliveStream);
     }
     exporters_.clear();
 
@@ -499,15 +501,13 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
             }
             if (ex.active) {
                 if (ex.stream) {
-                    ex.stream->close();
-                    ex.stream.reset();
+                    streams_.put(ex.stream);
                 }
                 ex.active = false;
                 ex.reusedKeepAlive = false;
             }
             if (ex.keepAliveStream) {
-                ex.keepAliveStream->close();
-                ex.keepAliveStream.reset();
+                streams_.put(ex.keepAliveStream);
                 ex.keepAliveUrl.clear();
             }
         }
@@ -515,35 +515,54 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
     }
 }
 
-std::vector<YadEngine::ExporterDiag> YadEngine::exporterDiagnostics() const {
-    std::vector<ExporterDiag> out;
-    out.reserve(exporters_.size());
-    for (const auto &exPtr : exporters_) {
-        const ExporterJob &ex = *exPtr;
-        ExporterDiag d;
-        d.name = ex.target.name;
-        d.activeOnPage = ex.usedOnCurrentPage;
-        d.lastDurationMs = ex.lastDurationMs;
-        d.maxDurationMs = ex.maxDurationMs;
-        d.lastParseMs = ex.lastParseMs;
-        d.lastBytes = ex.lastBytes;
-        d.pollCount = ex.pollCount;
-        d.failCount = ex.failCount;
-        d.lastCompleteMs = ex.lastCompleteMs;
-        d.lastError = ex.lastError;
-        d.lastConnectMs = ex.lastConnectMs;
-        d.lastTtfbMs = ex.lastTtfbMs;
-        d.lastBodyMs = ex.lastBodyMs;
-        d.serverMs = ex.lastServerMs;
-        d.slowCollector = ex.lastSlowCollector;
-        d.reusedKeepAlive = ex.lastReused;
-        d.filtered = ex.useFiltered;
-        d.kaAbortCount = ex.kaAbortCount;
-        d.slowPollCount = ex.slowPollCount;
-        d.lastSlowPoll = ex.lastSlowPoll;
-        out.push_back(std::move(d));
+YadEngine::ExporterDiag YadEngine::exporterDiagnostics(size_t index) const {
+    const ExporterJob &ex = *exporters_[index];
+    ExporterDiag d;
+    d.name = ex.target.name.c_str();
+    d.activeOnPage = ex.usedOnCurrentPage;
+    d.lastDurationMs = ex.lastDurationMs;
+    d.maxDurationMs = ex.maxDurationMs;
+    d.lastParseMs = ex.lastParseMs;
+    d.lastBytes = ex.lastBytes;
+    d.pollCount = ex.pollCount;
+    d.failCount = ex.failCount;
+    d.lastCompleteMs = ex.lastCompleteMs;
+    d.lastError = ex.lastError.c_str();
+    d.lastConnectMs = ex.lastConnectMs;
+    d.lastTtfbMs = ex.lastTtfbMs;
+    d.lastBodyMs = ex.lastBodyMs;
+    d.serverMs = ex.lastServerMs;
+    d.slowCollector = ex.lastSlowCollector.c_str();
+    d.reusedKeepAlive = ex.lastReused;
+    d.filtered = ex.useFiltered;
+    d.kaAbortCount = ex.kaAbortCount;
+    d.slowPollCount = ex.slowPollCount;
+    d.lastSlowPoll = ex.lastSlowPoll.c_str();
+    return d;
+}
+
+void YadEngine::StreamPool::fill(IPlatform &platform, size_t n) {
+    if (free_.size() > n) free_.resize(n);
+    free_.reserve(n);
+    while (free_.size() < n) {
+        std::unique_ptr<ITcpTlsStream> s = platform.createStream();
+        if (!s) break;
+        free_.push_back(std::move(s));
     }
-    return out;
+}
+
+std::unique_ptr<ITcpTlsStream> YadEngine::StreamPool::take(IPlatform &platform) {
+    if (free_.empty()) return platform.createStream();  // the pool was sized too small
+    std::unique_ptr<ITcpTlsStream> s = std::move(free_.back());
+    free_.pop_back();
+    return s;
+}
+
+void YadEngine::StreamPool::put(std::unique_ptr<ITcpTlsStream> &stream) {
+    if (!stream) return;
+    stream->close();
+    if (free_.size() < free_.capacity()) free_.push_back(std::move(stream));
+    else stream.reset();
 }
 
 std::string YadEngine::resolveHaToken(const HomeAssistantConfig &ha) const {
@@ -585,8 +604,7 @@ std::string YadEngine::resolveHaToken(const HomeAssistantConfig &ha) const {
 
 void YadEngine::setupHa() {
     if (haStream_) {
-        haStream_->close();
-        haStream_.reset();
+        streams_.put(haStream_);
     }
     haWs_.reset();
     haTxPending_.clear();
@@ -767,7 +785,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             ex.curParseMs = 0;
             ex.lastStartMs = iterNowMs;
             ex.parser.beginPoll();
-            ex.stream.reset();
+            streams_.put(ex.stream);
         }
 
         const auto &urls = ex.useFiltered ? ex.filteredUrls : ex.target.urls;
@@ -799,18 +817,17 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 ex.requestDeadlineMs = iterNowMs + timeoutMs;
             } else {
                 if (ex.keepAliveStream) {
-                    ex.keepAliveStream->close();
-                    ex.keepAliveStream.reset();
+                    streams_.put(ex.keepAliveStream);
                 }
                 ex.keepAliveUrl.clear();
                 ex.reusedKeepAlive = false;
                 ex.connStartMs = iterNowMs;
                 ex.connOpenMs = 0;
-                ex.stream = platform_.createStream();
+                ex.stream = streams_.take(platform_);
                 if (!ex.stream || !ex.stream->beginConnect(ex.currentUrl.host, ex.currentUrl.port,
                                                            ex.currentUrl.isTls, ex.target.tlsVerify)) {
-                    ex.lastError = ex.stream ? ex.stream->lastError() : "stream alloc";
-                    ex.stream.reset();
+                    ex.lastError = ex.stream ? ex.stream->lastError() : "no stream";
+                    streams_.put(ex.stream);
                     ++ex.urlIndex;
                     if (finalizePollIfDone(i, ex, urls)) --activeCount;
                     continue;
@@ -825,9 +842,9 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                                     : (ex.http.state() == HttpResponseParser::State::Headers
                                            ? "deadline(headers)"
                                            : "deadline(body)");
-            ex.lastError = stage + (ex.stream->lastError().empty() ? std::string() : ("/" + ex.stream->lastError()));
-            ex.stream->close();
-            ex.stream.reset();
+            const char *streamErr = ex.stream->lastError();
+            ex.lastError.format("%s%s%s", stage, streamErr[0] ? "/" : "", streamErr);
+            streams_.put(ex.stream);
             ex.reusedKeepAlive = false;
             ++ex.urlIndex;
             if (finalizePollIfDone(i, ex, urls)) --activeCount;
@@ -836,9 +853,8 @@ void YadEngine::stepExporters(uint64_t nowMs) {
 
         const auto st = ex.stream->pollConnect();
         if (st == ITcpTlsStream::State::Error || st == ITcpTlsStream::State::Idle) {
-            ex.lastError = ex.stream->lastError().empty() ? "connect failed" : ex.stream->lastError();
-            ex.stream->close();
-            ex.stream.reset();
+            ex.lastError = ex.stream->lastError()[0] ? ex.stream->lastError() : "connect failed";
+            streams_.put(ex.stream);
             if (ex.reusedKeepAlive) {
                 ex.reusedKeepAlive = false;
                 continue;
@@ -856,8 +872,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             const int nw = ex.stream->write(reinterpret_cast<const uint8_t *>(ex.txPending.data()), ex.txPending.size());
             if (nw < 0) {
                 ex.lastError = "write failed";
-                ex.stream->close();
-                ex.stream.reset();
+                streams_.put(ex.stream);
                 if (ex.reusedKeepAlive) {
                     ex.reusedKeepAlive = false;
                     continue;
@@ -887,16 +902,14 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                         if (hState == HttpResponseParser::State::Done && code >= 200 && code < 300) {
                             ex.anySuccess = true;
                         } else {
-                            ex.lastError = (hState == HttpResponseParser::State::Error)
-                                               ? "http/gzip decode error"
-                                               : ("http " + std::to_string(code));
+                            if (hState == HttpResponseParser::State::Error) ex.lastError = "http/gzip decode error";
+                            else ex.lastError.format("http %d", code);
                         }
                         if (hState == HttpResponseParser::State::Done && ex.http.canKeepAlive() && ex.usedOnCurrentPage) {
                             ex.keepAliveUrl = urls[ex.urlIndex];
                             ex.keepAliveStream = std::move(ex.stream);
                         } else {
-                            ex.stream->close();
-                            ex.stream.reset();
+                            streams_.put(ex.stream);
                         }
                         ex.reusedKeepAlive = false;
                         if (ex.useFiltered && code == 400) {
@@ -911,8 +924,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 } else if (nr < 0) {
                     if (ex.reusedKeepAlive && ex.curBytes == 0 && ex.http.state() == HttpResponseParser::State::Headers) {
                         // Server closed idle keep-alive socket; reconnect immediately on same URL!
-                        ex.stream->close();
-                        ex.stream.reset();
+                        streams_.put(ex.stream);
                         ex.reusedKeepAlive = false;
                         break;
                     }
@@ -926,10 +938,9 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                     if (ex.http.state() == HttpResponseParser::State::Done && code >= 200 && code < 300) {
                         ex.anySuccess = true;
                     } else {
-                        ex.lastError = "eof(" + std::to_string(ex.http.wireBytesReceived()) + "B)";
+                        ex.lastError.format("eof(%zuB)", ex.http.wireBytesReceived());
                     }
-                    ex.stream->close();
-                    ex.stream.reset();
+                    streams_.put(ex.stream);
                     ex.reusedKeepAlive = false;
                     if (ex.useFiltered && code == 400) {
                         ex.useFiltered = false;
@@ -952,8 +963,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             const uint64_t kaLimitMs = std::max<uint64_t>(1500, uint64_t{ex.lastTtfbMs} * 3);
             if (platform_.nowMs() >= ex.reqSentMs + kaLimitMs) {
                 ++ex.kaAbortCount;
-                ex.stream->close();
-                ex.stream.reset();
+                streams_.put(ex.stream);
                 ex.reusedKeepAlive = false;
             }
         }
@@ -976,15 +986,14 @@ void YadEngine::stepHa(uint64_t nowMs) {
         return;
     }
 
-    auto scheduleReconnect = [&](const std::string &err) {
+    auto scheduleReconnect = [&](std::string_view err) {
+        haStatus_ = err.empty() ? std::string_view("disconnected") : err;  // before the stream (err may be its text) goes
         if (haStream_) {
-            haStream_->close();
-            haStream_.reset();
+            streams_.put(haStream_);
         }
         haProto_.onDisconnected();
         haWs_.reset();
         haTxPending_.clear();
-        haStatus_ = err.empty() ? "disconnected" : err;
         haPingSentMs_ = 0;
         if (haDownSinceMs_ == 0) haDownSinceMs_ = nowMs;
         haNextReconnectMs_ = nowMs + haReconnectDelayMs_;
@@ -993,7 +1002,7 @@ void YadEngine::stepHa(uint64_t nowMs) {
 
     if (!haStream_) {
         if (nowMs < haNextReconnectMs_) return;
-        haStream_ = platform_.createStream();
+        haStream_ = streams_.take(platform_);
         if (!haStream_ || !haStream_->beginConnect(haUrl_.host, haUrl_.port,
                                                    haUrl_.isTls, config_.homeAssistant.tlsVerify)) {
             scheduleReconnect(haStream_ ? haStream_->lastError() : "stream init failed");
@@ -1078,8 +1087,7 @@ void YadEngine::stepHa(uint64_t nowMs) {
                 return;
             }
             if (haProto_.authFailed()) {
-                haStream_->close();
-                haStream_.reset();
+                streams_.put(haStream_);
                 return;
             }
         } else if (nr < 0) {
