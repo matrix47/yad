@@ -169,9 +169,10 @@ if(YAD_BUILD_PREVIEW AND YAD_BUILD_POSIX)
     pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
     pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
 
-    add_executable(yad_preview apps/yad_preview/main.cpp)
+    add_executable(yad_preview apps/yad_preview/main.cpp apps/yad_preview/alloc_stats.cpp)
     target_compile_definitions(yad_preview PRIVATE
         YAD_DEFAULT_CONFIG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/configs/default_dashboard.json"
+        YAD_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     target_link_libraries(yad_preview PRIVATE
         yad_posix

@@ -166,6 +166,23 @@ cmake --build build
 ./build/yad_preview -c assets/configs/default_dashboard.json
 ```
 
+### Heap allocations
+
+yad aims to allocate nothing after initialization, so a board that boots keeps running without
+heap fragmentation. `yad_preview --alloc-stats <seconds>` runs the device loop headless (a frame
+per refresh interval, drawn in strips, engine steps in between), visits every page once as a
+warm-up, then switches pages every `--switch-ms` (default 5000) and counts the heap allocations
+of each phase: engine step (exporters, Home Assistant), frame preparation, strip rendering, page
+switches, and the desktop-only local sensors and PipeWire. `--alloc-sites <N>` adds the N source
+lines allocating most per phase; it needs debug info:
+
+```bash
+cmake -S . -B build-stats -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build-stats --target yad_preview
+./build-stats/yad_preview -c dashboard.json -s 800x480 -f rgb565 --strip-lines 10 \
+    --alloc-stats 60 --alloc-sites 15
+```
+
 ## WeAct Studio USB display (`yad_weact`)
 
 `apps/yad_weact` drives WeAct Studio Display FS V1 USB CDC screens (`1a86:fe0c`, e.g. 0.96" `80×160` and 3.5" `320×480`) directly in `RGB565` with zero SDL/Qt dependencies, hotplug reconnect, and `inotify` live config reload.

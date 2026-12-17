@@ -1,3 +1,4 @@
+#include "alloc_stats.hpp"
 #include "yad/engine.hpp"
 #include "yad/posix_platform.hpp"
 
@@ -100,8 +101,96 @@ static void printUsage(const char *argv0) {
                  "      --no-local             Disable local /proc+NVML provider\n"
                  "  -p, --page <index>         Initial page index (0-based, default 0)\n"
                  "      --wait-ms <ms>         Wait duration before --dump (default 350)\n"
-                 "      --zoom <1..4>          Initial SDL window zoom (default 2)\n",
+                 "      --zoom <1..4>          Initial SDL window zoom (default 2)\n"
+                 "      --alloc-stats <s>      Headless: run the device loop, switching pages, and count\n"
+                 "                             heap allocations per phase for <s> seconds after a\n"
+                 "                             warm-up that visits every page once\n"
+                 "      --switch-ms <ms>       Page switch interval for --alloc-stats (default 5000)\n"
+                 "      --alloc-sites <N>      With --alloc-stats: the N call sites allocating most, per\n"
+                 "                             phase (needs debug info: RelWithDebInfo or Debug)\n",
                  argv0);
+}
+
+// The device loop (a frame every refresh interval, drawn strip by strip; engine steps in between),
+// switching to the next page every switchMs, for durationMs. Counts frames and page switches.
+static void runDeviceLoop(yad::YadEngine &engine, yad::IPlatform &platform, uint64_t durationMs,
+                          uint64_t switchMs, int &frames, int &switches) {
+    using allocstats::Phase;
+    using allocstats::Scope;
+    const int stepH = std::max(1, engine.stripHeight());
+    auto drawStrips = [&]() {
+        for (int y0 = 0; y0 < engine.height(); y0 += stepH) engine.renderStrip(y0, stepH);
+    };
+    frames = switches = 0;
+    const uint64_t t0 = platform.nowMs();
+    uint64_t nextFrame = t0, nextSwitch = t0 + switchMs;
+    while (platform.nowMs() - t0 < durationMs) {
+        const uint64_t now = platform.nowMs();
+        if (now >= nextSwitch) {
+            {
+                Scope s(Phase::PageSwitch);
+                engine.nextPage();
+                engine.beginFrame(false);
+                drawStrips();
+            }
+            ++switches;
+            nextSwitch += switchMs;
+            nextFrame = now + static_cast<uint64_t>(engine.getIntervalMs());
+        } else if (now >= nextFrame) {
+            {
+                Scope s(Phase::Frame);
+                engine.beginFrame(true);
+            }
+            {
+                Scope s(Phase::Render);
+                drawStrips();
+            }
+            ++frames;
+            nextFrame += static_cast<uint64_t>(engine.getIntervalMs());
+        }
+        {
+            Scope s(Phase::Step);
+            engine.step();
+        }
+        usleep(10000);
+    }
+}
+
+static int runAllocStats(yad::YadEngine &engine, yad::IPlatform &platform, int seconds, int switchMs,
+                         int sites) {
+    using allocstats::Phase;
+    allocstats::start(sites > 0);
+    const int pages = std::max(1, engine.pageCount());
+    int frames = 0, switches = 0;
+    std::printf("warm-up: %d page(s), %d ms each...\n", pages, switchMs);
+    std::fflush(stdout);
+    runDeviceLoop(engine, platform, static_cast<uint64_t>(pages) * switchMs, switchMs, frames, switches);
+
+    allocstats::resetWindow();
+    runDeviceLoop(engine, platform, static_cast<uint64_t>(seconds) * 1000, switchMs, frames, switches);
+    allocstats::stop();
+
+    std::printf("\n%d s: %d frames, %d page switches, Home Assistant %s\n\n", seconds, frames, switches,
+                engine.haConnected() ? "connected" : (engine.haError().empty() ? "not connected" : engine.haError().c_str()));
+    std::printf("  %-26s %9s %11s %12s %10s\n", "phase", "allocs", "bytes", "allocs/each", "bytes/each");
+    uint64_t total = 0, totalBytes = 0;
+    for (Phase p : {Phase::Step, Phase::Frame, Phase::Render, Phase::PageSwitch, Phase::LocalSensors,
+                    Phase::PipeWire, Phase::Idle}) {
+        const auto t = allocstats::totals(p);
+        total += t.allocs;
+        totalBytes += t.bytes;
+        const int each = (p == Phase::PageSwitch) ? switches : frames;
+        const char *unit = (p == Phase::PageSwitch) ? "switch" : "frame";
+        std::printf("  %-26s %9llu %11llu %8llu/%-6s %7llu\n", allocstats::phaseName(p),
+                    static_cast<unsigned long long>(t.allocs), static_cast<unsigned long long>(t.bytes),
+                    static_cast<unsigned long long>(each ? t.allocs / each : 0), unit,
+                    static_cast<unsigned long long>(each ? t.bytes / each : 0));
+    }
+    std::printf("  %-26s %9llu %11llu   (%llu allocs/s)\n", "total",
+                static_cast<unsigned long long>(total), static_cast<unsigned long long>(totalBytes),
+                static_cast<unsigned long long>(seconds > 0 ? total / seconds : 0));
+    if (sites > 0) allocstats::printSites(sites);
+    return 0;
 }
 
 static bool loadEngineConfig(yad::YadEngine &engine,
@@ -137,6 +226,9 @@ int main(int argc, char *argv[]) {
     int initialPage = 0;
     int waitMs = 350;
     int zoom = 2;
+    int allocSeconds = 0;
+    int switchMs = 5000;
+    int allocSites = 0;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -177,6 +269,12 @@ int main(int argc, char *argv[]) {
             initialPage = std::max(0, std::atoi(needVal("-p")));
         } else if (arg == "--wait-ms") {
             waitMs = std::max(50, std::atoi(needVal("--wait-ms")));
+        } else if (arg == "--alloc-stats") {
+            allocSeconds = std::max(1, std::atoi(needVal("--alloc-stats")));
+        } else if (arg == "--switch-ms") {
+            switchMs = std::max(500, std::atoi(needVal("--switch-ms")));
+        } else if (arg == "--alloc-sites") {
+            allocSites = std::max(0, std::atoi(needVal("--alloc-sites")));
         } else if (arg == "--zoom") {
             zoom = std::clamp(std::atoi(needVal("--zoom")), 1, 4);
         } else {
@@ -194,7 +292,7 @@ int main(int argc, char *argv[]) {
         if (configPath.empty()) configPath = YAD_DEFAULT_CONFIG_PATH;
     }
 
-    yad::PosixPlatform platform(!noLocal);
+    allocstats::Platform platform(!noLocal);
     yad::YadEngine engine(platform, width, height, format, stripLines);
 
     std::string err;
@@ -205,6 +303,8 @@ int main(int argc, char *argv[]) {
     if (initialPage > 0) {
         engine.setPage(initialPage);
     }
+
+    if (allocSeconds > 0) return runAllocStats(engine, platform, allocSeconds, switchMs, allocSites);
 
     // Headless PNG dump mode
     if (!dumpPath.empty()) {
