@@ -32,8 +32,9 @@ SizeSpec parseSizeSpecString(const std::string &raw, const SizeSpec &fallback) {
     const std::string s = toLowerTrim(raw);
     if (s.empty() || s == "auto") return {SizeSpec::Mode::Stretch, 1.0};
     if (s.back() == '%') {
+        const std::string num = s.substr(0, s.size() - 1);  // named: end points into it
         char *end = nullptr;
-        double v = std::strtod(s.substr(0, s.size() - 1).c_str(), &end);
+        double v = std::strtod(num.c_str(), &end);
         if (end && *end == '\0' && v > 0) return {SizeSpec::Mode::Percent, v};
     }
     if (s.back() == '*') {
@@ -58,25 +59,34 @@ static SizeSpec parseSizeSpecJson(const cJSON *item, const SizeSpec &fallback) {
     return fallback;
 }
 
-uint8_t parseAlignment(const std::string &text) {
+uint8_t parseAlignment(std::string_view text) {
     uint8_t align = 0;
-    std::string cur;
-    auto flush = [&]() {
-        const std::string tok = toLowerTrim(cur);
-        cur.clear();
-        if (tok == "left") align |= AlignLeft;
-        else if (tok == "right") align |= AlignRight;
-        else if (tok == "hcenter") align |= AlignHCenter;
-        else if (tok == "top") align |= AlignTop;
-        else if (tok == "bottom") align |= AlignBottom;
-        else if (tok == "vcenter") align |= AlignVCenter;
-        else if (tok == "center") align |= AlignCenter;
+    auto is = [](std::string_view tok, std::string_view word) {
+        if (tok.size() != word.size()) return false;
+        for (size_t i = 0; i < tok.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(tok[i])) != word[i]) return false;
+        }
+        return true;
     };
-    for (char ch : text) {
-        if (ch == '|' || ch == ',' || std::isspace(static_cast<unsigned char>(ch))) flush();
-        else cur.push_back(ch);
+    size_t start = 0;
+    auto flush = [&](size_t end) {
+        const std::string_view tok = text.substr(start, end - start);
+        if (is(tok, "left")) align |= AlignLeft;
+        else if (is(tok, "right")) align |= AlignRight;
+        else if (is(tok, "hcenter")) align |= AlignHCenter;
+        else if (is(tok, "top")) align |= AlignTop;
+        else if (is(tok, "bottom")) align |= AlignBottom;
+        else if (is(tok, "vcenter")) align |= AlignVCenter;
+        else if (is(tok, "center")) align |= AlignCenter;
+    };
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (ch == '|' || ch == ',' || std::isspace(static_cast<unsigned char>(ch))) {
+            flush(i);
+            start = i + 1;
+        }
     }
-    flush();
+    flush(text.size());
     if (align == 0) return AlignCenter;
     if ((align & AlignHMask) == 0) align |= AlignHCenter;
     if ((align & AlignVMask) == 0) align |= AlignVCenter;

@@ -18,16 +18,20 @@
 namespace yad {
 
 // A detail line resolved once (when a card is built): what it shows and the snapshot keys it reads.
+// Input i's key is head[i] + tail[i]; head views into the key given to prepareDetail.
 struct DetailLine {
     int kind = 0;  // 0: not a detail line
-    std::string keys[3];
+    int count = 0;
+    std::string_view head[3];
+    std::string_view tail[3];
+    std::string key(int i) const { return std::string(head[i]).append(tail[i]); }
 };
 
-// Resolves `key`; false (and out.kind == 0) if it is not a detail line.
+// Resolves `key`, without allocating; false (and out.kind == 0) if it is not a detail line.
 bool prepareDetail(std::string_view key, DetailLine &out);
 
-// Formats a line of `kind` into buf (NUL-terminated) from the values of its keys, in
-// DetailLine::keys order (null: missing); false if its numbers are missing. Builds no strings.
+// Formats a line of `kind` into buf (NUL-terminated) from the values of its inputs, in
+// DetailLine order (null: missing); false if its numbers are missing. Builds no strings.
 bool formatDetailValues(int kind, const SnapshotValue *const values[3], char *buf, size_t bufSize);
 
 // True if `key` names a detail line. Appends the numeric snapshot keys it is formatted from to

@@ -33,18 +33,68 @@ std::string_view trimView(std::string_view s) {
     return s;
 }
 
-std::string resolveMetricKey(const ParamMap &p, std::string_view rawKey) {
+// A key name assembled in a fixed buffer, so building a page allocates nothing. A name that does
+// not fit is no name (view() is empty): no key.
+class KeyName {
+public:
+    KeyName() = default;
+    explicit KeyName(std::string_view s) { *this << s; }
+    KeyName &operator<<(std::string_view s) {
+        if (n_ + s.size() > sizeof(buf_)) {
+            overflow_ = true;
+        } else {
+            s.copy(buf_ + n_, s.size());
+            n_ += s.size();
+        }
+        return *this;
+    }
+    std::string_view view() const { return overflow_ ? std::string_view() : std::string_view(buf_, n_); }
+    size_t size() const { return n_; }
+    void resize(size_t n) {
+        n_ = std::min(n, n_);
+        overflow_ = false;
+    }
+
+private:
+    char buf_[200];
+    size_t n_ = 0;
+    bool overflow_ = false;
+};
+
+// rawKey with the card's host prefix ("nas.") unless it is local or already prefixed, into out.
+std::string_view resolveMetricKey(const ParamMap &p, std::string_view rawKey, KeyName &out) {
+    out.resize(0);
     if (rawKey.empty()) return {};
     const std::string_view host =
         trimView(p.contains("node_exporter") ? p.getText("node_exporter") : p.getText("source_host"));
-    if (host.empty() || iequals(host, "local")) return std::string(rawKey);
-    if (rawKey.size() > host.size() && rawKey.compare(0, host.size(), host) == 0 && rawKey[host.size()] == '.') {
-        return std::string(rawKey);
+    const bool prefixed =
+        rawKey.size() > host.size() && rawKey.compare(0, host.size(), host) == 0 && rawKey[host.size()] == '.';
+    if (!host.empty() && !iequals(host, "local") && !prefixed) out << host << ".";
+    out << rawKey;
+    return out.view();
+}
+
+// A disk spec with two or more items ("/+/mnt/data", "sda, sdb"): its name, the items joined by
+// '+', appended to out (as parseDiskSum names it). False for one item.
+bool appendDiskSumName(std::string_view spec, KeyName &out) {
+    const size_t start = out.size();
+    int items = 0;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        const size_t sep = spec.find_first_of("+,", pos);
+        std::string_view item = spec.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos);
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.remove_prefix(1);
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.remove_suffix(1);
+        if (!item.empty()) {
+            if (items++ > 0) out << "+";
+            out << item;
+        }
+        if (sep == std::string_view::npos) break;
+        pos = sep + 1;
     }
-    std::string key;
-    key.reserve(host.size() + 1 + rawKey.size());
-    key.append(host).append(1, '.').append(rawKey);
-    return key;
+    if (items >= 2) return true;
+    out.resize(start);
+    return false;
 }
 
 // A text param that may be present but empty: present wins, else `dflt`.
@@ -53,7 +103,7 @@ std::string_view textOr(const ParamMap &p, std::string_view key, std::string_vie
 }
 
 Color colorOr(const ParamMap &p, std::string_view key, Color dflt) {
-    return p.contains(key) ? Color::fromHex(std::string(p.getText(key)), dflt) : dflt;
+    return p.contains(key) ? Color::fromHex(p.getText(key), dflt) : dflt;
 }
 
 inline Color lerpColor1024(Color a, Color b, int t1024) {
@@ -113,29 +163,30 @@ struct TextBuf {
     }
 };
 
-// The last `capacity` samples, oldest first; storage is set up once, when the card is built.
+// The last `capacity` samples, oldest first, in storage from the page's arena.
 template <typename T>
 class Ring {
 public:
-    void init(size_t capacity) {
-        buf_.assign(capacity, T{});
+    void init(Arena &arena, size_t capacity) {
+        buf_ = arena.array<T>(capacity);
+        cap_ = capacity;
         head_ = size_ = 0;
     }
     size_t size() const { return size_; }
     bool empty() const { return size_ == 0; }
     void clear() { head_ = size_ = 0; }
     void push(T v) {
-        if (buf_.empty()) return;
-        buf_[(head_ + size_) % buf_.size()] = v;
-        if (size_ < buf_.size()) ++size_;
-        else head_ = (head_ + 1) % buf_.size();
+        if (cap_ == 0) return;
+        buf_[(head_ + size_) % cap_] = v;
+        if (size_ < cap_) ++size_;
+        else head_ = (head_ + 1) % cap_;
     }
-    const T &operator[](size_t i) const { return buf_[(head_ + i) % buf_.size()]; }
+    const T &operator[](size_t i) const { return buf_[(head_ + i) % cap_]; }
     const T &back() const { return (*this)[size_ - 1]; }
 
 private:
-    std::vector<T> buf_;
-    size_t head_ = 0, size_ = 0;
+    T *buf_ = nullptr;
+    size_t cap_ = 0, head_ = 0, size_ = 0;
 };
 
 // "%.*f" plus unit, without the "-0" printf gives for small negatives that round to zero (-0.3 -> "0°C").
@@ -207,17 +258,28 @@ void formatQtDateTime(TextBuf<N> &out, std::string_view fmt, const std::tm &tmVa
     out.s[len] = '\0';
 }
 
-std::vector<std::string_view> splitSpecItems(std::string_view spec) {
-    std::vector<std::string_view> out;
+// fn(item) for each non-empty item of a "+" or "," separated list, trimmed.
+template <typename Fn>
+void forEachSpecItem(std::string_view spec, Fn &&fn) {
     size_t pos = 0;
     while (pos <= spec.size()) {
         const size_t sep = spec.find_first_of("+,", pos);
         const std::string_view item = trimView(spec.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos));
-        if (!item.empty()) out.push_back(item);
+        if (!item.empty()) fn(item);
         if (sep == std::string_view::npos) break;
         pos = sep + 1;
     }
-    return out;
+}
+
+// text cut to fit maxWidth ("..." appended when cut), copied into the arena.
+std::string_view elideInto(Arena &arena, const Framebuffer &fb, const BitmapFont &font, std::string_view text, int maxWidth) {
+    bool ellipsis = false;
+    const size_t kept = fb.elidedLength(font, text, maxWidth, ellipsis);
+    const size_t len = kept + (ellipsis ? 3 : 0);
+    char *buf = arena.array<char>(len + 1);
+    text.copy(buf, kept);
+    if (ellipsis) std::memcpy(buf + kept, "...", 3);
+    return std::string_view(buf, len);
 }
 
 struct WeatherVisual {
@@ -299,17 +361,18 @@ int resolvePixels(const SizeSpec &spec, int availableTotal) {
     }
 }
 
-std::vector<int> distributeSizes(const std::vector<SizeSpec> &specs, int totalAvail, int gap) {
-    const int n = static_cast<int>(specs.size());
-    std::vector<int> out(n, 0);
+// The sizes of n rows or columns (spec(i) gives each one's SizeSpec) into out[n].
+template <typename SpecOf>
+void distributeSizes(int n, SpecOf &&spec, int totalAvail, int gap, int *out) {
+    for (int i = 0; i < n; ++i) out[i] = 0;
     const int usable = std::max(0, totalAvail - std::max(0, n - 1) * gap);
 
     int fixedUsed = 0;
     double stretchSum = 0.0;
     for (int i = 0; i < n; ++i) {
-        if (specs[i].mode == SizeSpec::Mode::Stretch) stretchSum += std::max(1.0, specs[i].value);
+        if (spec(i).mode == SizeSpec::Mode::Stretch) stretchSum += std::max(1.0, spec(i).value);
         else {
-            out[i] = resolvePixels(specs[i], usable);
+            out[i] = resolvePixels(spec(i), usable);
             fixedUsed += out[i];
         }
     }
@@ -318,16 +381,15 @@ std::vector<int> distributeSizes(const std::vector<SizeSpec> &specs, int totalAv
         int assigned = 0;
         int lastIdx = -1;
         for (int i = 0; i < n; ++i) {
-            if (specs[i].mode == SizeSpec::Mode::Stretch) {
+            if (spec(i).mode == SizeSpec::Mode::Stretch) {
                 lastIdx = i;
-                const int px = static_cast<int>(std::floor((rem * std::max(1.0, specs[i].value)) / stretchSum));
+                const int px = static_cast<int>(std::floor((rem * std::max(1.0, spec(i).value)) / stretchSum));
                 out[i] = px;
                 assigned += px;
             }
         }
         if (lastIdx >= 0 && assigned < rem) out[lastIdx] += (rem - assigned);
     }
-    return out;
 }
 
 void drawIconTextRow(Framebuffer &fb,
@@ -366,21 +428,20 @@ bool consumeMetricSample(const KeyReader &rd, KeyId seqKey, KeyId presenceKey, b
     return presenceKey < 0 || rd.has(presenceKey);
 }
 
-std::vector<Rect> computePageTabRects(const Rect &r, int count, int gap) {
-    std::vector<Rect> rects;
-    if (count <= 0 || r.empty()) return rects;
+// count tab rects across r into out (none when r is empty); returns how many.
+int computePageTabRects(const Rect &r, int count, int gap, Rect *out) {
+    if (count <= 0 || r.empty()) return 0;
     const int totalGap = std::max(0, count - 1) * gap;
     const int usable = std::max(count, r.w - totalGap);
     const int baseW = usable / count;
     const int rem = usable % count;
     int x = r.x;
-    rects.reserve(count);
     for (int i = 0; i < count; ++i) {
         const int w = baseW + (i < rem ? 1 : 0);
-        rects.push_back({x, r.y, w, r.h});
+        out[i] = {x, r.y, w, r.h};
         x += w + gap;
     }
-    return rects;
+    return count;
 }
 
 }  // namespace
@@ -404,8 +465,9 @@ struct CardState {
         Button
     };
 
+    // Cards live in the view's arena, which runs no destructors: every card type is trivially
+    // destructible (views, ids, fixed buffers, arena-backed arrays).
     explicit CardState(Kind k) : kind(k) {}
-    virtual ~CardState() = default;
 
     Kind kind;
     Rect cellRect;
@@ -497,7 +559,8 @@ struct ActivityCard : CardState {
         KeyId rx = -1, tx = -1, usedGb = -1, totalGb = -1, maxBps = -1, up = -1;
     };
     bool diskMode = false;  // disk_activity: read/write instead of rx/tx
-    std::vector<Item> items;
+    Item *items = nullptr;
+    size_t itemCount = 0;
     KeyId seqKey = -1;
     double fixedMaxBps = 0.0;  // from max_mbps / max_mbs; 0: auto
     bool showUsage = false;
@@ -538,7 +601,7 @@ struct SensorDotCard : CardState {
     const BitmapFont *font = nullptr;
     Overflow overflow = Overflow::Clip;
     std::string_view label;
-    std::string elided;  // Overflow::Elide: the label cut to fit
+    std::string_view elided;  // Overflow::Elide: the label cut to fit
     int textW = 0, fullW = 0;
     bool hasText = false;
 
@@ -546,7 +609,7 @@ struct SensorDotCard : CardState {
     int scrollDir = 1;
     Color tint = Color::invalid();
 
-    std::string_view text() const { return overflow == Overflow::Elide ? std::string_view(elided) : label; }
+    std::string_view text() const { return overflow == Overflow::Elide ? elided : label; }
 };
 
 struct HaSensorCard : IconTextCard {
@@ -570,9 +633,11 @@ struct SwitcherLink {
 
 struct PageSwitcherCard : CardState {
     PageSwitcherCard() : CardState(Kind::PageSwitcher) {}
-    std::vector<SwitcherLink> links;
-    std::vector<Rect> tabs;           // the pages, then the links
-    std::vector<std::string> titles;  // each tab's text, cut to fit
+    SwitcherLink *links = nullptr;
+    size_t linkCount = 0;
+    Rect *tabs = nullptr;  // the pages, then the links
+    size_t tabCount = 0;
+    std::string_view *titles = nullptr;  // each tab's text, cut to fit
     const NinePatchAsset *activeNp = nullptr, *inactiveNp = nullptr;
     const BitmapFont *activeFont = nullptr, *inactiveFont = nullptr;
     Color activeColor, inactiveColor;
@@ -580,7 +645,7 @@ struct PageSwitcherCard : CardState {
 
 struct PipeWireCard : CardState {
     PipeWireCard() : CardState(Kind::PipeWireErrors) {}
-    std::string outMatch, inMatch;
+    std::string_view outMatch, inMatch;
     std::string_view label, outLabel, inLabel;
     const IconAsset *icon = nullptr;
     const BitmapFont *valFont = nullptr, *boldFont = nullptr;
@@ -590,40 +655,46 @@ struct PipeWireCard : CardState {
     PipeWireErrorCounts counts;
 };
 
-std::vector<SwitcherLink> parseSwitcherLinks(const ParamMap &p) {
-    std::vector<SwitcherLink> out;
-    for (const std::string_view item : splitSpecItems(p.getText("links"))) {
-        const size_t eq = item.find('=');
-        if (eq == std::string_view::npos) continue;
-        SwitcherLink link{trimView(item.substr(0, eq)), trimView(item.substr(eq + 1))};
-        if (!link.action.empty()) out.push_back(link);
-    }
-    return out;
+// A switcher's links, in the arena.
+void parseSwitcherLinks(const ParamMap &p, Arena &arena, PageSwitcherCard &c) {
+    auto each = [&](auto &&fn) {
+        forEachSpecItem(p.getText("links"), [&](std::string_view item) {
+            const size_t eq = item.find('=');
+            if (eq == std::string_view::npos) return;
+            const SwitcherLink link{trimView(item.substr(0, eq)), trimView(item.substr(eq + 1))};
+            if (!link.action.empty()) fn(link);
+        });
+    };
+    size_t n = 0;
+    each([&](const SwitcherLink &) { ++n; });
+    c.links = arena.array<SwitcherLink>(n);
+    each([&](const SwitcherLink &l) { c.links[c.linkCount++] = l; });
 }
 
-std::unique_ptr<CardState> makeCard(std::string_view type) {
+CardState *makeCard(std::string_view type, Arena &arena) {
     auto is = [&](const char *t) { return iequals(type, t); };
-    if (is("clock")) return std::make_unique<ClockCard>();
-    if (is("weather")) return std::make_unique<WeatherCard>();
-    if (is("btop_bar")) return std::make_unique<BtopBarCard>();
-    if (is("net_activity")) return std::make_unique<ActivityCard>();
+    if (is("clock")) return arena.make<ClockCard>();
+    if (is("weather")) return arena.make<WeatherCard>();
+    if (is("btop_bar")) return arena.make<BtopBarCard>();
+    if (is("net_activity")) return arena.make<ActivityCard>();
     if (is("disk_activity")) {
-        auto c = std::make_unique<ActivityCard>();
+        auto *c = arena.make<ActivityCard>();
         c->diskMode = true;
         return c;
     }
-    if (is("ha_binary") || is("sensor_dot")) return std::make_unique<SensorDotCard>();
-    if (is("ha_sensor")) return std::make_unique<HaSensorCard>();
-    if (is("page_switcher") || is("page_bar")) return std::make_unique<PageSwitcherCard>();
-    if (is("spacer")) return std::make_unique<CardState>(Kind::Spacer);
-    if (is("pipewire_errors")) return std::make_unique<PipeWireCard>();
-    if (is("button")) return std::make_unique<IconTextCard>(Kind::Button);
-    return std::make_unique<IconTextCard>(Kind::Placeholder);
+    if (is("ha_binary") || is("sensor_dot")) return arena.make<SensorDotCard>();
+    if (is("ha_sensor")) return arena.make<HaSensorCard>();
+    if (is("page_switcher") || is("page_bar")) return arena.make<PageSwitcherCard>();
+    if (is("spacer")) return arena.make<CardState>(Kind::Spacer);
+    if (is("pipewire_errors")) return arena.make<PipeWireCard>();
+    if (is("button")) return arena.make<IconTextCard>(Kind::Button);
+    return arena.make<IconTextCard>(Kind::Placeholder);
 }
 
-// Everything a card reads from its params, resolved once for its rect.
+// Everything a card reads from its params, resolved once for its rect; what it keeps comes from
+// the arena.
 void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb, int currentPage,
-               const KeyResolver &keys) {
+               const KeyResolver &keys, Arena &arena) {
     const ThemeConfig &theme = cfg.theme;
     const ParamMap &p = st.col->cardParams;
     const Rect &r = st.contentRect;
@@ -639,20 +710,29 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             c.dateFont = findBitmapFont(p.getInt("date_size", theme.fontSize), false);
             c.timeColor = colorOr(p, "color", theme.foreground);
             c.dateColor = colorOr(p, "date_color", theme.muted);
-            if (p.contains("text_alignment")) c.align = parseAlignment(std::string(p.getText("text_alignment")));
+            if (p.contains("text_alignment")) c.align = parseAlignment(p.getText("text_alignment"));
             break;
         }
 
         case Kind::Weather: {
             auto &c = static_cast<WeatherCard &>(st);
-            const std::string stateKey = "ha." + std::string(p.getText("entity", "weather.home"));
-            c.stateKey = keys(stateKey);
-            c.tempKey = keys(stateKey + ".temperature");
-            c.tempUnitKey = keys(stateKey + ".temperature_unit");
-            c.uomKey = keys(stateKey + ".unit_of_measurement");
-            c.conditionKey = keys(stateKey + ".condition");
+            KeyName k("ha.");
+            k << p.getText("entity", "weather.home");
+            const size_t base = k.size();
+            c.stateKey = keys(k.view());
+            auto attr = [&](const char *name) {
+                k.resize(base);
+                k << name;
+                return keys(k.view());
+            };
+            c.tempKey = attr(".temperature");
+            c.tempUnitKey = attr(".temperature_unit");
+            c.uomKey = attr(".unit_of_measurement");
+            c.conditionKey = attr(".condition");
             if (const std::string_view ce = p.getText("condition_entity"); !ce.empty()) {
-                c.condEntityConditionKey = keys("ha." + std::string(ce) + ".condition");
+                KeyName ck("ha.");
+                ck << ce << ".condition";
+                c.condEntityConditionKey = keys(ck.view());
             }
             c.unit = p.getText("unit", "°C");
             c.unitIsCelsius = c.unit == "°C";
@@ -670,26 +750,38 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
         case Kind::BtopBar: {
             auto &c = static_cast<BtopBarCard &>(st);
             const std::string_view rawSource = p.getText("source");
-            std::string valueKey = resolveMetricKey(p, rawSource);
+            KeyName k;
             // A disk sum ("disk.<a+b>.used_pct"): the provider publishes it under disk.<a+b>.,
             // each filesystem counted once; the detail line shows used/total.
-            DiskSum sum;
+            KeyName sumPrefix("disk.");
             const size_t lastDot = rawSource.find_last_of('.');
             if (rawSource.rfind("disk.", 0) == 0 && lastDot != std::string_view::npos && lastDot > 5 &&
-                parseDiskSum(rawSource.substr(5, lastDot - 5), sum)) {
-                const std::string dp = resolveMetricKey(p, "disk." + sum.name + ".");
+                appendDiskSumName(rawSource.substr(5, lastDot - 5), sumPrefix)) {
+                sumPrefix << ".";
+                resolveMetricKey(p, sumPrefix.view(), k);
+                const size_t base = k.size();
                 c.diskSum = true;
-                valueKey = dp + "used_pct";
-                c.usedGbKey = keys(dp + "used_gb");
-                c.totalGbKey = keys(dp + "total_gb");
+                k << "used_pct";
+                c.valueKey = keys(k.view());
+                k.resize(base);
+                k << "used_gb";
+                c.usedGbKey = keys(k.view());
+                k.resize(base);
+                k << "total_gb";
+                c.totalGbKey = keys(k.view());
+            } else {
+                c.valueKey = keys(resolveMetricKey(p, rawSource, k));
             }
-            c.valueKey = keys(valueKey);
-            c.seqKey = keys(resolveMetricKey(p, "_seq"));
-            const std::string detailKey = resolveMetricKey(p, p.getText("detail_source"));
-            c.detailKey = keys(detailKey);
-            if (DetailLine line; !detailKey.empty() && prepareDetail(detailKey, line)) {
+            c.seqKey = keys(resolveMetricKey(p, "_seq", k));
+            KeyName detailKey;
+            c.detailKey = keys(resolveMetricKey(p, p.getText("detail_source"), detailKey));
+            if (DetailLine line; prepareDetail(detailKey.view(), line)) {
                 c.detailKind = line.kind;
-                for (int i = 0; i < 3; ++i) c.detailInputs[i] = keys(line.keys[i]);
+                for (int i = 0; i < line.count; ++i) {
+                    KeyName in(line.head[i]);
+                    in << line.tail[i];
+                    c.detailInputs[i] = keys(in.view());
+                }
             }
             c.unit = p.getText("unit", "%");
             c.unitIsPct = c.unit == "%";
@@ -703,7 +795,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             const int fontSize = std::max(6, p.getInt("font_size", theme.fontSize));
             c.labelFont = findBitmapFont(fontSize, true);
             c.detailFont = findBitmapFont(fontSize, false);
-            c.fixedColor = p.contains("color") ? Color::fromHex(std::string(p.getText("color"))) : Color::invalid();
+            c.fixedColor = p.contains("color") ? Color::fromHex(p.getText("color")) : Color::invalid();
             const bool compact = (r.h < 24);
             c.headerH = compact ? fontSize : std::max(14, fontSize + 2);
             c.gap = compact ? 1 : 2;
@@ -715,7 +807,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
                          : iequals(style, "gradient") ? BtopBarCard::BarStyle::Gradient
                          : iequals(style, "rail")     ? BtopBarCard::BarStyle::Rail
                                                       : BtopBarCard::BarStyle::Segments;
-            c.history.init(64);
+            c.history.init(arena, 64);
             break;
         }
 
@@ -725,26 +817,41 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             // Both "iface" and "disk" accept "+" or "," separated lists (e.g. "wlan0+enp0s31f6", "/+/mnt/data").
             // A disk list is one key: the provider sums it ("disk./+/mnt/data."), each disk once.
             const std::string_view rawSpec = c.diskMode ? p.getText("disk", "auto") : p.getText("iface", "eth0");
-            std::vector<std::string_view> items = splitSpecItems(rawSpec);
-            if (items.empty()) items.push_back(c.diskMode ? "auto" : "eth0");
-            DiskSum sum;
-            if (c.diskMode && parseDiskSum(rawSpec, sum)) items.assign(1, sum.name);
-            for (const std::string_view item : items) {
-                const std::string prefix =
-                    resolveMetricKey(p, std::string(c.diskMode ? "disk." : "net.").append(item).append(1, '.'));
-                ActivityCard::Item it;
-                it.rx = keys(prefix + (c.diskMode ? "rd_bps" : "rx_bps"));
-                it.tx = keys(prefix + (c.diskMode ? "wr_bps" : "tx_bps"));
+            auto addItem = [&](std::string_view item) {
+                KeyName raw(c.diskMode ? "disk." : "net.");
+                raw << item << ".";
+                KeyName k;
+                resolveMetricKey(p, raw.view(), k);
+                const size_t base = k.size();
+                auto key = [&](const char *name) {
+                    k.resize(base);
+                    k << name;
+                    return keys(k.view());
+                };
+                ActivityCard::Item &it = c.items[c.itemCount++];
+                it.rx = key(c.diskMode ? "rd_bps" : "rx_bps");
+                it.tx = key(c.diskMode ? "wr_bps" : "tx_bps");
                 if (c.diskMode) {
-                    it.usedGb = keys(prefix + "used_gb");
-                    it.totalGb = keys(prefix + "total_gb");
-                    it.maxBps = keys(prefix + "max_bps");
+                    it.usedGb = key("used_gb");
+                    it.totalGb = key("total_gb");
+                    it.maxBps = key("max_bps");
                 } else {
-                    it.up = keys(prefix + "up");
+                    it.up = key("up");
                 }
-                c.items.push_back(it);
+            };
+            KeyName sumName;
+            if (c.diskMode && appendDiskSumName(rawSpec, sumName)) {
+                c.items = arena.array<ActivityCard::Item>(1);
+                addItem(sumName.view());
+            } else {
+                size_t n = 0;
+                forEachSpecItem(rawSpec, [&](std::string_view) { ++n; });
+                c.items = arena.array<ActivityCard::Item>(std::max<size_t>(1, n));
+                forEachSpecItem(rawSpec, addItem);
+                if (n == 0) addItem(c.diskMode ? "auto" : "eth0");
             }
-            c.seqKey = keys(resolveMetricKey(p, "_seq"));
+            KeyName seq;
+            c.seqKey = keys(resolveMetricKey(p, "_seq", seq));
             // Scale top: net "max_mbps" is Mbit/s; disk "max_mbs" is MB/s, else the provider's
             // per-device hint (HDD / SATA SSD / NVMe), else 1 Gbit/s.
             if (c.diskMode) {
@@ -785,22 +892,23 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             c.logMinBps = std::max(1.0, p.getDouble("log_min_bps", c.diskMode ? 4096.0 : 1000.0));
             // One graph column per poll; keep exactly as many samples as fit across the card.
             const size_t cap = static_cast<size_t>(std::max(16, r.w / 3 + 1));
-            c.rxHist.init(cap);
-            c.txHist.init(cap);
+            c.rxHist.init(arena, cap);
+            c.txHist.init(arena, cap);
             break;
         }
 
         case Kind::SensorDot: {
             auto &c = static_cast<SensorDotCard &>(st);
             const std::string_view entity = p.getText("entity");
-            const std::string source = resolveMetricKey(p, p.getText("source"));
-            c.key = keys(!source.empty() ? source : (!entity.empty() ? "ha." + std::string(entity) : std::string()));
+            KeyName k;
+            if (resolveMetricKey(p, p.getText("source"), k).empty() && !entity.empty()) k << "ha." << entity;
+            c.key = keys(k.view());
             const std::string_view defaultState = p.getText("default_state", "unknown");
             if (iequals(defaultState, "on") || iequals(defaultState, "true") || defaultState == "1") c.defaultOn = 1;
             else if (iequals(defaultState, "off") || iequals(defaultState, "false") || defaultState == "0") c.defaultOn = 0;
-            c.onColor = p.contains("on_color") ? Color::fromHex(std::string(p.getText("on_color"))) : Color::rgba(0x34, 0xc7, 0x59);
-            c.offColor = p.contains("off_color") ? Color::fromHex(std::string(p.getText("off_color"))) : Color::rgba(0xff, 0x3b, 0x30);
-            c.unknownColor = p.contains("unknown_color") ? Color::fromHex(std::string(p.getText("unknown_color")))
+            c.onColor = p.contains("on_color") ? Color::fromHex(p.getText("on_color")) : Color::rgba(0x34, 0xc7, 0x59);
+            c.offColor = p.contains("off_color") ? Color::fromHex(p.getText("off_color")) : Color::rgba(0xff, 0x3b, 0x30);
+            c.unknownColor = p.contains("unknown_color") ? Color::fromHex(p.getText("unknown_color"))
                                                          : Color::rgba(0xff, 0x9f, 0x0a);
             c.dotSize = std::clamp(p.getInt("dot_size", 5), 4, 12);
             c.font = findBitmapFont(std::clamp(p.getInt("font_size", theme.fontSize), 6, 24), false);
@@ -814,7 +922,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             c.hasText = c.textW > 0 && c.font;
             if (c.hasText) {
                 if (c.overflow == SensorDotCard::Overflow::Scroll) c.fullW = fb.measureText(*c.font, c.label);
-                else if (c.overflow == SensorDotCard::Overflow::Elide) c.elided = fb.elideText(*c.font, c.label, c.textW);
+                else if (c.overflow == SensorDotCard::Overflow::Elide) c.elided = elideInto(arena, fb, *c.font, c.label, c.textW);
             }
             break;
         }
@@ -823,9 +931,11 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             auto &c = static_cast<HaSensorCard &>(st);
             const std::string_view entity = p.getText("entity");
             if (!entity.empty()) {
-                const std::string key = "ha." + std::string(entity);
-                c.key = keys(key);
-                c.uomKey = keys(key + ".unit_of_measurement");
+                KeyName k("ha.");
+                k << entity;
+                c.key = keys(k.view());
+                k << ".unit_of_measurement";
+                c.uomKey = keys(k.view());
             }
             c.prefix = p.getText("prefix");
             c.unit = p.getText("unit");
@@ -860,10 +970,12 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
 
         case Kind::PageSwitcher: {
             auto &c = static_cast<PageSwitcherCard &>(st);
-            c.links = parseSwitcherLinks(p);
+            parseSwitcherLinks(p, arena, c);
             const int n = static_cast<int>(cfg.pages.size());
             const int gap = std::max(0, p.getInt("gap", 4));
-            c.tabs = computePageTabRects(r, n + static_cast<int>(c.links.size()), gap);
+            const int tabs = n + static_cast<int>(c.linkCount);
+            c.tabs = arena.array<Rect>(static_cast<size_t>(std::max(0, tabs)));
+            c.tabCount = static_cast<size_t>(computePageTabRects(r, tabs, gap, c.tabs));
             const int fontSize = std::clamp(p.getInt("font_size", std::min(12, theme.fontSize)), 6, 24);
             c.activeFont = findBitmapFont(fontSize, true);
             c.inactiveFont = findBitmapFont(fontSize, false);
@@ -875,28 +987,29 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             c.inactiveColor = colorOr(p, "inactive_color", theme.muted);
 
             const bool showIndex = p.getBool("show_index", false);
-            c.titles.resize(c.tabs.size());
-            for (size_t i = 0; i < c.tabs.size(); ++i) {
+            c.titles = arena.array<std::string_view>(c.tabCount);
+            for (size_t i = 0; i < c.tabCount; ++i) {
                 const bool isPage = i < static_cast<size_t>(n);
                 const BitmapFont *fnt = (isPage && static_cast<int>(i) == currentPage) ? c.activeFont : c.inactiveFont;
                 if (!fnt) continue;
-                std::string title;
+                KeyName title;
                 if (isPage) {
-                    title = std::string(cfg.pages[i].name);
-                    if (title.empty()) title = std::to_string(i + 1);
-                    if (showIndex) title = std::to_string(i + 1) + " " + title;
+                    char num[16];
+                    std::snprintf(num, sizeof(num), "%zu", i + 1);
+                    if (showIndex) title << num << " ";
+                    title << (cfg.pages[i].name.empty() ? std::string_view(num) : cfg.pages[i].name);
                 } else {
-                    title = std::string(c.links[i - static_cast<size_t>(n)].label);
+                    title << c.links[i - static_cast<size_t>(n)].label;
                 }
-                c.titles[i] = fb.elideText(*fnt, title, std::max(0, c.tabs[i].w - 6));
+                c.titles[i] = elideInto(arena, fb, *fnt, title.view(), std::max(0, c.tabs[i].w - 6));
             }
             break;
         }
 
         case Kind::PipeWireErrors: {
             auto &c = static_cast<PipeWireCard &>(st);
-            c.outMatch = std::string(p.getText("out_match", "alsa_output."));
-            c.inMatch = std::string(p.getText("in_match", "alsa_input."));
+            c.outMatch = p.getText("out_match", "alsa_output.");
+            c.inMatch = p.getText("in_match", "alsa_input.");
             static const char *const kPwKeys[7] = {"pw.connected", "pw.out.1m", "pw.out.10m", "pw.out.total",
                                                    "pw.in.1m", "pw.in.10m", "pw.in.total"};
             for (int i = 0; i < 7; ++i) c.pwKeys[i] = keys(kPwKeys[i]);
@@ -933,6 +1046,7 @@ void DashboardView::setPixelFormat(PixelFormat format) { fb_.setFormat(format); 
 void DashboardView::resize(int width, int height) {
     if (width != fb_.width() || height != fb_.height()) {
         fb_.resize(width, height);
+        prepareConfig(false);  // the layout changed: so did what each page needs
         rebuildPage();
     }
 }
@@ -941,7 +1055,7 @@ void DashboardView::setConfig(const DashboardConfig &config) {
     ownedConfig_ = config;
     activeConfig_ = &ownedConfig_;
     if (currentPage_ >= static_cast<int>(this->config().pages.size())) currentPage_ = 0;
-    buildKeyTable();
+    prepareConfig(true);
     rebuildPage();
 }
 
@@ -949,7 +1063,7 @@ void DashboardView::setConfigRef(const DashboardConfig *config) {
     ownedConfig_ = DashboardConfig{};
     activeConfig_ = config ? config : &ownedConfig_;
     if (currentPage_ >= static_cast<int>(this->config().pages.size())) currentPage_ = 0;
-    buildKeyTable();
+    prepareConfig(true);
     rebuildPage();
 }
 
@@ -968,7 +1082,7 @@ void DashboardView::nextPage() { setPage(currentPage_ + 1); }
 void DashboardView::prevPage() { setPage(currentPage_ - 1); }
 
 bool DashboardView::hasPageSwitcher() const {
-    for (const auto &st : cards_) {
+    for (const CardState *st : cards()) {
         if (st->kind == Kind::PageSwitcher) return true;
     }
     return false;
@@ -977,13 +1091,13 @@ bool DashboardView::hasPageSwitcher() const {
 int DashboardView::hitTestPageSwitcher(int x, int y) const {
     const int n = static_cast<int>(config().pages.size());
     if (n <= 0) return -1;
-    for (const auto &st : cards_) {
+    for (const CardState *st : cards()) {
         if (st->kind != Kind::PageSwitcher || !st->col) continue;
         const Rect &r = st->contentRect;
         if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
-        const auto &tabs = static_cast<const PageSwitcherCard &>(*st).tabs;
-        for (int i = 0; i < n && i < static_cast<int>(tabs.size()); ++i) {
-            if (x >= tabs[i].x && x <= tabs[i].right()) return i;
+        const auto &c = static_cast<const PageSwitcherCard &>(*st);
+        for (int i = 0; i < n && i < static_cast<int>(c.tabCount); ++i) {
+            if (x >= c.tabs[i].x && x <= c.tabs[i].right()) return i;
         }
     }
     return -1;
@@ -991,12 +1105,12 @@ int DashboardView::hitTestPageSwitcher(int x, int y) const {
 
 std::string DashboardView::hitTestPageSwitcherLink(int x, int y) const {
     const size_t n = config().pages.size();
-    for (const auto &st : cards_) {
+    for (const CardState *st : cards()) {
         if (st->kind != Kind::PageSwitcher || !st->col) continue;
         const Rect &r = st->contentRect;
         if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
         const auto &c = static_cast<const PageSwitcherCard &>(*st);
-        for (size_t i = 0; i < c.links.size() && n + i < c.tabs.size(); ++i) {
+        for (size_t i = 0; i < c.linkCount && n + i < c.tabCount; ++i) {
             const Rect &tr = c.tabs[n + i];
             if (x >= tr.x && x <= tr.right()) return std::string(c.links[i].action);
         }
@@ -1006,8 +1120,9 @@ std::string DashboardView::hitTestPageSwitcherLink(int x, int y) const {
 
 void DashboardView::release() {
     released_ = true;
-    cards_.clear();
-    cards_.shrink_to_fit();
+    cards_ = nullptr;
+    cardCount_ = 0;
+    arena_.release();
     fb_.release();
 }
 
@@ -1015,11 +1130,12 @@ void DashboardView::restore() {
     if (!released_) return;
     released_ = false;
     fb_.resize(fb_.width(), fb_.height());
+    arena_.reserve(arenaBytes_);
     rebuildPage();
 }
 
 std::string DashboardView::hitTestTapAction(int x, int y) const {
-    for (const auto &st : cards_) {
+    for (const CardState *st : cards()) {
         if (!st->col) continue;
         const Rect &r = st->frameRect;
         if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
@@ -1029,70 +1145,82 @@ std::string DashboardView::hitTestTapAction(int x, int y) const {
 }
 
 bool DashboardView::hitTestPipeWireErrors(int x, int y, std::string &outMatch, std::string &inMatch) const {
-    for (const auto &st : cards_) {
+    for (const CardState *st : cards()) {
         if (st->kind != Kind::PipeWireErrors || !st->col) continue;
         const Rect &r = st->frameRect;
         if (x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()) {
             const auto &c = static_cast<const PipeWireCard &>(*st);
-            outMatch = c.outMatch;
-            inMatch = c.inMatch;
+            outMatch = std::string(c.outMatch);
+            inMatch = std::string(c.inMatch);
             return true;
         }
     }
     return false;
 }
 
-void DashboardView::buildKeyTable() {
-    // Every card of every page, set up once to collect the keys it reads.
-    auto table = std::make_shared<KeyTable>();
-    const KeyResolver collect{table.get(), nullptr};
-    const auto &cfg = config();
-    for (size_t pi = 0; pi < cfg.pages.size(); ++pi) {
-        for (const auto &row : cfg.pages[pi].rows) {
-            for (const auto &col : row.columns) {
-                std::unique_ptr<CardState> st = makeCard(col.cardType);
-                st->col = &col;
-                st->contentRect = {0, 0, fb_.width(), fb_.height()};
-                setupCard(*st, cfg, fb_, static_cast<int>(pi), collect);
-            }
-        }
+void DashboardView::prepareConfig(bool collectKeys) {
+    // Build every page once, with the arena measuring (no block: every piece comes from the heap
+    // and is counted), and keep the biggest; with collectKeys, also collect the keys cards read.
+    std::shared_ptr<KeyTable> table = collectKeys ? std::make_shared<KeyTable>() : nullptr;
+    arena_.release();
+    size_t biggest = 0;
+    for (size_t pi = 0; pi < config().pages.size(); ++pi) {
+        buildPage(static_cast<int>(pi), table.get());
+        biggest = std::max(biggest, arena_.spilled());
+        arena_.reset();
     }
-    keys_ = std::move(table);
+    cards_ = nullptr;
+    cardCount_ = 0;
+    if (table) keys_ = std::move(table);
+    arenaBytes_ = biggest;
+    if (!released_) arena_.reserve(arenaBytes_);
 }
 
 void DashboardView::rebuildPage() {
-    cards_.clear();
-    if (released_) return;
-    const auto &cfg = config();
-    if (cfg.pages.empty()) return;
+    cards_ = nullptr;
+    cardCount_ = 0;
+    arena_.reset();
+    if (released_ || config().pages.empty()) return;
+    buildPage(currentPage_, nullptr);
+}
 
-    const PageConfig &page = cfg.pages[currentPage_];
+void DashboardView::buildPage(int pageIndex, KeyTable *collect) {
+    const auto &cfg = config();
+    const KeyResolver keys{collect, collect ? nullptr : keys_.get()};
+    const PageConfig &page = cfg.pages[pageIndex];
     const int margin = page.fullscreen ? 0 : cfg.theme.outerMargin;
     const int rowGap = page.fullscreen ? 0 : cfg.theme.rowGap;
     const int rootW = std::max(1, fb_.width() - 2 * margin);
     const int rootH = std::max(1, fb_.height() - 2 * margin);
 
-    std::vector<SizeSpec> rowSpecs;
-    rowSpecs.reserve(page.rows.size());
-    for (const auto &row : page.rows) rowSpecs.push_back(row.height);
-    const auto rowHeights = distributeSizes(rowSpecs, rootH, rowGap);
+    const int rowCount = static_cast<int>(page.rows.size());
+    int *rowHeights = arena_.array<int>(page.rows.size());
+    distributeSizes(rowCount, [&](int i) -> const SizeSpec & { return page.rows[i].height; }, rootH, rowGap, rowHeights);
+    size_t total = 0;
+    for (const auto &row : page.rows) total += row.columns.size();
+    cards_ = arena_.array<CardState *>(total);
+    cardCount_ = 0;
+    int *colWidths = nullptr;
+    size_t colCap = 0;
 
     int curY = margin;
     for (size_t ri = 0; ri < page.rows.size(); ++ri) {
         const RowConfig &row = page.rows[ri];
         const int rowH = rowHeights[ri];
 
-        std::vector<SizeSpec> colSpecs;
-        colSpecs.reserve(row.columns.size());
-        for (const auto &col : row.columns) colSpecs.push_back(col.width);
-        const auto colWidths = distributeSizes(colSpecs, rootW, row.gap);
+        if (row.columns.size() > colCap) {
+            colCap = row.columns.size();
+            colWidths = arena_.array<int>(colCap);
+        }
+        distributeSizes(static_cast<int>(row.columns.size()),
+                        [&](int i) -> const SizeSpec & { return row.columns[i].width; }, rootW, row.gap, colWidths);
 
         int curX = margin;
         for (size_t ci = 0; ci < row.columns.size(); ++ci) {
             const ColumnConfig &col = row.columns[ci];
             const int cellW = colWidths[ci];
 
-            std::unique_ptr<CardState> st = makeCard(col.cardType);
+            CardState *st = makeCard(col.cardType, arena_);
             st->col = &col;
             st->cellRect = {curX, curY, cellW, rowH};
             st->background = col.background;
@@ -1123,8 +1251,8 @@ void DashboardView::rebuildPage() {
                 std::max(0, fh - m.top - m.bottom)
             };
 
-            setupCard(*st, cfg, fb_, currentPage_, KeyResolver{nullptr, keys_.get()});
-            cards_.push_back(std::move(st));
+            setupCard(*st, cfg, fb_, pageIndex, keys, arena_);
+            cards_[cardCount_++] = st;
             curX += cellW + row.gap;
         }
         curY += rowH + rowGap;
@@ -1138,7 +1266,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
     const ThemeConfig &theme = config().theme;
     const KeyReader rd{snapshot, keys_.get(), snapshot.keyTable() == keys_.get()};
 
-    for (auto &stPtr : cards_) {
+    for (CardState *stPtr : cards()) {
         CardState &st = *stPtr;
         const Rect &r = st.contentRect;
         if (r.empty() || !st.col || st.kind == Kind::Spacer) continue;
@@ -1237,7 +1365,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 double rxBps = 0.0, txBps = 0.0, autoMaxBps = 0.0;
                 double sumUsedGb = 0.0, sumTotalGb = 0.0;
                 bool anyUp = false;
-                for (const auto &item : c.items) {
+                for (const ActivityCard::Item &item : Span<ActivityCard::Item>(c.items, c.itemCount)) {
                     if (c.diskMode) {
                         sumUsedGb += rd.num(item.usedGb, 0.0);
                         sumTotalGb += rd.num(item.totalGb, 0.0);
@@ -1254,7 +1382,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 c.up = c.diskMode || anyUp;
                 const char *rxGlyph = c.diskMode ? "R" : "↓";
                 const char *txGlyph = c.diskMode ? "W" : "↑";
-                const KeyId firstRxKey = c.items.front().rx;
+                const KeyId firstRxKey = c.items[0].rx;
                 if (!rd.has(firstRxKey)) {
                     // No data (not polled yet, or dropped as stale): "--" and empty graphs.
                     c.rxRate.set("--");
@@ -1385,7 +1513,7 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
     const int stripY1 = stripY0 + fb_.stripHeight();
     const ThemeConfig &theme = cfg.theme;
 
-    for (auto &stPtr : cards_) {
+    for (CardState *stPtr : cards()) {
         CardState &st = *stPtr;
         if (!st.col) continue;
         const Rect &fr = st.frameRect;
@@ -1783,7 +1911,7 @@ void DashboardView::renderStrip(const Snapshot &snapshot, int y, int lineCount) 
                 const int n = static_cast<int>(cfg.pages.size());
                 if (n <= 0) break;
                 const auto &c = static_cast<const PageSwitcherCard &>(st);
-                for (size_t i = 0; i < c.tabs.size(); ++i) {
+                for (size_t i = 0; i < c.tabCount; ++i) {
                     const bool isPage = i < static_cast<size_t>(n);
                     const bool active = isPage && static_cast<int>(i) == currentPage_;
                     const Rect &tr = c.tabs[i];

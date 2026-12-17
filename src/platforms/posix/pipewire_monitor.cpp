@@ -57,9 +57,9 @@ static std::string toLowerTrim(const std::string &s) {
 
 static bool matchesNodeFilter(const std::string &nodeName,
                               const std::string &mediaClass,
-                              const std::string &rawFilter,
+                              std::string_view rawFilter,
                               bool isInput) {
-    std::string filter = toLowerTrim(rawFilter);
+    std::string filter = toLowerTrim(std::string(rawFilter));
     if (filter.empty()) {
         filter = isInput ? "alsa_input." : "alsa_output.";
     }
@@ -245,8 +245,7 @@ public:
         }
     }
 
-    PipeWireErrorCounts queryErrors(const std::string &outMatch,
-                                    const std::string &inMatch) override {
+    PipeWireErrorCounts queryErrors(std::string_view outMatch, std::string_view inMatch) override {
         std::lock_guard<std::mutex> lock(mu_);
         const uint64_t nowMs = steadyNowMs();
         pruneEventsLocked(nowMs);
@@ -282,8 +281,7 @@ public:
         return out;
     }
 
-    void resetErrors(const std::string &outMatch,
-                     const std::string &inMatch) override {
+    void resetErrors(std::string_view outMatch, std::string_view inMatch) override {
         std::lock_guard<std::mutex> lock(mu_);
         auto matchesEither = [&](const std::string &name, const std::string &mediaClass) {
             return matchesNodeFilter(name, mediaClass, outMatch, false) ||

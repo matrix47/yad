@@ -1,5 +1,6 @@
 #pragma once
 
+#include "yad/arena.hpp"
 #include "yad/config.hpp"
 #include "yad/fb.hpp"
 #include "yad/types.hpp"
@@ -33,6 +34,8 @@ public:
     // The snapshot keys the config's cards read (all pages), built when the config is set. A
     // snapshot using this table is read by key id; any other snapshot is read by key name.
     std::shared_ptr<const KeyTable> keyTable() const { return keys_; }
+    // Bytes reserved for the current page's cards: what the biggest page needs.
+    size_t pageArenaBytes() const { return arenaBytes_; }
     const DashboardConfig &config() const { return activeConfig_ ? *activeConfig_ : ownedConfig_; }
 
     int pageCount() const { return static_cast<int>(config().pages.size()); }
@@ -71,7 +74,11 @@ public:
 
 private:
     void rebuildPage();
-    void buildKeyTable();
+    // Builds `page` into the arena; with `collect`, adds the keys its cards read to it.
+    void buildPage(int page, KeyTable *collect);
+    // Collects the config's keys (collectKeys) and sizes the arena for its biggest page.
+    void prepareConfig(bool collectKeys);
+    Span<CardState *> cards() const { return Span<CardState *>(cards_, cardCount_); }
 
     DashboardConfig ownedConfig_;
     const DashboardConfig *activeConfig_ = &ownedConfig_;
@@ -79,7 +86,12 @@ private:
     std::tm frameTm_{};
     Framebuffer fb_;
     std::shared_ptr<KeyTable> keys_;
-    std::vector<std::unique_ptr<CardState>> cards_;
+    // The current page's cards and everything they hold, rebuilt on a page switch. Sized when the
+    // config is set, so building a page allocates nothing.
+    Arena arena_;
+    size_t arenaBytes_ = 0;
+    CardState **cards_ = nullptr;
+    size_t cardCount_ = 0;
     bool released_ = false;
     IPipeWireProvider *pipeWire_ = nullptr;
 };

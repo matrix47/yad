@@ -511,27 +511,33 @@ int Framebuffer::measureText(const BitmapFont &font, std::string_view utf8) cons
     return w;
 }
 
-std::string Framebuffer::elideText(const BitmapFont &font, std::string_view utf8, int maxWidth) const {
-    if (maxWidth <= 0) return {};
-    if (measureText(font, utf8) <= maxWidth) return std::string(utf8);
+size_t Framebuffer::elidedLength(const BitmapFont &font, std::string_view utf8, int maxWidth, bool &ellipsis) const {
+    ellipsis = false;
+    if (maxWidth <= 0) return 0;
+    if (measureText(font, utf8) <= maxWidth) return utf8.size();
 
-    const std::string ellipsis = "...";
-    const int ellW = measureText(font, ellipsis);
-    if (ellW >= maxWidth) return {};
+    const int ellW = measureText(font, "...");
+    if (ellW >= maxWidth) return 0;
 
-    std::string out;
     int curW = 0;
-    size_t idx = 0;
+    size_t idx = 0, kept = 0;
     while (idx < utf8.size()) {
-        const size_t prevIdx = idx;
         const uint32_t cp = nextUtf8Codepoint(utf8, idx);
         const FontGlyph *g = findGlyph(font, cp);
         const int adv = g ? g->advance : 0;
         if (curW + adv + ellW > maxWidth) break;
-        out.append(utf8.substr(prevIdx, idx - prevIdx));
+        kept = idx;
         curW += adv;
     }
-    return out + ellipsis;
+    ellipsis = true;
+    return kept;
+}
+
+std::string Framebuffer::elideText(const BitmapFont &font, std::string_view utf8, int maxWidth) const {
+    bool ellipsis = false;
+    std::string out(utf8.substr(0, elidedLength(font, utf8, maxWidth, ellipsis)));
+    if (ellipsis) out += "...";
+    return out;
 }
 
 void Framebuffer::drawText(const Rect &r,

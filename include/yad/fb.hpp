@@ -78,6 +78,8 @@ public:
                   int xOffset = 0);
     // utf8 cut to fit maxWidth, "..." appended when it had to be cut.
     std::string elideText(const BitmapFont &font, std::string_view utf8, int maxWidth) const;
+    // elideText without the copy: how many bytes of utf8 it keeps, and whether "..." follows.
+    size_t elidedLength(const BitmapFont &font, std::string_view utf8, int maxWidth, bool &ellipsis) const;
 
 private:
     void blendUnchecked(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a);

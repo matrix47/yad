@@ -268,11 +268,11 @@ private:
 class PipeWireCounted : public yad::IPipeWireProvider {
 public:
     explicit PipeWireCounted(std::unique_ptr<yad::IPipeWireProvider> inner) : inner_(std::move(inner)) {}
-    yad::PipeWireErrorCounts queryErrors(const std::string &outMatch, const std::string &inMatch) override {
+    yad::PipeWireErrorCounts queryErrors(std::string_view outMatch, std::string_view inMatch) override {
         Scope s(Phase::PipeWire);
         return inner_->queryErrors(outMatch, inMatch);
     }
-    void resetErrors(const std::string &outMatch, const std::string &inMatch) override {
+    void resetErrors(std::string_view outMatch, std::string_view inMatch) override {
         Scope s(Phase::PipeWire);
         inner_->resetErrors(outMatch, inMatch);
     }

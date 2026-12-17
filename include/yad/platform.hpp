@@ -48,10 +48,8 @@ struct PipeWireErrorCounts {
 class IPipeWireProvider {
 public:
     virtual ~IPipeWireProvider() = default;
-    virtual PipeWireErrorCounts queryErrors(const std::string &outMatch,
-                                            const std::string &inMatch) = 0;
-    virtual void resetErrors(const std::string &outMatch,
-                             const std::string &inMatch) = 0;
+    virtual PipeWireErrorCounts queryErrors(std::string_view outMatch, std::string_view inMatch) = 0;
+    virtual void resetErrors(std::string_view outMatch, std::string_view inMatch) = 0;
 };
 
 class IPlatform {

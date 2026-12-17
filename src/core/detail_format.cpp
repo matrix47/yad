@@ -11,7 +11,7 @@ enum class Kind { None, PctTemp, Load, Mem, Swap, Disk, GpuMem, Power, Uptime, D
 
 struct Spec {
     Kind kind = Kind::None;
-    std::string base;   // key up to and including the family, e.g. "matrix.mem.", "gpu.0."
+    std::string_view base;  // key up to and including the family, e.g. "matrix.mem.", "gpu.0."
     const char *value;  // PctTemp: "total" (cpu) or "util" (gpu)
 };
 
@@ -37,7 +37,7 @@ bool familyIs(std::string_view base, std::string_view family) {
 Spec classify(std::string_view key) {
     Spec s;
     s.value = "";
-    auto cut = [&](std::string_view suffix) { s.base.assign(key.substr(0, key.size() - suffix.size())); };
+    auto cut = [&](std::string_view suffix) { s.base = key.substr(0, key.size() - suffix.size()); };
     if (endsWith(key, "sys.uptime") && (key.size() == 10 || key[key.size() - 11] == '.')) {
         cut("uptime");
         s.kind = Kind::Uptime;
@@ -75,9 +75,6 @@ Spec classify(std::string_view key) {
     return s;
 }
 
-// "<pfx>load." -> "<pfx>cpu.freq_hz"
-std::string loadFreqKey(const std::string &base) { return base.substr(0, base.size() - 5) + "cpu.freq_hz"; }
-
 int roundInt(double v) { return static_cast<int>(std::llround(v)); }
 
 }  // namespace
@@ -88,7 +85,10 @@ bool prepareDetail(std::string_view key, DetailLine &out) {
     if (s.kind == Kind::None) return false;
     out.kind = static_cast<int>(s.kind);
     int n = 0;
-    auto add = [&](const char *name) { out.keys[n++] = s.base + name; };
+    auto add = [&](const char *name) {
+        out.head[n] = s.base;
+        out.tail[n++] = name;
+    };
     switch (s.kind) {
         case Kind::PctTemp:
             add(s.value);
@@ -97,7 +97,8 @@ bool prepareDetail(std::string_view key, DetailLine &out) {
             break;
         case Kind::Load:
             add("1m");
-            out.keys[n++] = loadFreqKey(s.base);
+            out.head[n] = s.base.substr(0, s.base.size() - 5);  // "<pfx>load." -> "<pfx>cpu.freq_hz"
+            out.tail[n++] = "cpu.freq_hz";
             break;
         case Kind::Mem:
         case Kind::Swap:
@@ -122,6 +123,7 @@ bool prepareDetail(std::string_view key, DetailLine &out) {
             break;
         case Kind::None: break;
     }
+    out.count = n;
     return true;
 }
 
@@ -129,9 +131,7 @@ bool detailInputs(std::string_view key, std::vector<std::string> *inputs) {
     DetailLine line;
     if (!prepareDetail(key, line)) return false;
     if (inputs) {
-        for (const auto &k : line.keys) {
-            if (!k.empty()) inputs->push_back(k);
-        }
+        for (int i = 0; i < line.count; ++i) inputs->push_back(line.key(i));
     }
     return true;
 }
@@ -246,8 +246,8 @@ bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t 
     if (n > 0) buf[0] = '\0';
     DetailLine line;
     if (!prepareDetail(key, line)) return false;
-    const SnapshotValue *values[3];
-    for (int i = 0; i < 3; ++i) values[i] = line.keys[i].empty() ? nullptr : snap.find(line.keys[i]);
+    const SnapshotValue *values[3] = {nullptr, nullptr, nullptr};
+    for (int i = 0; i < line.count; ++i) values[i] = snap.find(line.key(i));
     return formatDetailValues(line.kind, values, buf, n);
 }
 

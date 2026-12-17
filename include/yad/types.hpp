@@ -28,13 +28,16 @@ struct Color {
         return {r_, g_, b_, a_, true};
     }
 
-    static Color fromHex(const std::string &hex, const Color &fallback = Color::invalid()) {
+    static Color fromHex(std::string_view hex, const Color &fallback = Color::invalid()) {
         if (hex.empty()) return fallback;
         size_t start = (hex[0] == '#') ? 1 : 0;
         const size_t len = hex.size() - start;
         if (len != 6 && len != 8) return fallback;
+        char digits[9];
+        hex.copy(digits, len, start);
+        digits[len] = '\0';
         char *end = nullptr;
-        const uint32_t v = static_cast<uint32_t>(std::strtoul(hex.c_str() + start, &end, 16));
+        const uint32_t v = static_cast<uint32_t>(std::strtoul(digits, &end, 16));
         if (!end || *end != '\0') return fallback;
         if (len == 6) {
             return {
