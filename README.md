@@ -67,6 +67,11 @@ Both the local provider and node_exporter (`diskstats` + `filesystem` collectors
 of the disk's mounted partitions as `used_pct`, `used_gb` and `total_gb` (the `detail` line shows
 them as `152/450G`), for `btop_bar` cards with `"show_graph": false`.
 
+A sum (`"disk": "/+/mnt/data"`, or a `btop_bar` `"source": "disk./+/mnt/data.used_pct"`) is computed
+by the provider and published under `disk./+/mnt/data.` with the same keys. It counts each filesystem
+once for space and each physical disk once for throughput, so two names for one thing (`/` and `/home`
+as btrfs subvolumes, a bind mount, a disk by kernel name and by serial) are not added twice.
+
 ## Usage bars
 
 The bar under a `btop_bar` card (`"show_bar": true`) shows the current value. `bar_style` picks how:

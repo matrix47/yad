@@ -13,6 +13,23 @@ namespace yad {
 // Disk usage keys shared by the local and node_exporter providers:
 // <pfx>used_pct, used_gb and total_gb (the "<pfx>detail" line shows them: "152/447G", "1.6/14.5T").
 void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, double totalBytes);
+
+// A disk spec with two or more items ("/+/mnt/data", "sda, sdb") as a DiskSum; false for one item.
+bool parseDiskSum(std::string_view spec, DiskSum &out);
+
+// Adds up one DiskSum: a filesystem or disk already added is skipped.
+class DiskSumTotals {
+public:
+    void addFs(const std::string &fsId, double usedBytes, double totalBytes);
+    void addDisk(const std::string &disk, double rdBps, double wrBps, double maxBps);
+    // <pfx>{used_pct,used_gb,total_gb} once a filesystem was added, <pfx>{rd_bps,wr_bps,max_bps}
+    // once a disk was; max_bps is the largest of the disks' hints.
+    void write(Snapshot &out, const std::string &pfx) const;
+
+private:
+    std::vector<std::string> fs_, disks_;
+    double used_ = 0.0, total_ = 0.0, rd_ = 0.0, wr_ = 0.0, max_ = 0.0;
+};
 // Whole-disk kernel name for a partition name: sdb1 -> sdb, nvme0n1p3 -> nvme0n1, mmcblk0p1 -> mmcblk0.
 std::string diskOfPartition(std::string_view dev);
 // Default top of the disk_activity graph scale (bytes/s): HDD 300 MB/s, SATA SSD 600 MB/s, NVMe 4 GB/s.
@@ -27,6 +44,8 @@ public:
     void setFallbackCpuFreqHz(double hz) { fallbackCpuFreqHz_ = hz; }
     // Load that is always there on an idle host (e.g. kernel threads asleep in D state), subtracted from load.
     void setLoadBaseline(double load) { loadBaseline_ = load; }
+    // Disk sums the cards show for this host (see DiskSum): kept across polls.
+    void setDiskSums(std::vector<DiskSum> sums) { diskSums_ = std::move(sums); }
 
     void beginPoll();
     void feed(const char *data, size_t len);
@@ -74,7 +93,10 @@ private:
     struct FsSample {
         double sizeBytes = -1.0;
         double freeBytes = -1.0;
+        std::string dev;  // curMount_: the filesystem's device (sdb1, md127, dm-1)
     };
+    std::string rootDev_;  // the device mounted on "/"
+    std::vector<DiskSum> diskSums_;
     std::unordered_map<std::string, FsSample> curFs_;          // partition (sdb1) -> sizes
     std::unordered_map<std::string, std::string> diskSerial_;  // disk (sdb) -> udev ID_SERIAL_SHORT
     std::unordered_map<std::string, bool> diskRotational_;      // disk (sdb) -> node_disk_info rotational

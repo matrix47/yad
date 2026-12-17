@@ -158,6 +158,14 @@ struct SnapshotValue {
     bool operator!=(const SnapshotValue &o) const { return !(*this == o); }
 };
 
+// Several disks or mountpoints a card shows as one, e.g. "disk": "/+/mnt/data". The provider
+// publishes disk.<name>.{used_pct,used_gb,total_gb,rd_bps,wr_bps,max_bps}, counting each
+// filesystem (space) and each physical disk (throughput) once, however many items name it.
+struct DiskSum {
+    std::string name;                // the items joined by '+': "/+/mnt/data"
+    std::vector<std::string> items;  // "/", "/mnt/data"
+};
+
 // Keys a consumer reads: exact keys plus key prefixes. Lets a producer skip the (many) metrics
 // no card displays, which keeps the store small on boards without PSRAM.
 struct KeyFilter {

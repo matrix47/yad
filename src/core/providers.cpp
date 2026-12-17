@@ -26,6 +26,49 @@ void writeDiskUsage(Snapshot &out, const std::string &pfx, double usedBytes, dou
     out.set(pfx + "total_gb", totalGb);
 }
 
+bool parseDiskSum(std::string_view spec, DiskSum &out) {
+    out = DiskSum{};
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        const size_t sep = spec.find_first_of("+,", pos);
+        std::string_view item = spec.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos);
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.remove_prefix(1);
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.remove_suffix(1);
+        if (!item.empty()) {
+            if (!out.name.empty()) out.name += '+';
+            out.name.append(item.data(), item.size());
+            out.items.emplace_back(item);
+        }
+        if (sep == std::string_view::npos) break;
+        pos = sep + 1;
+    }
+    return out.items.size() >= 2;
+}
+
+void DiskSumTotals::addFs(const std::string &fsId, double usedBytes, double totalBytes) {
+    if (totalBytes <= 0.0 || std::find(fs_.begin(), fs_.end(), fsId) != fs_.end()) return;
+    fs_.push_back(fsId);
+    used_ += std::max(0.0, usedBytes);
+    total_ += totalBytes;
+}
+
+void DiskSumTotals::addDisk(const std::string &disk, double rdBps, double wrBps, double maxBps) {
+    if (std::find(disks_.begin(), disks_.end(), disk) != disks_.end()) return;
+    disks_.push_back(disk);
+    rd_ += rdBps;
+    wr_ += wrBps;
+    max_ = std::max(max_, maxBps);
+}
+
+void DiskSumTotals::write(Snapshot &out, const std::string &pfx) const {
+    if (!fs_.empty()) writeDiskUsage(out, pfx, used_, total_);
+    if (!disks_.empty()) {
+        out.set(pfx + "rd_bps", rd_);
+        out.set(pfx + "wr_bps", wr_);
+        out.set(pfx + "max_bps", max_);
+    }
+}
+
 std::string diskOfPartition(std::string_view dev) {
     // LVM / device-mapper volumes (vg1/volume_1, mapper/root) are whole volumes, not partitions.
     if (dev.find('/') != std::string_view::npos) return std::string(dev);
@@ -138,6 +181,7 @@ void NodeExporterParser::beginPoll() {
     sawFsRootSize_ = false;
     sawFsRootAvail_ = false;
     curFs_.clear();
+    rootDev_.clear();
     diskSerial_.clear();
     diskRotational_.clear();
     curMount_.clear();
@@ -290,10 +334,12 @@ void NodeExporterParser::processLine(std::string_view line) {
             auto &m = curMount_[std::string(mp)];
             if (name == "node_filesystem_size_bytes") m.sizeBytes = val;
             else m.freeBytes = val;
+            if (m.dev.empty() && dev.substr(0, 5) == "/dev/") m.dev.assign(dev.substr(5));
         }
         if (mp == "/") {
             extractLabel(labels, "fstype", fstype);
             if (fstype != "rootfs" && fstype != "tmpfs") {
+                if (rootDev_.empty() && dev.substr(0, 5) == "/dev/") rootDev_.assign(dev.substr(5));
                 if (name == "node_filesystem_size_bytes" && val > 0.0) {
                     fsRootSizeBytes_ = val;
                     sawFsRootSize_ = true;
@@ -536,6 +582,8 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
     }
 
     // Per-disk throughput: disk.<kernel name|serial>.{rd_bps,wr_bps,max_bps}
+    struct IoRates { double rd = 0.0, wr = 0.0, max = 0.0; };
+    std::unordered_map<std::string, IoRates> ioRates;  // only for disk sums
     for (const auto &[disk, io] : curDiskIo_) {
         double rd = 0.0, wr = 0.0;
         auto prev = prevDiskIo_.find(disk);
@@ -555,6 +603,41 @@ void NodeExporterParser::writeMetrics(const std::string &pfx, double cpuPct, dou
             out.set(dp + "wr_bps", wr);
             out.set(dp + "max_bps", maxBps);
         }
+        if (!diskSums_.empty()) ioRates[disk] = {rd, wr, maxBps};
+    }
+
+    // Disk sums ("/+/volume1"): each filesystem and each disk once, however many items name it.
+    for (const DiskSum &sum : diskSums_) {
+        DiskSumTotals t;
+        auto addDiskIo = [&](const std::string &disk) {
+            auto it = ioRates.find(disk);
+            if (it != ioRates.end()) t.addDisk(disk, it->second.rd, it->second.wr, it->second.max);
+        };
+        for (const std::string &item : sum.items) {
+            if (item == "/" && !rootDev_.empty()) {
+                if (sawFsRootSize_ && sawFsRootAvail_) t.addFs(rootDev_, fsRootSizeBytes_ - fsRootAvailBytes_, fsRootSizeBytes_);
+                addDiskIo(diskOfPartition(rootDev_));
+            } else if (!item.empty() && item[0] == '/') {
+                auto m = curMount_.find(item);
+                if (m == curMount_.end() || m->second.dev.empty()) continue;
+                if (m->second.sizeBytes > 0.0 && m->second.freeBytes >= 0.0) {
+                    t.addFs(m->second.dev, m->second.sizeBytes - m->second.freeBytes, m->second.sizeBytes);
+                }
+                addDiskIo(diskOfPartition(m->second.dev));
+            } else {
+                std::string disk = item;  // kernel name, or a serial
+                for (const auto &[d, serial] : diskSerial_) {
+                    if (serial == item) disk = d;
+                }
+                for (const auto &[part, fs] : curFs_) {
+                    if (fs.sizeBytes > 0.0 && fs.freeBytes >= 0.0 && diskOfPartition(part) == disk) {
+                        t.addFs(part, fs.sizeBytes - fs.freeBytes, fs.sizeBytes);
+                    }
+                }
+                addDiskIo(disk);
+            }
+        }
+        t.write(out, pfx + "disk." + sum.name + ".");
     }
 
     if (sawVoltAlarm_) {

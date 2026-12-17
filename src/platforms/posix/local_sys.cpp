@@ -94,7 +94,10 @@ public:
         sampleNetwork(out, dtSec);
         sampleDisks(out);
         sampleDiskIo(out, dtSec);
+        writeDiskSums(out);
     }
+
+    void setDiskSums(const std::vector<DiskSum> &sums) override { diskSums_ = sums; }
 
 private:
     void initNvml() {
@@ -319,10 +322,6 @@ private:
             DiskMeta m;
             m.serial = udevSerialOf(dev);
             m.rotational = readFirstLine("/sys/block/" + dev + "/queue/rotational") == "1";
-            unsigned major = 0, minor = 0;
-            if (std::sscanf(readFirstLine("/sys/block/" + dev + "/dev").c_str(), "%u:%u", &major, &minor) == 2) {
-                m.devId = double((major << 20) | minor);
-            }
             diskMeta_[dev] = std::move(m);
         }
         ::closedir(dir);
@@ -332,8 +331,8 @@ private:
     // aliases so configs can reference "/" or "/mnt/data" directly without hardcoding drive serials.
     // /sys/block/<dev>/stat fields 3 and 7 are sectors read/written, always in 512-byte units.
     void sampleDiskIo(Snapshot &out, double dtSec) {
-        struct IoRates { double rdBps = 0.0; double wrBps = 0.0; double maxBps = 0.0; };
-        std::unordered_map<std::string, IoRates> byDisk;
+        auto &byDisk = ioRates_;
+        byDisk.clear();
         for (const auto &[dev, meta] : diskMeta_) {
             std::istringstream iss(readFirstLine("/sys/block/" + dev + "/stat"));
             uint64_t f[7] = {};
@@ -355,7 +354,6 @@ private:
                 out.set(pfx + "rd_bps", rdBps);
                 out.set(pfx + "wr_bps", wrBps);
                 out.set(pfx + "max_bps", maxBps);
-                out.set(pfx + "dev_id", meta.devId);
             }
         }
         for (const auto &[mp, dev] : mountDisk_) {
@@ -365,7 +363,6 @@ private:
             out.set(pfx + "rd_bps", it->second.rdBps);
             out.set(pfx + "wr_bps", it->second.wrBps);
             out.set(pfx + "max_bps", it->second.maxBps);
-            out.set(pfx + "dev_id", devIdOf(dev));
         }
     }
 
@@ -377,14 +374,14 @@ private:
         const auto now = std::chrono::steady_clock::now();
         if (hasDiskSample_ && now - lastDiskTime_ < std::chrono::seconds(5)) {
             for (const auto &kv : diskCache_) writeDiskUsage(out, kv.first, kv.second.used, kv.second.total);
-            for (const auto &[pfx, dev] : diskDevTag_) out.set(pfx + "dev_id", devIdOf(dev));
             return;
         }
         lastDiskTime_ = now;
         hasDiskSample_ = true;
         diskCache_.clear();
         mountDisk_.clear();
-        diskDevTag_.clear();
+        mountFs_.clear();
+        fsUsage_.clear();
         refreshDiskMeta();
 
         std::ifstream ifs("/proc/self/mounts");
@@ -419,9 +416,10 @@ private:
                 const std::string mpPfx = "disk." + mp + ".";
                 diskCache_[mpPfx] = {used, total};
                 mountDisk_[mp] = disk;
-                diskDevTag_[mpPfx] = disk;
+                mountFs_[mp] = dev;
             }
             if (!seenFs.insert(dev).second) continue;
+            fsUsage_[dev] = {used, total, disk};
             auto meta = diskMeta_.find(disk);
             const std::string serial = (meta != diskMeta_.end()) ? meta->second.serial : std::string();
             for (const std::string &name : {disk, serial}) {
@@ -430,18 +428,42 @@ private:
                 auto &d = diskCache_[dPfx];
                 d.used += used;
                 d.total += total;
-                diskDevTag_[dPfx] = disk;
             }
         }
         for (const auto &kv : diskCache_) writeDiskUsage(out, kv.first, kv.second.used, kv.second.total);
-        for (const auto &[pfx, dev] : diskDevTag_) out.set(pfx + "dev_id", devIdOf(dev));
     }
 
-    // The disk's major:minor as one number; cards use it to count a disk once when a config
-    // names it under several aliases (kernel name, serial, mountpoint).
-    double devIdOf(const std::string &disk) const {
-        auto it = diskMeta_.find(disk);
-        return it != diskMeta_.end() ? it->second.devId : -1.0;
+    // Disk sums the cards show ("/+/mnt/data"): a filesystem mounted twice (btrfs subvolumes,
+    // bind mounts) counts once for space, a disk named twice (kernel name, serial, mountpoint)
+    // once for throughput.
+    void writeDiskSums(Snapshot &out) const {
+        for (const DiskSum &sum : diskSums_) {
+            DiskSumTotals t;
+            auto addDisk = [&](const std::string &disk) {
+                auto io = ioRates_.find(disk);
+                if (io != ioRates_.end()) t.addDisk(disk, io->second.rdBps, io->second.wrBps, io->second.maxBps);
+            };
+            for (const std::string &item : sum.items) {
+                if (!item.empty() && item[0] == '/') {
+                    auto m = mountFs_.find(item);
+                    if (m == mountFs_.end()) continue;
+                    auto fs = fsUsage_.find(m->second);
+                    if (fs == fsUsage_.end()) continue;
+                    t.addFs(m->second, fs->second.used, fs->second.total);
+                    addDisk(fs->second.disk);
+                } else {
+                    std::string disk = item;  // kernel name, or a udev serial
+                    for (const auto &[d, meta] : diskMeta_) {
+                        if (meta.serial == item) disk = d;
+                    }
+                    for (const auto &[dev, fs] : fsUsage_) {
+                        if (fs.disk == disk) t.addFs(dev, fs.used, fs.total);
+                    }
+                    addDisk(disk);
+                }
+            }
+            t.write(out, "disk." + sum.name + ".");
+        }
     }
 
     static bool isVirtualNetDevice(const std::string &d) {
@@ -523,12 +545,17 @@ private:
     std::unordered_map<std::string, NetPrev> prevNet_;
     std::chrono::steady_clock::time_point lastNetTime_;
     struct DiskUsage { double used = 0.0; double total = 0.0; };
-    struct DiskMeta { std::string serial; bool rotational = false; double devId = -1.0; };
+    struct DiskMeta { std::string serial; bool rotational = false; };
+    struct IoRates { double rdBps = 0.0; double wrBps = 0.0; double maxBps = 0.0; };
+    struct FsUsage { double used = 0.0; double total = 0.0; std::string disk; };
     std::unordered_map<std::string, DiskMeta> diskMeta_;
     std::unordered_map<std::string, NetPrev> prevDiskIo_;  // rx = read bytes, tx = written bytes
     std::unordered_map<std::string, DiskUsage> diskCache_;
     std::unordered_map<std::string, std::string> mountDisk_;
-    std::unordered_map<std::string, std::string> diskDevTag_;
+    std::unordered_map<std::string, std::string> mountFs_;   // mountpoint -> filesystem device (sdc2)
+    std::unordered_map<std::string, FsUsage> fsUsage_;       // filesystem device -> usage, disk
+    std::unordered_map<std::string, IoRates> ioRates_;       // disk -> this sample's throughput
+    std::vector<DiskSum> diskSums_;
     std::chrono::steady_clock::time_point lastDiskTime_;
     bool hasDiskSample_ = false;
 

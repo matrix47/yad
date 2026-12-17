@@ -127,6 +127,7 @@ private:
         NodeExporterParser parser;
         Snapshot staged;
         KeyFilter interest;  // keys this exporter's cards read; staged only keeps these
+        std::vector<DiskSum> diskSums;  // disk sums its cards show; the parser computes them
         std::unique_ptr<ITcpTlsStream> stream;
         std::unique_ptr<ITcpTlsStream> keepAliveStream;
         std::string keepAliveUrl;

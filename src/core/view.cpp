@@ -3,6 +3,7 @@
 #include "yad/detail_format.hpp"
 #include "yad/ha_values.hpp"
 #include "yad/platform.hpp"
+#include "yad/providers.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -642,32 +643,20 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 const std::string unit = p.getString("unit", "%");
                 const double maxVal = std::max(0.001, p.getDouble("max_value", 100.0));
 
-                // Multi-disk space sum: "disk.<a+b>.used_pct" sums used_gb and total_gb across items.
+                // A disk sum ("disk.<a+b>.used_pct"): the provider publishes it under
+                // disk.<a+b>., each filesystem counted once; the detail line shows used/total.
                 double raw = 0.0;
                 std::string synthDetail;
                 std::string presenceKey = source;
-                if (rawSource.rfind("disk.", 0) == 0 && rawSource.find_first_of("+,") != std::string::npos) {
-                    const size_t lastDot = rawSource.find_last_of('.');
-                    if (lastDot != std::string::npos && lastDot > 5) {
-                        const auto items = splitSpecItems(rawSource.substr(5, lastDot - 5));
-                        double sumUsedGb = 0.0, sumTotalGb = 0.0;
-                        std::vector<double> seenDevs;
-                        for (const auto &it : items) {
-                            const std::string dp = resolveMetricKey(p, "disk." + it + ".");
-                            if (presenceKey == source) presenceKey = dp + "used_pct";
-                            const double dev = snapshot.getDouble(dp + "dev_id", -1.0);
-                            if (dev >= 0.0) {
-                                if (std::find(seenDevs.begin(), seenDevs.end(), dev) != seenDevs.end()) continue;
-                                seenDevs.push_back(dev);
-                            }
-                            sumUsedGb += snapshot.getDouble(dp + "used_gb", 0.0);
-                            sumTotalGb += snapshot.getDouble(dp + "total_gb", 0.0);
-                        }
-                        if (sumTotalGb > 0.0) {
-                            raw = (100.0 * sumUsedGb) / sumTotalGb;
-                            synthDetail = formatCapacityGiB(sumUsedGb, sumTotalGb);
-                        }
-                    }
+                DiskSum diskSum;
+                const size_t lastDot = rawSource.find_last_of('.');
+                if (rawSource.rfind("disk.", 0) == 0 && lastDot != std::string::npos && lastDot > 5 &&
+                    parseDiskSum(rawSource.substr(5, lastDot - 5), diskSum)) {
+                    const std::string dp = resolveMetricKey(p, "disk." + diskSum.name + ".");
+                    presenceKey = dp + "used_pct";
+                    raw = snapshot.getDouble(presenceKey, 0.0);
+                    const double totalGb = snapshot.getDouble(dp + "total_gb", 0.0);
+                    if (totalGb > 0.0) synthDetail = formatCapacityGiB(snapshot.getDouble(dp + "used_gb", 0.0), totalGb);
                 } else {
                     raw = snapshot.getDouble(source, 0.0);
                 }
@@ -712,15 +701,16 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 if (r.w < 40 || r.h < 22) break;
                 // disk_activity reuses this card: read plays rx, write plays tx.
                 // Both "iface" and "disk" accept "+" or "," separated lists (e.g. "wlan0+enp0s31f6", "/+/mnt/data").
+                // A disk list is one key: the provider sums it ("disk./+/mnt/data."), each disk once.
                 const std::string rawSpec = st.diskMode ? p.getString("disk", "auto") : p.getString("iface", "eth0");
                 auto items = splitSpecItems(rawSpec);
                 if (items.empty()) items.push_back(st.diskMode ? "auto" : "eth0");
+                if (DiskSum sum; st.diskMode && parseDiskSum(rawSpec, sum)) items.assign(1, sum.name);
 
                 double rxBps = 0.0, txBps = 0.0, autoMaxBps = 0.0;
                 double sumUsedGb = 0.0, sumTotalGb = 0.0;
                 bool anyUp = false;
                 std::string firstRxKey;
-                std::vector<double> seenDevs;
 
                 for (const auto &item : items) {
                     const std::string prefix = resolveMetricKey(p, (st.diskMode ? "disk." : "net.") + item + ".");
@@ -728,11 +718,6 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     const std::string txKey = prefix + (st.diskMode ? "wr_bps" : "tx_bps");
                     if (firstRxKey.empty()) firstRxKey = rxKey;
                     if (st.diskMode) {
-                        const double dev = snapshot.getDouble(prefix + "dev_id", -1.0);
-                        if (dev >= 0.0) {
-                            if (std::find(seenDevs.begin(), seenDevs.end(), dev) != seenDevs.end()) continue;
-                            seenDevs.push_back(dev);
-                        }
                         sumUsedGb += snapshot.getDouble(prefix + "used_gb", 0.0);
                         sumTotalGb += snapshot.getDouble(prefix + "total_gb", 0.0);
                         autoMaxBps = std::max(autoMaxBps, snapshot.getDouble(prefix + "max_bps", 0.0));

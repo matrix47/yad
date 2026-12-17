@@ -1,5 +1,6 @@
 #include "yad/engine.hpp"
 #include "yad/detail_format.hpp"
+#include "yad/providers.hpp"
 
 #if __has_include(<cjson/cJSON.h>)
 #include <cjson/cJSON.h>
@@ -360,6 +361,41 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
 
 // Keys (and key prefixes) the cards targeting this exporter read. Returns false when some card's
 // needs are unknown, in which case nothing is filtered.
+// The disk spec of a card that sums disks ("disk": "/+/mnt/data", "source": "disk.a+b.used_pct"),
+// with the host prefix `pfx` removed; empty for any other card.
+static std::string diskSumSpec(const ColumnConfig &col, const std::string &pfx) {
+    const std::string ct = trimLower(col.cardType);
+    const ParamMap &p = col.cardParams;
+    std::string spec;
+    if (ct == "disk_activity") {
+        spec = p.getString("disk", "auto");
+    } else if (ct == "btop_bar") {
+        std::string src = p.getString("source");
+        if (!pfx.empty() && src.compare(0, pfx.size(), pfx) == 0) src.erase(0, pfx.size());
+        const size_t lastDot = src.find_last_of('.');
+        if (src.compare(0, 5, "disk.") == 0 && lastDot != std::string::npos && lastDot > 5) spec = src.substr(5, lastDot - 5);
+    }
+    return spec.find_first_of("+,") != std::string::npos ? spec : std::string();
+}
+
+// Every distinct disk sum among the columns `forProvider` accepts.
+template <typename Pred>
+static std::vector<DiskSum> collectDiskSums(const DashboardConfig &cfg, const std::string &pfx, Pred forProvider) {
+    std::vector<DiskSum> sums;
+    for (const auto &page : cfg.pages) {
+        for (const auto &row : page.rows) {
+            for (const auto &col : row.columns) {
+                if (!forProvider(col)) continue;
+                DiskSum sum;
+                if (!parseDiskSum(diskSumSpec(col, pfx), sum)) continue;
+                const bool known = std::any_of(sums.begin(), sums.end(), [&](const DiskSum &s) { return s.name == sum.name; });
+                if (!known) sums.push_back(std::move(sum));
+            }
+        }
+    }
+    return sums;
+}
+
 static bool buildExporterInterest(const DashboardConfig &cfg, const std::string &exporterName,
                                   bool isDefaultFallback, bool hasLocalSys, const std::string &pfx,
                                   KeyFilter &out) {
@@ -390,7 +426,11 @@ static bool buildExporterInterest(const DashboardConfig &cfg, const std::string 
                                                                               : p.getString("source_host"));
                 cp = (host.empty() || host == "local") ? std::string() : pfx;
                 if (cp.empty()) addExact("_seq");
-                if (ct == "btop_bar" || ct == "ha_binary" || ct == "sensor_dot") {
+                DiskSum sum;
+                if (parseDiskSum(diskSumSpec(col, cp), sum)) {
+                    // A disk sum: the card reads only the sum's keys, which the parser computes.
+                    addPrefix("disk." + sum.name + ".");
+                } else if (ct == "btop_bar" || ct == "ha_binary" || ct == "sensor_dot") {
                     addExact(stripHost(p.getString("source")));
                     // A detail line ("mem.detail") is formatted by the card from numeric keys.
                     const std::string d = stripHost(p.getString("detail_source"));
@@ -440,6 +480,15 @@ void YadEngine::setupExporters() {
     }
     exporters_.clear();
 
+    if (localSys_) {
+        localSys_->setDiskSums(collectDiskSums(config_, std::string(), [](const ColumnConfig &col) {
+            const ParamMap &p = col.cardParams;
+            const std::string host = trimLower(p.contains("node_exporter") ? p.getString("node_exporter")
+                                                                          : p.getString("source_host"));
+            return host.empty() || host == "local";
+        }));
+    }
+
     for (size_t i = 0; i < config_.nodeExporters.size(); ++i) {
         const auto &t = config_.nodeExporters[i];
         if (t.urls.empty()) continue;
@@ -467,6 +516,10 @@ void YadEngine::setupExporters() {
         }
         job->parser.setFallbackCpuFreqHz(t.cpuFreqGhz * 1e9);
         job->parser.setLoadBaseline(t.loadBaseline);
+        job->diskSums = collectDiskSums(config_, pfx, [&](const ColumnConfig &col) {
+            return columnTargetsExporter(col, t.name, isDefaultFallback, localSys_ != nullptr);
+        });
+        job->parser.setDiskSums(job->diskSums);
         exporters_.push_back(std::move(job));
     }
     updateExporterUsageForCurrentPage(platform_.nowMs());
@@ -511,6 +564,7 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
                 ex.parser.setPrefix(pfx);
                 ex.parser.setFallbackCpuFreqHz(ex.target.cpuFreqGhz * 1e9);
                 ex.parser.setLoadBaseline(ex.target.loadBaseline);
+                ex.parser.setDiskSums(ex.diskSums);
                 ex.hasWarmedDelta = false;
                 ex.staged = Snapshot();
                 if (!ex.interest.exact.empty() || !ex.interest.prefixes.empty()) ex.staged.setFilter(&ex.interest);

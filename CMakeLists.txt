@@ -255,4 +255,8 @@ if(YAD_BUILD_TESTS)
     add_executable(ha_values_test tests/ha_values_test.cpp)
     target_link_libraries(ha_values_test PRIVATE yad)
     add_test(NAME ha_values COMMAND ha_values_test)
+
+    add_executable(disk_sum_test tests/disk_sum_test.cpp)
+    target_link_libraries(disk_sum_test PRIVATE yad)
+    add_test(NAME disk_sum COMMAND disk_sum_test)
 endif()

@@ -31,6 +31,8 @@ class ILocalSysProvider {
 public:
     virtual ~ILocalSysProvider() = default;
     virtual void sample(Snapshot &outSnapshot) = 0;
+    // Disk sums the cards show (see DiskSum).
+    virtual void setDiskSums(const std::vector<DiskSum> & /*sums*/) {}
 };
 
 struct PipeWireErrorCounts {
