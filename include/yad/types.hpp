@@ -190,7 +190,7 @@ public:
     // A subset (the keys starting with prefix) remembers its parent and each key's id there.
     const KeyTable *parent() const { return parent_.get(); }
     KeyId parentId(KeyId id) const { return parentIds_[id]; }
-    friend std::shared_ptr<KeyTable> keySubset(const std::shared_ptr<const KeyTable> &table, std::string_view prefix);
+    friend std::shared_ptr<const KeyTable> keySubset(const std::shared_ptr<const KeyTable> &table, std::string_view prefix);
 
 private:
     void rehash(size_t slotCount);
@@ -201,7 +201,7 @@ private:
     std::vector<KeyId> parentIds_;
 };
 
-std::shared_ptr<KeyTable> keySubset(const std::shared_ptr<const KeyTable> &table, std::string_view prefix);
+std::shared_ptr<const KeyTable> keySubset(const std::shared_ptr<const KeyTable> &table, std::string_view prefix);
 
 // Values by key. With a key table (useKeys) it holds just those keys, ignores any other key it is
 // given, and never allocates after; without one it grows a table of its own as keys are set

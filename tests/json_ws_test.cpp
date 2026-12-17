@@ -19,10 +19,13 @@ static void check(bool ok, const char *what) {
     }
 }
 
+static int g_items = 0;
+static void countItem(const json::Value &) { ++g_items; }
+
 static void testJson() {
     const json::Value doc = json::parse(
-        R"( {"a": 1.5e2, "b": [true, false, null, -0.25], "s": "x\"y\\z°😀\n",)"
-        R"( "o": {"k": {"deep": [[], {}]}}, "e": "", "escA": 7} )");
+        R"( {"a": 1.5e2, "b": [true, false, null, -0.25], "s": "x\"y\\z\u00b0\uD83D\ude00\n",)"
+        R"( "o": {"k": {"deep": [[], {}]}}, "e": "", "esc\u0041": 7} )");
     check(doc.isObject(), "root is an object");
     check(doc.get("a").isNumber() && doc.get("a").number() == 150.0, "number with exponent");
     int items = 0;
@@ -32,11 +35,18 @@ static void testJson() {
         if (v.isTrue()) sawTrue = true;
     });
     check(items == 4 && sawTrue, "array items");
+    doc.get("b").forEachItem(countItem);  // a plain function
+    check(g_items == 4, "items to a plain function");
+    FunctionRef<void(const json::Value &)> none = nullptr;
+    check(!none, "null FunctionRef");
+    FunctionRef<void(int)> dropsResult = [](int x) { return x * 2; };
+    dropsResult(1);
     char buf[64];
     check(doc.get("s").text(buf) == "x\"y\\z\xc2\xb0\xf0\x9f\x98\x80\n", "string escapes and surrogate pair");
     check(doc.get("o").get("k").get("deep").isArray(), "nested lookups");
     check(doc.get("e").isString() && doc.get("e").text(buf).empty(), "empty string");
     check(doc.get("escA").number() == 7, "escaped key");
+    check(!doc.get("esc").valid() && !doc.get("escAB").valid(), "escaped key: no prefix match");
     check(!doc.get("missing").valid() && !doc.get("a").get("x").valid(), "missing members");
     char small[4];
     check(doc.get("s").text(small) == "x\"y", "text cut to fit");
@@ -52,6 +62,19 @@ static void testJson() {
                             "\"bad \\q escape\"", "\"raw \x01 control\""}) {
         check(!json::parse(bad).valid(), bad);
     }
+    // A lone surrogate is U+FFFD (no invalid UTF-8); a high one before a non-surrogate too.
+    check(json::parse(R"("a\udc00b")").text(buf) == "a\xef\xbf\xbd" "b", "lone low surrogate");
+    check(json::parse(R"("\ud83dx")").text(buf) == "\xef\xbf\xbd" "x", "lone high surrogate");
+    // equals() compares the whole text, however long, escaped or not.
+    std::string longText = "\"\\n" + std::string(300, 'y') + "\"";
+    const json::Value longVal = json::parse(longText);
+    check(longVal.equals("\n" + std::string(300, 'y')), "long escaped string equals");
+    check(!longVal.equals("\n" + std::string(254, 'y')), "no match on a prefix");
+    check(json::parse(R"({"k": 1, "k": 2})").get("k").number() == 1, "first of duplicate keys");
+    // A multibyte character is never cut in half.
+    char three[3];
+    check(json::parse(R"("\u20ac")").text(three).empty(), "no half character");
+
     std::string deep(200, '[');
     deep.append(200, ']');
     check(!json::parse(deep).valid(), "nesting limit");
@@ -105,6 +128,15 @@ static void testWebSocket() {
     const uint8_t mask[4] = {0xA, 0xB, 0xC, 0xD};
     ws.appendTextFrame(frame, "hi", mask);
     check(frame.size() == 8 && static_cast<uint8_t>(frame[1]) == (0x80 | 2) && (frame[6] ^ 0xA) == 'h', "masked text frame");
+
+    WebSocketFramer huge;
+    std::string htx;
+    std::string hwire = "HTTP/1.1 101 Switching Protocols\r\n\r\n";
+    hwire += static_cast<char>(0x81);
+    hwire += static_cast<char>(127);
+    for (int i = 0; i < 8; ++i) hwire += static_cast<char>(0xFF);  // a 2^64 - 1 byte message
+    huge.feed(hwire.data(), hwire.size(), onText, htx);
+    check(huge.state() == WebSocketFramer::State::Error, "oversized frame length: error");
 
     WebSocketFramer refused;
     std::string rtx;
@@ -169,6 +201,30 @@ static void testHttp() {
         r = runHttp(gp, gzWire, 7);
         check(r.state == HttpResponseParser::State::Done && r.body == "hello, gzip", "gzip body");
     }
+
+    // Truncated gzip (the stream's end never comes): an error, not a short body.
+    const std::string cut(reinterpret_cast<const char *>(gz), sizeof(gz) - 12);
+    r = runHttp(gp, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: " + std::to_string(cut.size()) +
+                        "\r\n\r\n" + cut, 5);
+    check(r.state == HttpResponseParser::State::Error, "truncated gzip is an error");
+    r = runHttp(gp, gzWire, 4096);
+    check(r.state == HttpResponseParser::State::Done && r.body == "hello, gzip", "gzip again after an error");
+
+    for (const char *bad : {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nab\r\n0\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\nab\r\n0\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXY0\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Length: 12abc\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\n",
+                            "HTTP/1.1 2000000000000 OK\r\nContent-Length: 0\r\n\r\n",
+                            "garbage\r\n\r\n"}) {
+        check(runHttp(p, bad, 3).state == HttpResponseParser::State::Error, bad);
+    }
+    r = runHttp(p, "HTTP/1.1 204\r\nContent-Length: 0 \r\n\r\n", 3);
+    check(r.state == HttpResponseParser::State::Done && r.code == 204, "status without a reason, padded length");
+    r = runHttp(p, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2 ; x=y\nab\n0\n\n", 1);
+    check(r.state == HttpResponseParser::State::Done && r.body == "ab", "chunk extension, bare LF");
 
     std::string req;
     ParsedUrl url = ParsedUrl::parse("http://host.lan:9100/metrics?collect[]=cpu", false);

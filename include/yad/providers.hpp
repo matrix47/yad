@@ -33,7 +33,7 @@ private:
     // The names counted so far, in fixed slots (a sum names a handful of items).
     static constexpr int kMax = 16;
     struct Names {
-        char name[kMax][48] = {};
+        TextBuf<64> name[kMax];
         int n = 0;
         bool add(std::string_view s);  // false when it is already there (or no slot is left)
     };
@@ -43,6 +43,9 @@ private:
 // Whole-disk kernel name for a partition name: sdb1 -> sdb, nvme0n1p3 -> nvme0n1, mmcblk0p1 -> mmcblk0.
 // A prefix of `dev`.
 std::string_view diskOfPartition(std::string_view dev);
+// A network device that is not a physical NIC (loopback, bridges, VPNs, containers): left out of
+// the "all" and "auto" sums.
+bool isVirtualNetDevice(std::string_view dev);
 // Default top of the disk_activity graph scale (bytes/s): HDD 300 MB/s, SATA SSD 600 MB/s, NVMe 4 GB/s.
 double diskMaxBpsHint(std::string_view dev, bool rotational);
 
@@ -59,13 +62,13 @@ public:
 private:
     friend class NodeExporterParser;
     struct Fs {  // a partition (sdb1, md127, mapper/ubuntu--vg-ubuntu--lv)
-        TextBuf<32> dev;
+        TextBuf<64> dev;
         double sizeBytes = -1.0;
         double freeBytes = -1.0;
     };
     struct Mount {  // a mountpoint (/volume1) other than "/"
         TextBuf<96> path;
-        TextBuf<32> dev;
+        TextBuf<64> dev;
         double sizeBytes = -1.0;
         double availBytes = -1.0;
     };
@@ -86,16 +89,16 @@ private:
         bool hasRx = false, hasTx = false, up = false, hasUp = false;
     };
     struct HwmonChip {
-        TextBuf<32> chip;
+        TextBuf<64> chip;
         TextBuf<24> name;
     };
     struct HwmonLabel {
-        TextBuf<32> chip;
+        TextBuf<64> chip;
         TextBuf<20> sensor;
         TextBuf<24> label;
     };
     struct HwmonTemp {
-        TextBuf<32> chip;
+        TextBuf<64> chip;
         TextBuf<20> sensor;
         double val = 0.0;
     };
@@ -113,7 +116,10 @@ private:
     std::vector<HwmonLabel> labels;
     std::vector<HwmonTemp> temps;  // in the order the exporter lists them
     std::vector<Gpu> gpus;
-    std::string line;  // a line split across reads
+    // A line split across reads. Longer ones (no metric line comes near) are skipped.
+    char line[1024];
+    size_t lineLen = 0;
+    bool lineTooLong = false;
 };
 
 class NodeExporterParser {
@@ -184,7 +190,7 @@ private:
     double fsRootAvailBytes_ = 0.0;
     bool sawFsRootSize_ = false;
     bool sawFsRootAvail_ = false;
-    TextBuf<32> rootDev_;  // the device mounted on "/"
+    TextBuf<64> rootDev_;  // the device mounted on "/"
     std::vector<DiskSum> diskSums_;
 
     double cpuTempC_ = -1.0;

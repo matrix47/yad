@@ -136,6 +136,13 @@ bool detailInputs(std::string_view key, std::vector<std::string> *inputs) {
     return true;
 }
 
+void formatCapacityGiB(char *buf, size_t n, double usedGb, double totalGb) {
+    if (totalGb >= 1000.0) std::snprintf(buf, n, "%.1f/%.1fT", usedGb / 1024.0, totalGb / 1024.0);
+    else if (totalGb >= 100.0) std::snprintf(buf, n, "%.0f/%.0fG", usedGb, totalGb);
+    else if (totalGb >= 10.0) std::snprintf(buf, n, "%.1f/%.0fG", usedGb, totalGb);
+    else std::snprintf(buf, n, "%.1f/%.1fG", usedGb, totalGb);
+}
+
 bool formatDetailValues(int lineKind, const SnapshotValue *const values[3], char *buf, size_t n) {
     if (n == 0) return false;
     buf[0] = '\0';
@@ -193,10 +200,7 @@ bool formatDetailValues(int lineKind, const SnapshotValue *const values[3], char
         case Kind::Disk: {
             double used = 0.0, total = 0.0;
             if (!num(0, used) || !num(1, total) || total <= 0.0) return false;
-            if (total >= 1000.0) std::snprintf(buf, n, "%.1f/%.1fT", used / 1024.0, total / 1024.0);
-            else if (total >= 100.0) std::snprintf(buf, n, "%.0f/%.0fG", used, total);
-            else if (total >= 10.0) std::snprintf(buf, n, "%.1f/%.0fG", used, total);
-            else std::snprintf(buf, n, "%.1f/%.1fG", used, total);
+            formatCapacityGiB(buf, n, used, total);
             return true;
         }
         case Kind::GpuMem: {

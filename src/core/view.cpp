@@ -20,47 +20,7 @@ namespace yad {
 
 namespace {
 
-bool iequals(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
-    }
-    return true;
-}
-
-std::string_view trimView(std::string_view s) {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
-    return s;
-}
-
-// A key name assembled in a fixed buffer, so building a page allocates nothing. A name that does
-// not fit is no name (view() is empty): no key.
-class KeyName {
-public:
-    KeyName() = default;
-    explicit KeyName(std::string_view s) { *this << s; }
-    KeyName &operator<<(std::string_view s) {
-        if (n_ + s.size() > sizeof(buf_)) {
-            overflow_ = true;
-        } else {
-            s.copy(buf_ + n_, s.size());
-            n_ += s.size();
-        }
-        return *this;
-    }
-    std::string_view view() const { return overflow_ ? std::string_view() : std::string_view(buf_, n_); }
-    size_t size() const { return n_; }
-    void resize(size_t n) {
-        n_ = std::min(n, n_);
-        overflow_ = false;
-    }
-
-private:
-    char buf_[200];
-    size_t n_ = 0;
-    bool overflow_ = false;
-};
+using KeyName = KeyBuf<200>;
 
 // rawKey with the card's host prefix ("nas.") unless it is local or already prefixed, into out.
 std::string_view resolveMetricKey(const ParamMap &p, std::string_view rawKey, KeyName &out) {
@@ -70,7 +30,7 @@ std::string_view resolveMetricKey(const ParamMap &p, std::string_view rawKey, Ke
         trimView(p.contains("node_exporter") ? p.getText("node_exporter") : p.getText("source_host"));
     const bool prefixed =
         rawKey.size() > host.size() && rawKey.compare(0, host.size(), host) == 0 && rawKey[host.size()] == '.';
-    if (!host.empty() && !iequals(host, "local") && !prefixed) out << host << ".";
+    if (!host.empty() && !equalsNoCase(host, "local") && !prefixed) out << host << ".";
     out << rawKey;
     return out.view();
 }
@@ -80,20 +40,11 @@ std::string_view resolveMetricKey(const ParamMap &p, std::string_view rawKey, Ke
 bool appendDiskSumName(std::string_view spec, KeyName &out) {
     const size_t start = out.size();
     int items = 0;
-    size_t pos = 0;
-    while (pos <= spec.size()) {
-        const size_t sep = spec.find_first_of("+,", pos);
-        std::string_view item = spec.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos);
-        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.remove_prefix(1);
-        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.remove_suffix(1);
-        if (!item.empty()) {
-            if (items++ > 0) out << "+";
-            out << item;
-        }
-        if (sep == std::string_view::npos) break;
-        pos = sep + 1;
-    }
-    if (items >= 2) return true;
+    forEachSplit(spec, "+,", [&](std::string_view item) {
+        if (items++ > 0) out << "+";
+        out << item;
+    });
+    if (items >= 2 && out.ok()) return true;
     out.resize(start);
     return false;
 }
@@ -188,15 +139,6 @@ void formatRate(TextBuf<N> &out, double bps) {
 }
 
 template <size_t N>
-void formatCapacityGiB(TextBuf<N> &out, double usedGb, double totalGb) {
-    if (totalGb >= 10240.0) out.format("%.1f/%.0fT", usedGb / 1024.0, totalGb / 1024.0);
-    else if (totalGb >= 1000.0) out.format("%.1f/%.1fT", usedGb / 1024.0, totalGb / 1024.0);
-    else if (totalGb >= 100.0) out.format("%.0f/%.0fG", usedGb, totalGb);
-    else if (totalGb >= 10.0) out.format("%.1f/%.0fG", usedGb, totalGb);
-    else out.format("%.1f/%.1fG", usedGb, totalGb);
-}
-
-template <size_t N>
 void formatQtDateTime(TextBuf<N> &out, std::string_view fmt, const std::tm &tmVal) {
     static const char *kDaysShort[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static const char *kMonthsShort[] = {
@@ -236,19 +178,6 @@ void formatQtDateTime(TextBuf<N> &out, std::string_view fmt, const std::tm &tmVa
         else append(&fmt[i++], 1);
     }
     out.s[len] = '\0';
-}
-
-// fn(item) for each non-empty item of a "+" or "," separated list, trimmed.
-template <typename Fn>
-void forEachSpecItem(std::string_view spec, Fn &&fn) {
-    size_t pos = 0;
-    while (pos <= spec.size()) {
-        const size_t sep = spec.find_first_of("+,", pos);
-        const std::string_view item = trimView(spec.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos));
-        if (!item.empty()) fn(item);
-        if (sep == std::string_view::npos) break;
-        pos = sep + 1;
-    }
 }
 
 // text cut to fit maxWidth ("..." appended when cut), copied into the arena.
@@ -638,7 +567,7 @@ struct PipeWireCard : CardState {
 // A switcher's links, in the arena.
 void parseSwitcherLinks(const ParamMap &p, Arena &arena, PageSwitcherCard &c) {
     auto each = [&](auto &&fn) {
-        forEachSpecItem(p.getText("links"), [&](std::string_view item) {
+        forEachSplit(p.getText("links"), "+,", [&](std::string_view item) {
             const size_t eq = item.find('=');
             if (eq == std::string_view::npos) return;
             const SwitcherLink link{trimView(item.substr(0, eq)), trimView(item.substr(eq + 1))};
@@ -652,7 +581,7 @@ void parseSwitcherLinks(const ParamMap &p, Arena &arena, PageSwitcherCard &c) {
 }
 
 CardState *makeCard(std::string_view type, Arena &arena) {
-    auto is = [&](const char *t) { return iequals(type, t); };
+    auto is = [&](const char *t) { return equalsNoCase(type, t); };
     if (is("clock")) return arena.make<ClockCard>();
     if (is("weather")) return arena.make<WeatherCard>();
     if (is("btop_bar")) return arena.make<BtopBarCard>();
@@ -754,7 +683,8 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             }
             c.seqKey = keys(resolveMetricKey(p, "_seq", k));
             KeyName detailKey;
-            c.detailKey = keys(resolveMetricKey(p, p.getText("detail_source"), detailKey));
+            resolveMetricKey(p, p.getText("detail_source"), detailKey);
+            // A detail line ("cpu.detail") is no key of its own: only its inputs are.
             if (DetailLine line; prepareDetail(detailKey.view(), line)) {
                 c.detailKind = line.kind;
                 for (int i = 0; i < line.count; ++i) {
@@ -762,6 +692,8 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
                     in << line.tail[i];
                     c.detailInputs[i] = keys(in.view());
                 }
+            } else {
+                c.detailKey = keys(detailKey.view());
             }
             c.unit = p.getText("unit", "%");
             c.unitIsPct = c.unit == "%";
@@ -775,7 +707,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             const int fontSize = std::max(6, p.getInt("font_size", theme.fontSize));
             c.labelFont = findBitmapFont(fontSize, true);
             c.detailFont = findBitmapFont(fontSize, false);
-            c.fixedColor = p.contains("color") ? Color::fromHex(p.getText("color")) : Color::invalid();
+            c.fixedColor = colorOr(p, "color", Color::invalid());
             const bool compact = (r.h < 24);
             c.headerH = compact ? fontSize : std::max(14, fontSize + 2);
             c.gap = compact ? 1 : 2;
@@ -783,9 +715,9 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             const int defaultBarH = theme.barHeight > 0 ? theme.barHeight : autoBarH;
             c.barH = c.showBar ? std::clamp(p.getInt("bar_height", defaultBarH), 2, 16) : 0;
             const std::string_view style = p.getText("bar_style", theme.barStyle);
-            c.barStyle = iequals(style, "solid")      ? BtopBarCard::BarStyle::Solid
-                         : iequals(style, "gradient") ? BtopBarCard::BarStyle::Gradient
-                         : iequals(style, "rail")     ? BtopBarCard::BarStyle::Rail
+            c.barStyle = equalsNoCase(style, "solid")      ? BtopBarCard::BarStyle::Solid
+                         : equalsNoCase(style, "gradient") ? BtopBarCard::BarStyle::Gradient
+                         : equalsNoCase(style, "rail")     ? BtopBarCard::BarStyle::Rail
                                                       : BtopBarCard::BarStyle::Segments;
             c.history.init(arena, 64);
             break;
@@ -825,9 +757,9 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
                 addItem(sumName.view());
             } else {
                 size_t n = 0;
-                forEachSpecItem(rawSpec, [&](std::string_view) { ++n; });
+                forEachSplit(rawSpec, "+,", [&](std::string_view) { ++n; });
                 c.items = arena.array<ActivityCard::Item>(std::max<size_t>(1, n));
-                forEachSpecItem(rawSpec, addItem);
+                forEachSplit(rawSpec, "+,", addItem);
                 if (n == 0) addItem(c.diskMode ? "auto" : "eth0");
             }
             KeyName seq;
@@ -851,7 +783,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             c.headerH = compactH ? c.fontSize : std::max(14, c.fontSize + 2);
             c.rateFont = findBitmapFont(c.fontSize, false);
             c.labelFont = findBitmapFont(c.fontSize, true);
-            c.barsStyle = iequals(p.getText("style", "graph"), "bars");
+            c.barsStyle = equalsNoCase(p.getText("style", "graph"), "bars");
             c.bodyY = r.y + c.headerH + (compactH ? 1 : 2);
             c.graphH = r.bottom() - c.bodyY + 1;
             c.textH = c.rateFont ? std::max(c.rateFont->lineHeight, c.fontSize) : c.fontSize;
@@ -865,9 +797,9 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
                 c.headerRatesFit = iconW + lblW + 4 + worstRateW + 4 + worstRateW + rightPad <= r.w;
             }
             const std::string_view scale = p.getText("scale", "log");
-            c.scale = iequals(scale, "log")      ? ActivityCard::Scale::Log
-                      : iequals(scale, "window") ? ActivityCard::Scale::Window
-                      : iequals(scale, "linear") ? ActivityCard::Scale::Linear
+            c.scale = equalsNoCase(scale, "log")      ? ActivityCard::Scale::Log
+                      : equalsNoCase(scale, "window") ? ActivityCard::Scale::Window
+                      : equalsNoCase(scale, "linear") ? ActivityCard::Scale::Linear
                                                  : ActivityCard::Scale::Other;
             c.logMinBps = std::max(1.0, p.getDouble("log_min_bps", c.diskMode ? 4096.0 : 1000.0));
             // One graph column per poll; keep exactly as many samples as fit across the card.
@@ -884,17 +816,16 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             if (resolveMetricKey(p, p.getText("source"), k).empty() && !entity.empty()) k << "ha." << entity;
             c.key = keys(k.view());
             const std::string_view defaultState = p.getText("default_state", "unknown");
-            if (iequals(defaultState, "on") || iequals(defaultState, "true") || defaultState == "1") c.defaultOn = 1;
-            else if (iequals(defaultState, "off") || iequals(defaultState, "false") || defaultState == "0") c.defaultOn = 0;
-            c.onColor = p.contains("on_color") ? Color::fromHex(p.getText("on_color")) : Color::rgba(0x34, 0xc7, 0x59);
-            c.offColor = p.contains("off_color") ? Color::fromHex(p.getText("off_color")) : Color::rgba(0xff, 0x3b, 0x30);
-            c.unknownColor = p.contains("unknown_color") ? Color::fromHex(p.getText("unknown_color"))
-                                                         : Color::rgba(0xff, 0x9f, 0x0a);
+            if (equalsNoCase(defaultState, "on") || equalsNoCase(defaultState, "true") || defaultState == "1") c.defaultOn = 1;
+            else if (equalsNoCase(defaultState, "off") || equalsNoCase(defaultState, "false") || defaultState == "0") c.defaultOn = 0;
+            c.onColor = colorOr(p, "on_color", Color::rgba(0x34, 0xc7, 0x59));
+            c.offColor = colorOr(p, "off_color", Color::rgba(0xff, 0x3b, 0x30));
+            c.unknownColor = colorOr(p, "unknown_color", Color::rgba(0xff, 0x9f, 0x0a));
             c.dotSize = std::clamp(p.getInt("dot_size", 5), 4, 12);
             c.font = findBitmapFont(std::clamp(p.getInt("font_size", theme.fontSize), 6, 24), false);
             const std::string_view overflow = p.getText("overflow", "clip");
-            c.overflow = iequals(overflow, "scroll") ? SensorDotCard::Overflow::Scroll
-                         : iequals(overflow, "clip") ? SensorDotCard::Overflow::Clip
+            c.overflow = equalsNoCase(overflow, "scroll") ? SensorDotCard::Overflow::Scroll
+                         : equalsNoCase(overflow, "clip") ? SensorDotCard::Overflow::Clip
                                                      : SensorDotCard::Overflow::Elide;
             c.label = p.getText("label", entity);
             const int textX = r.x + c.dotSize + 2;
@@ -961,8 +892,8 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             c.inactiveFont = findBitmapFont(fontSize, false);
             const std::string_view activeNp = p.getText("active_ninepatch", ":/dashboard/frames/accent.9.png");
             const std::string_view inactiveNp = p.getText("inactive_ninepatch", ":/dashboard/frames/compact.9.png");
-            if (!iequals(activeNp, "none")) c.activeNp = findNinePatchAsset(activeNp);
-            if (!iequals(inactiveNp, "none")) c.inactiveNp = findNinePatchAsset(inactiveNp);
+            if (!equalsNoCase(activeNp, "none")) c.activeNp = findNinePatchAsset(activeNp);
+            if (!equalsNoCase(inactiveNp, "none")) c.inactiveNp = findNinePatchAsset(inactiveNp);
             c.activeColor = colorOr(p, "active_color", theme.foreground);
             c.inactiveColor = colorOr(p, "inactive_color", theme.muted);
 
@@ -1157,25 +1088,27 @@ void DashboardView::buildPage(int pageIndex, KeyTable *collect) {
     const int rootW = std::max(1, fb_.width() - 2 * margin);
     const int rootH = std::max(1, fb_.height() - 2 * margin);
 
+    // Row heights and column widths are needed only here: on the stack (the arena for a page
+    // with more rows or columns than fit there).
     const int rowCount = static_cast<int>(page.rows.size());
-    int *rowHeights = arena_.array<int>(page.rows.size());
+    size_t total = 0, maxCols = 0;
+    for (const auto &row : page.rows) {
+        total += row.columns.size();
+        maxCols = std::max(maxCols, row.columns.size());
+    }
+    constexpr size_t kStackSizes = 16;
+    int rowStack[kStackSizes], colStack[kStackSizes];
+    int *rowHeights = page.rows.size() <= kStackSizes ? rowStack : arena_.array<int>(page.rows.size());
+    int *colWidths = maxCols <= kStackSizes ? colStack : arena_.array<int>(maxCols);
     distributeSizes(rowCount, [&](int i) -> const SizeSpec & { return page.rows[i].height; }, rootH, rowGap, rowHeights);
-    size_t total = 0;
-    for (const auto &row : page.rows) total += row.columns.size();
     cards_ = arena_.array<CardState *>(total);
     cardCount_ = 0;
-    int *colWidths = nullptr;
-    size_t colCap = 0;
 
     int curY = margin;
     for (size_t ri = 0; ri < page.rows.size(); ++ri) {
         const RowConfig &row = page.rows[ri];
         const int rowH = rowHeights[ri];
 
-        if (row.columns.size() > colCap) {
-            colCap = row.columns.size();
-            colWidths = arena_.array<int>(colCap);
-        }
         distributeSizes(static_cast<int>(row.columns.size()),
                         [&](int i) -> const SizeSpec & { return row.columns[i].width; }, rootW, row.gap, colWidths);
 
@@ -1190,7 +1123,7 @@ void DashboardView::buildPage(int pageIndex, KeyTable *collect) {
             st->background = col.background;
 
             const std::string_view npName = col.ninePatch.empty() ? std::string_view(cfg.theme.defaultNinePatch) : col.ninePatch;
-            if (!npName.empty() && !iequals(npName, "none")) {
+            if (!npName.empty() && !equalsNoCase(npName, "none")) {
                 st->ninePatch = findNinePatchAsset(npName);
             }
 
@@ -1285,7 +1218,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 TextBuf<32> synthDetail;
                 if (c.diskSum) {
                     const double totalGb = rd.num(c.totalGbKey, 0.0);
-                    if (totalGb > 0.0) formatCapacityGiB(synthDetail, rd.num(c.usedGbKey, 0.0), totalGb);
+                    if (totalGb > 0.0) formatCapacityGiB(synthDetail.s, sizeof(synthDetail.s), rd.num(c.usedGbKey, 0.0), totalGb);
                 }
 
                 // No value at all (provider not up yet, or its data was dropped as stale): show "--"
@@ -1368,7 +1301,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 if (c.showUsage && sumTotalGb > 0.0) {
                     const double usedPct = std::clamp((100.0 * sumUsedGb) / sumTotalGb, 0.0, 100.0);
                     c.pct10 = std::clamp(static_cast<int>(usedPct * 10.0 + 0.5), 0, 1000);
-                    formatCapacityGiB(c.extraText, sumUsedGb, sumTotalGb);
+                    formatCapacityGiB(c.extraText.s, sizeof(c.extraText.s), sumUsedGb, sumTotalGb);
                 } else {
                     c.extraText.clear();
                 }

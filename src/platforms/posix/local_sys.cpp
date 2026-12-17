@@ -143,36 +143,6 @@ void forEachDirEntry(const char *path, Fn &&fn) {
     ::close(fd);
 }
 
-// A snapshot key: a prefix ("net.eth0.") set once, then a name per value.
-class KeyBuf {
-public:
-    KeyBuf &prefix(std::string_view a, std::string_view b = {}, std::string_view c = {}) {
-        base_ = 0;
-        ok_ = true;
-        for (std::string_view part : {a, b, c}) {
-            if (base_ + part.size() > sizeof(buf_) - 16) {
-                ok_ = false;
-                break;
-            }
-            part.copy(buf_ + base_, part.size());
-            base_ += part.size();
-        }
-        return *this;
-    }
-    std::string_view view() const { return ok_ ? std::string_view(buf_, base_) : std::string_view(); }
-    std::string_view operator()(const char *name) {
-        if (!ok_) return {};
-        const size_t n = std::strlen(name);
-        std::memcpy(buf_ + base_, name, n);
-        return std::string_view(buf_, base_ + n);
-    }
-
-private:
-    char buf_[256];
-    size_t base_ = 0;
-    bool ok_ = true;
-};
-
 template <size_t N>
 bool copyName(char (&dst)[N], std::string_view src) {
     if (src.size() >= N) return false;
@@ -503,9 +473,20 @@ private:
     // last byte counters. Refreshed with the slow disk-usage pass so hotplugged disks show up
     // within a few seconds.
     void refreshDisks() {
-        Disk *old = prevDisks_;
-        std::copy(disks_, disks_ + diskCount_, old);
-        const int oldCount = diskCount_;
+        struct Prev {
+            char name[sizeof(Disk::name)];
+            uint64_t rd, wr;
+            bool hasPrev;
+        } old[kMaxDisks];
+        int oldCount = 0;
+        for (int i = 0; i < diskCount_; ++i) {
+            if (!disks_[i].block) continue;
+            Prev &p = old[oldCount++];
+            std::memcpy(p.name, disks_[i].name, sizeof(p.name));
+            p.rd = disks_[i].rd;
+            p.wr = disks_[i].wr;
+            p.hasPrev = disks_[i].hasPrev;
+        }
         diskCount_ = 0;
         forEachDirEntry("/sys/block", [&](const char *dev) {
             if (std::strncmp(dev, "loop", 4) == 0 || std::strncmp(dev, "ram", 3) == 0 ||
@@ -516,7 +497,7 @@ private:
             Disk d;
             if (!copyName(d.name, dev)) return true;
             for (int i = 0; i < oldCount; ++i) {
-                if (std::strcmp(old[i].name, dev) == 0 && old[i].block) {
+                if (std::strcmp(old[i].name, dev) == 0) {
                     d.rd = old[i].rd;
                     d.wr = old[i].wr;
                     d.hasPrev = old[i].hasPrev;
@@ -536,7 +517,7 @@ private:
     // aliases so configs can reference "/" or "/mnt/data" directly without hardcoding drive serials.
     // /sys/block/<dev>/stat fields 3 and 7 are sectors read/written, always in 512-byte units.
     void sampleDiskIo(Snapshot &out, double dtSec) {
-        KeyBuf key;
+        KeyBuf<> key;
         for (int di = 0; di < diskCount_; ++di) {
             Disk &d = disks_[di];
             d.hasIo = false;
@@ -567,7 +548,7 @@ private:
             const char *names[2] = {d.name, d.serial[0] ? d.serial : nullptr};
             for (const char *name : names) {
                 if (!name) continue;
-                key.prefix("disk.", name, ".");
+                key.set("disk.", name, ".");
                 out.set(key("rd_bps"), d.rdBps);
                 out.set(key("wr_bps"), d.wrBps);
                 out.set(key("max_bps"), d.maxBps);
@@ -577,7 +558,7 @@ private:
             const Mount &m = mounts_[mi];
             const int di = m.fs >= 0 ? fs_[m.fs].disk : -1;
             if (di < 0 || !disks_[di].hasIo) continue;
-            key.prefix("disk.", m.mp, ".");
+            key.set("disk.", m.mp, ".");
             out.set(key("rd_bps"), disks_[di].rdBps);
             out.set(key("wr_bps"), disks_[di].wrBps);
             out.set(key("max_bps"), disks_[di].maxBps);
@@ -625,12 +606,8 @@ private:
             disks_[i].used = disks_[i].total = 0.0;
             disks_[i].hasUsage = false;
         }
-        // Disks only named by a filesystem (not in /sys/block) are re-added below.
-        int keep = 0;
-        for (int i = 0; i < diskCount_; ++i) {
-            if (disks_[i].block) disks_[keep++] = disks_[i];
-        }
-        diskCount_ = keep;
+        // Disks only named by a filesystem (not in /sys/block) are added below; refreshDisks(),
+        // run just before, left only those in /sys/block.
 
         LineReader lines("/proc/self/mounts");
         std::string_view line;
@@ -684,11 +661,14 @@ private:
                 rootTotal_ = total;
                 hasRoot_ = true;
             }
-            if (mp[0] == '/' && mountCount_ < kMaxMounts) {
+            if (mp[0] == '/') {
                 // A mountpoint seen twice keeps its last line, as /proc/mounts shows the top one last.
                 int mi = 0;
                 while (mi < mountCount_ && std::strcmp(mounts_[mi].mp, mp) != 0) ++mi;
-                if (mi == mountCount_) ++mountCount_;
+                if (mi == mountCount_) {
+                    if (mountCount_ == kMaxMounts) continue;
+                    ++mountCount_;
+                }
                 Mount &m = mounts_[mi];
                 copyName(m.mp, mp);
                 m.fs = fsIdx;
@@ -699,16 +679,16 @@ private:
     }
 
     void writeDiskUsageKeys(Snapshot &out) const {
-        KeyBuf key;
+        KeyBuf<> key;
         if (hasRoot_) writeDiskUsage(out, "disk.", rootUsed_, rootTotal_);
         for (int i = 0; i < mountCount_; ++i) {
-            writeDiskUsage(out, key.prefix("disk.", mounts_[i].mp, ".").view(), mounts_[i].used, mounts_[i].total);
+            writeDiskUsage(out, key.set("disk.", mounts_[i].mp, ".").view(), mounts_[i].used, mounts_[i].total);
         }
         // A disk's sum under its kernel name and its serial (two disks with one serial: summed).
         for (int i = 0; i < diskCount_; ++i) {
             const Disk &d = disks_[i];
             if (!d.hasUsage) continue;
-            writeDiskUsage(out, key.prefix("disk.", d.name, ".").view(), d.used, d.total);
+            writeDiskUsage(out, key.set("disk.", d.name, ".").view(), d.used, d.total);
             if (d.serial[0] == '\0') continue;
             bool first = true;
             double used = 0.0, total = 0.0;
@@ -718,7 +698,7 @@ private:
                 used += disks_[j].used;
                 total += disks_[j].total;
             }
-            if (first) writeDiskUsage(out, key.prefix("disk.", d.serial, ".").view(), used, total);
+            if (first) writeDiskUsage(out, key.set("disk.", d.serial, ".").view(), used, total);
         }
     }
 
@@ -726,7 +706,7 @@ private:
     // bind mounts) counts once for space, a disk named twice (kernel name, serial, mountpoint)
     // once for throughput.
     void writeDiskSums(Snapshot &out) const {
-        KeyBuf key;
+        KeyBuf<> key;
         for (const DiskSum &sum : diskSums_) {
             DiskSumTotals t;
             auto addDisk = [&](int di) {
@@ -753,23 +733,14 @@ private:
                     addDisk(di);
                 }
             }
-            t.write(out, key.prefix("disk.", sum.name, ".").view());
+            t.write(out, key.set("disk.", sum.name, ".").view());
         }
     }
 
     // ---- Network ----------------------------------------------------------------------------
 
-    static bool isVirtualNetDevice(std::string_view d) {
-        static const char *const kPrefixes[] = {"lo", "docker", "veth", "br-", "virbr", "wg", "tun", "tap",
-                                                "vmnet", "vboxnet", "zt", "tailscale", "cni", "flannel",
-                                                "cali", "dummy", "ifb", "sit", "ip6tnl", "gre", "podman", "lxc"};
-        for (const char *p : kPrefixes) {
-            if (d.substr(0, std::strlen(p)) == p) return true;
-        }
-        return false;
-    }
-
-    // The interface's slot; a new one takes a free slot or one not seen in this sample.
+    // The interface's slot; a new one takes a free slot, else the one gone longest (missing from a
+    // whole sample: one not seen yet in this sample may just not be listed yet).
     struct NetIf {
         char name[32] = {};
         uint64_t rx = 0, tx = 0;
@@ -782,9 +753,13 @@ private:
                 isNew = false;
                 return &n;
             }
-            if (!victim && (n.name[0] == '\0' || n.seen != netSample_)) victim = &n;
+            if (!victim || (n.name[0] == '\0' && victim->name[0] != '\0') ||
+                (victim->name[0] != '\0' && n.name[0] != '\0' && n.seen < victim->seen)) {
+                victim = &n;
+            }
         }
-        if (!victim || !copyName(victim->name, name)) return nullptr;
+        if (!victim || (victim->name[0] != '\0' && victim->seen + 1 >= netSample_)) return nullptr;
+        if (!copyName(victim->name, name)) return nullptr;
         isNew = true;
         return victim;
     }
@@ -797,7 +772,7 @@ private:
         double bestRate = -1.0;
         bool bestUp = false;
         double bestRx = 0.0, bestTx = 0.0;
-        KeyBuf key;
+        KeyBuf<> key;
 
         forEachDirEntry("/sys/class/net", [&](const char *iface) {
             if (std::strcmp(iface, "lo") == 0) return true;
@@ -820,7 +795,7 @@ private:
                 slot->seen = netSample_;
             }
 
-            key.prefix("net.", iface, ".");
+            key.set("net.", iface, ".");
             out.set(key("up"), isUp);
             out.set(key("rx_bps"), rxBps);
             out.set(key("tx_bps"), txBps);
@@ -863,7 +838,6 @@ private:
     uint64_t netSample_ = 0;
 
     Disk disks_[kMaxDisks];
-    Disk prevDisks_[kMaxDisks];  // scratch for refreshDisks
     int diskCount_ = 0;
     Fs fs_[kMaxFs];
     int fsCount_ = 0;

@@ -34,6 +34,9 @@ bool prepareDetail(std::string_view key, DetailLine &out);
 // DetailLine order (null: missing); false if its numbers are missing. Builds no strings.
 bool formatDetailValues(int kind, const SnapshotValue *const values[3], char *buf, size_t bufSize);
 
+// Used / total GiB as a disk's detail line shows it ("152/447G", "1.6/14.5T") into buf.
+void formatCapacityGiB(char *buf, size_t n, double usedGb, double totalGb);
+
 // True if `key` names a detail line. Appends the numeric snapshot keys it is formatted from to
 // `inputs` (if given), so exporters keep them.
 bool detailInputs(std::string_view key, std::vector<std::string> *inputs = nullptr);

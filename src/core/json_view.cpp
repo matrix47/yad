@@ -5,12 +5,14 @@
 
 namespace yad::json {
 
+namespace {
+
+constexpr int kMaxDepth = 64;  // deeper nesting is malformed
+
 const char *skipSpace(const char *p, const char *end) {
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
     return p;
 }
-
-namespace {
 
 bool isDigit(char c) { return c >= '0' && c <= '9'; }
 
@@ -121,6 +123,8 @@ unsigned hex4(const char *p) {
 
 }  // namespace
 
+// Reads the value at p (after leading whitespace), sets out and moves p past it; false when it is
+// malformed or nested deeper than kMaxDepth.
 bool scan(const char *&p, const char *end, Value &out, int depth) {
     p = skipSpace(p, end);
     if (p >= end || depth > kMaxDepth) return false;
@@ -218,6 +222,46 @@ double Value::number() const {
     return std::strtod(buf, nullptr);
 }
 
+namespace {
+
+// The next character of a string's text (p inside the quotes, before end), as UTF-8 in out;
+// returns its length. A lone surrogate is U+FFFD.
+size_t decodeNext(const char *&p, const char *end, char (&out)[4]) {
+    if (*p != '\\') {
+        out[0] = *p++;
+        return 1;
+    }
+    ++p;
+    const char e = *p++;
+    switch (e) {
+        case 'b': out[0] = '\b'; return 1;
+        case 'f': out[0] = '\f'; return 1;
+        case 'n': out[0] = '\n'; return 1;
+        case 'r': out[0] = '\r'; return 1;
+        case 't': out[0] = '\t'; return 1;
+        case 'u': break;
+        default: out[0] = e; return 1;  // " \ /
+    }
+    unsigned cp = hex4(p);
+    p += 4;
+    if (cp >= 0xD800 && cp < 0xE000) {
+        // A pair (a high surrogate then a low one) is one code point: "😀".
+        unsigned lo = 0;
+        if (cp < 0xDC00 && end - p >= 6 && p[0] == '\\' && p[1] == 'u') lo = hex4(p + 2);
+        if (lo >= 0xDC00 && lo < 0xE000) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            p += 6;
+        } else {
+            cp = 0xFFFD;
+        }
+    }
+    size_t n = 0;
+    putUtf8(out, sizeof(out), n, cp);
+    return n;
+}
+
+}  // namespace
+
 std::string_view Value::text(char *buf, size_t cap) const {
     if (cap == 0) return {};
     buf[0] = '\0';
@@ -227,41 +271,11 @@ std::string_view Value::text(char *buf, size_t cap) const {
     const size_t room = cap - 1;
     size_t n = 0;
     while (p < end) {
-        if (*p != '\\') {
-            if (n == room) break;
-            buf[n++] = *p++;
-            continue;
-        }
-        ++p;
-        const char e = *p++;
-        char c = 0;
-        switch (e) {
-            case 'b': c = '\b'; break;
-            case 'f': c = '\f'; break;
-            case 'n': c = '\n'; break;
-            case 'r': c = '\r'; break;
-            case 't': c = '\t'; break;
-            case 'u': {
-                unsigned cp = hex4(p);
-                p += 4;
-                // A surrogate pair: 😀
-                if (cp >= 0xD800 && cp < 0xDC00 && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
-                    const unsigned lo = hex4(p + 2);
-                    if (lo >= 0xDC00 && lo < 0xE000) {
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        p += 6;
-                    }
-                }
-                if (!putUtf8(buf, room, n, cp)) {
-                    buf[n] = '\0';
-                    return std::string_view(buf, n);
-                }
-                continue;
-            }
-            default: c = e; break;  // " \ /
-        }
-        if (n == room) break;
-        buf[n++] = c;
+        char ch[4];
+        const size_t len = decodeNext(p, end, ch);
+        if (len > room - n) break;  // cut before a character that does not fit whole
+        std::memcpy(buf + n, ch, len);
+        n += len;
     }
     buf[n] = '\0';
     return std::string_view(buf, n);
@@ -271,21 +285,88 @@ bool Value::equals(std::string_view s) const {
     if (type_ != Type::String) return false;
     const std::string_view inner = raw_.substr(1, raw_.size() - 2);
     if (inner.find('\\') == std::string_view::npos) return inner == s;
-    char buf[256];
-    if (s.size() >= sizeof(buf)) return false;
-    return text(buf) == s;
+    const char *p = inner.data();
+    const char *end = p + inner.size();
+    size_t i = 0;
+    while (p < end) {
+        char ch[4];
+        const size_t len = decodeNext(p, end, ch);
+        if (len > s.size() - i || std::memcmp(ch, s.data() + i, len) != 0) return false;
+        i += len;
+    }
+    return i == s.size();
+}
+
+namespace {
+
+// The next member (key, value) or item (value) of the object or array whose inside is [p, end).
+bool nextMember(const char *&p, const char *end, Value &key, Value &val) {
+    p = skipSpace(p, end);
+    if (p >= end) return false;
+    if (!scan(p, end, key, 1) || !key.isString()) return false;
+    p = skipSpace(p, end);
+    if (p >= end || *p != ':') return false;
+    ++p;
+    if (!scan(p, end, val, 1)) return false;
+    p = skipSpace(p, end);
+    if (p < end && *p == ',') ++p;
+    return true;
+}
+
+bool nextItem(const char *&p, const char *end, Value &val) {
+    p = skipSpace(p, end);
+    if (p >= end) return false;
+    if (!scan(p, end, val, 1)) return false;
+    p = skipSpace(p, end);
+    if (p < end && *p == ',') ++p;
+    return true;
+}
+
+}  // namespace
+
+void Value::forEachMember(FunctionRef<void(const Value &, const Value &)> fn) const {
+    if (type_ != Type::Object) return;
+    const char *p = raw_.data() + 1;
+    const char *end = raw_.data() + raw_.size() - 1;  // the closing brace
+    Value key, val;
+    while (nextMember(p, end, key, val)) fn(key, val);
+}
+
+void Value::forEachItem(FunctionRef<void(const Value &)> fn) const {
+    if (type_ != Type::Array) return;
+    const char *p = raw_.data() + 1;
+    const char *end = raw_.data() + raw_.size() - 1;  // the closing bracket
+    Value val;
+    while (nextItem(p, end, val)) fn(val);
 }
 
 Value Value::get(std::string_view key) const {
-    Value found;
-    bool done = false;
-    forEachMember([&](const Value &k, const Value &v) {
-        if (!done && k.equals(key)) {
-            found = v;
-            done = true;
+    if (type_ != Type::Object) return {};
+    const char *p = raw_.data() + 1;
+    const char *end = raw_.data() + raw_.size() - 1;
+    Value k, v;
+    while (nextMember(p, end, k, v)) {
+        if (k.equals(key)) return v;  // the first, as before
+    }
+    return {};
+}
+
+void appendString(std::string &out, std::string_view s) {
+    static const char kHex[] = "0123456789abcdef";
+    out.push_back('"');
+    for (const char c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (u < 0x20) {
+            const char esc[] = {'\\', 'u', '0', '0', kHex[u >> 4], kHex[u & 15]};
+            out.append(esc, sizeof(esc));
+        } else {
+            out.push_back(c);
         }
-    });
-    return found;
+    }
+    out.push_back('"');
 }
 
 }  // namespace yad::json

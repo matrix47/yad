@@ -1,4 +1,5 @@
 #include "yad/net_proto.hpp"
+#include "yad/text_buf.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -370,6 +371,16 @@ ParsedUrl ParsedUrl::parse(const std::string &raw, bool forWebSocket) {
     return out;
 }
 
+// "<method> <path> HTTP/1.1\r\nHost: <host>[:<port>]", the port only when not the default.
+static void appendRequestStart(std::string &out, std::string_view method, const ParsedUrl &url) {
+    out.append(method).append(" ").append(url.path).append(" HTTP/1.1\r\nHost: ").append(url.host);
+    if ((url.isTls && url.port != 443) || (!url.isTls && url.port != 80)) {
+        char port[8];
+        std::snprintf(port, sizeof(port), ":%u", static_cast<unsigned>(url.port));
+        out.append(port);
+    }
+}
+
 void appendHttpRequest(std::string &out,
                        std::string_view method,
                        const ParsedUrl &url,
@@ -378,12 +389,8 @@ void appendHttpRequest(std::string &out,
                        std::string_view extraHeaders,
                        std::string_view body,
                        const char *contentType) {
-    out.append(method).append(" ").append(url.path).append(" HTTP/1.1\r\nHost: ").append(url.host);
+    appendRequestStart(out, method, url);
     char num[24];
-    if ((url.isTls && url.port != 443) || (!url.isTls && url.port != 80)) {
-        std::snprintf(num, sizeof(num), ":%u", static_cast<unsigned>(url.port));
-        out.append(num);
-    }
     if (acceptGzip) out.append("\r\nAccept-Encoding: gzip");
     out.append(keepAlive ? "\r\nConnection: keep-alive" : "\r\nConnection: close");
     out.append("\r\nUser-Agent: yad/1.0\r\n");
@@ -407,7 +414,19 @@ struct HttpResponseParser::GzipCtx {
     bool inited = false;  // inflateInit2 done; reused with inflateReset
 #endif
     bool active = false;  // in the middle of a body
+    bool done = false;    // the body's gzip stream reached its end
 };
+
+#ifdef YAD_HAS_ZLIB
+bool HttpResponseParser::gzipReady() {
+    if (!gzipCtx_) gzipCtx_ = new GzipCtx();
+    if (!gzipCtx_->inited) {
+        if (::inflateInit2(&gzipCtx_->zs, 15 + 16) != Z_OK) return false;
+        gzipCtx_->inited = true;
+    }
+    return true;
+}
+#endif
 
 HttpResponseParser::HttpResponseParser() { buf_.reserve(320); }  // a node_exporter reply's headers
 
@@ -434,13 +453,15 @@ void HttpResponseParser::reset() {
         ::inflateReset(&gzipCtx_->zs);
         gzipCtx_->active = false;
     }
+    if (gzipCtx_) gzipCtx_->done = false;
 #endif
     buf_.clear();
     headerEndMatch_ = 0;
     gzRawBuf_.clear();
     chunkState_ = ChunkState::SizeLine;
     chunkRemaining_ = 0;
-    chunkLineLen_ = 0;
+    chunkSizeDigits_ = false;
+    chunkSizeExt_ = false;
     crlfLeft_ = 0;
     trailerLineLen_ = 0;
 }
@@ -448,11 +469,7 @@ void HttpResponseParser::reset() {
 void HttpResponseParser::prepareGzip(size_t compressedBytes) {
 #ifdef YAD_HAS_ZLIB
     (void)compressedBytes;
-    if (!gzipCtx_) gzipCtx_ = new GzipCtx();
-    if (!gzipCtx_->inited) {
-        if (::inflateInit2(&gzipCtx_->zs, 15 + 16) != Z_OK) return;
-        gzipCtx_->inited = true;
-    }
+    if (!gzipReady()) return;
     // zlib allocates its window on the first output.
     char out[16];
     gzipCtx_->zs.next_in = const_cast<Bytef *>(kTinyGzip);
@@ -471,36 +488,35 @@ void HttpResponseParser::prepareGzip(size_t compressedBytes) {
 void HttpResponseParser::emitBody(const char *data,
                                   size_t len,
                                   FunctionRef<void(const char *, size_t)> onBodyChunk) {
-    if (!data || len == 0 || !onBodyChunk) return;
+    if (!data || len == 0) return;
     wireBytes_ += len;
     if (!gzipEncoded_) {
-        onBodyChunk(data, len);
+        if (onBodyChunk) onBodyChunk(data, len);
         return;
     }
 #ifdef YAD_HAS_ZLIB
-    if (!gzipCtx_) gzipCtx_ = new GzipCtx();  // without prepareGzip
-    if (!gzipCtx_->inited) {
-        if (::inflateInit2(&gzipCtx_->zs, 15 + 16) != Z_OK) {
-            state_ = State::Error;
-            return;
-        }
-        gzipCtx_->inited = true;
+    if (!gzipReady()) {  // (made here without prepareGzip)
+        state_ = State::Error;
+        return;
     }
+    if (gzipCtx_->done) return;  // bytes after the end of the stream
     gzipCtx_->active = true;
     gzipCtx_->zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data));
     gzipCtx_->zs.avail_in = static_cast<uInt>(len);
     char outBuf[4096];
-    while (gzipCtx_->zs.avail_in > 0) {
+    // Until the input is used up and zlib has nothing more to give: a full output buffer means
+    // there may be more output pending even when the input is gone.
+    int rc = Z_OK;
+    do {
         gzipCtx_->zs.next_out = reinterpret_cast<Bytef *>(outBuf);
         gzipCtx_->zs.avail_out = sizeof(outBuf);
-        const int rc = ::inflate(&gzipCtx_->zs, Z_NO_FLUSH);
+        rc = ::inflate(&gzipCtx_->zs, Z_NO_FLUSH);
         const size_t have = sizeof(outBuf) - gzipCtx_->zs.avail_out;
-        if (have > 0) {
-            onBodyChunk(outBuf, have);
-        }
+        if (have > 0 && onBodyChunk) onBodyChunk(outBuf, have);
         if (rc == Z_STREAM_END) {
             ::inflateReset(&gzipCtx_->zs);
             gzipCtx_->active = false;
+            gzipCtx_->done = true;
             break;
         }
         if (rc != Z_OK && rc != Z_BUF_ERROR) {
@@ -509,7 +525,7 @@ void HttpResponseParser::emitBody(const char *data,
             state_ = State::Error;
             break;
         }
-    }
+    } while (rc == Z_OK && (gzipCtx_->zs.avail_in > 0 || gzipCtx_->zs.avail_out == 0));
 #else
     if (gzRawBuf_.size() + len > 262144u) {
         state_ = State::Error;
@@ -538,6 +554,15 @@ void HttpResponseParser::finishBody(FunctionRef<void(const char *, size_t)> onBo
     }
 #else
     (void)onBodyChunk;
+    // A gzip body that stopped before the end of its stream is truncated.
+    if (gzipEncoded_ && state_ != State::Error && wireBytes_ > 0 && !(gzipCtx_ && gzipCtx_->done)) {
+        if (gzipCtx_ && gzipCtx_->active) {
+            ::inflateReset(&gzipCtx_->zs);
+            gzipCtx_->active = false;
+        }
+        state_ = State::Error;
+        return;
+    }
 #endif
     if (state_ != State::Error) {
         state_ = State::Done;
@@ -545,24 +570,6 @@ void HttpResponseParser::finishBody(FunctionRef<void(const char *, size_t)> onBo
 }
 
 namespace {
-
-char lowerChar(char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
-
-bool equalsNoCase(std::string_view a, std::string_view lowerB) {
-    if (a.size() != lowerB.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (lowerChar(a[i]) != lowerB[i]) return false;
-    }
-    return true;
-}
-
-bool containsNoCase(std::string_view hay, std::string_view lowerNeedle) {
-    if (lowerNeedle.size() > hay.size()) return false;
-    for (size_t i = 0; i + lowerNeedle.size() <= hay.size(); ++i) {
-        if (equalsNoCase(hay.substr(i, lowerNeedle.size()), lowerNeedle)) return true;
-    }
-    return false;
-}
 
 constexpr size_t kMaxHeaderBytes = 16384;
 
@@ -583,12 +590,16 @@ bool HttpResponseParser::parseHeaders() {
 
         if (firstLine) {
             firstLine = false;
+            // "HTTP/1.1 200 OK": exactly three digits.
             const size_t sp = line.find(' ');
-            if (sp != std::string_view::npos) {
-                int code = 0;
-                for (size_t i = sp + 1; i < line.size() && line[i] >= '0' && line[i] <= '9'; ++i) code = code * 10 + (line[i] - '0');
-                statusCode_ = code;
+            if (sp == std::string_view::npos || line.size() < sp + 4) return false;
+            int code = 0;
+            for (size_t i = sp + 1; i < sp + 4; ++i) {
+                if (line[i] < '0' || line[i] > '9') return false;
+                code = code * 10 + (line[i] - '0');
             }
+            if (line.size() > sp + 4 && line[sp + 4] != ' ') return false;
+            statusCode_ = code;
             continue;
         }
 
@@ -602,8 +613,15 @@ bool HttpResponseParser::parseHeaders() {
             bodyMode_ = BodyMode::Chunked;
         } else if (equalsNoCase(key, "content-length") && bodyMode_ != BodyMode::Chunked) {
             bodyMode_ = BodyMode::ContentLength;
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+            if (val.empty()) return false;
             size_t n = 0;
-            for (size_t i = 0; i < val.size() && val[i] >= '0' && val[i] <= '9'; ++i) n = n * 10 + static_cast<size_t>(val[i] - '0');
+            for (const char c : val) {
+                if (c < '0' || c > '9') return false;
+                const size_t d = static_cast<size_t>(c - '0');
+                if (n > (SIZE_MAX - d) / 10) return false;
+                n = n * 10 + d;
+            }
             contentLength_ = n;
         } else if (equalsNoCase(key, "content-encoding") && containsNoCase(val, "gzip")) {
             gzipEncoded_ = true;
@@ -636,16 +654,32 @@ void HttpResponseParser::consumeBody(const char *p, size_t n, FunctionRef<void(c
     while (i < n && state_ == State::Body) {
         switch (chunkState_) {
             case ChunkState::SizeLine: {
+                // Hex digits, then optional whitespace and ";extensions" (skipped), then CRLF.
                 const char c = p[i++];
                 if (c == '\n') {
-                    chunkLine_[chunkLineLen_] = '\0';
-                    if (char *semi = std::strchr(chunkLine_, ';')) *semi = '\0';
-                    chunkRemaining_ = static_cast<size_t>(std::strtoull(chunkLine_, nullptr, 16));
-                    chunkLineLen_ = 0;
+                    if (!chunkSizeDigits_) {
+                        state_ = State::Error;
+                        break;
+                    }
+                    chunkSizeDigits_ = false;
+                    chunkSizeExt_ = false;
                     trailerLineLen_ = 0;
                     chunkState_ = chunkRemaining_ == 0 ? ChunkState::Trailer : ChunkState::Data;
-                } else if (c != '\r' && chunkLineLen_ < sizeof(chunkLine_) - 1) {
-                    chunkLine_[chunkLineLen_++] = c;
+                } else if (c == '\r' || chunkSizeExt_) {
+                    // the line end, or an extension
+                } else if (c == ';' || ((c == ' ' || c == '\t') && chunkSizeDigits_)) {
+                    chunkSizeExt_ = true;
+                } else {
+                    int d = -1;
+                    if (c >= '0' && c <= '9') d = c - '0';
+                    else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+                    else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+                    if (d < 0 || chunkRemaining_ > (SIZE_MAX - static_cast<size_t>(d)) / 16) {
+                        state_ = State::Error;
+                        break;
+                    }
+                    chunkRemaining_ = chunkRemaining_ * 16 + static_cast<size_t>(d);
+                    chunkSizeDigits_ = true;
                 }
                 break;
             }
@@ -660,10 +694,19 @@ void HttpResponseParser::consumeBody(const char *p, size_t n, FunctionRef<void(c
                 }
                 break;
             }
-            case ChunkState::CrLfAfterData:
-                ++i;
-                if (--crlfLeft_ == 0) chunkState_ = ChunkState::SizeLine;
+            case ChunkState::CrLfAfterData: {
+                // CRLF (or a bare LF) after the chunk's data.
+                const char c = p[i++];
+                if (c == '\r' && crlfLeft_ == 2) {
+                    crlfLeft_ = 1;
+                } else if (c == '\n') {
+                    crlfLeft_ = 0;
+                    chunkState_ = ChunkState::SizeLine;
+                } else {
+                    state_ = State::Error;
+                }
                 break;
+            }
             case ChunkState::Trailer: {
                 const char c = p[i++];
                 if (c == '\n') {
@@ -714,8 +757,12 @@ HttpResponseParser::State HttpResponseParser::feed(
             }
             break;
         }
-        parseHeaders();
+        const bool headersOk = parseHeaders();
         buf_.clear();
+        if (!headersOk) {
+            state_ = State::Error;
+            return state_;
+        }
         data += i;
         len -= i;
         state_ = State::Body;
@@ -739,6 +786,9 @@ void HttpResponseParser::finishEof(FunctionRef<void(const char *, size_t)> onBod
 }
 
 // ---------------- WebSocketFramer ----------------
+
+// The largest message accepted (Home Assistant's are a few KB; a full state dump is far below).
+static constexpr uint64_t kMaxMessageBytes = 4u * 1024u * 1024u;
 
 void WebSocketFramer::reset() {
     state_ = State::Handshake;
@@ -765,12 +815,7 @@ void WebSocketFramer::appendUpgradeRequest(std::string &out, const ParsedUrl &ur
         key[k++] = (i + 2 < 16) ? kTbl[v & 0x3F] : '=';
     }
     key[k] = '\0';
-    out.append("GET ").append(url.path).append(" HTTP/1.1\r\nHost: ").append(url.host);
-    if ((url.isTls && url.port != 443) || (!url.isTls && url.port != 80)) {
-        char port[8];
-        std::snprintf(port, sizeof(port), ":%u", static_cast<unsigned>(url.port));
-        out.append(port);
-    }
+    appendRequestStart(out, "GET", url);
     out.append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
         .append(key)
         .append("\r\nSec-WebSocket-Version: 13\r\n\r\n");
@@ -861,9 +906,19 @@ void WebSocketFramer::feed(const char *data,
             hdrSize += 4;
         }
 
-        if (avail < hdrSize + payloadLen) {
+        // No message yad reads comes near this; anything bigger (or a length with the reserved top
+        // bit) is a broken or hostile stream, and must not wrap the size arithmetic below.
+        if (payloadLen > kMaxMessageBytes) {
+            state_ = State::Error;
+            break;
+        }
+        if (avail - hdrSize < payloadLen) {
             // Make room for the rest of this frame up front, not in steps as it arrives.
-            rxBuf_.reserve(pos + hdrSize + static_cast<size_t>(payloadLen));
+            if (pos > 0) {
+                rxBuf_.erase(0, pos);
+                pos = 0;
+            }
+            rxBuf_.reserve(hdrSize + static_cast<size_t>(payloadLen));
             break;
         }
 
@@ -894,6 +949,10 @@ void WebSocketFramer::feed(const char *data,
                 fragBuf_.assign(payload.data(), payload.size());
             }
         } else if (opcode == 0x0) {
+            if (fragBuf_.size() + payload.size() > kMaxMessageBytes) {
+                state_ = State::Error;
+                break;
+            }
             fragBuf_.append(payload.data(), payload.size());
             if (fin) {
                 largest_ = std::max(largest_, fragBuf_.size());

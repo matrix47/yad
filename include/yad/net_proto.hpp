@@ -53,6 +53,7 @@ public:
 private:
     enum class BodyMode { Unknown, ContentLength, Chunked, UntilEof };
     struct GzipCtx;
+    bool gzipReady();  // with zlib: the inflater, made and set up on first use; false when zlib refuses
 
     bool parseHeaders();
     void consumeBody(const char *data, size_t len, FunctionRef<void(const char *, size_t)> onBodyChunk);
@@ -77,8 +78,8 @@ private:
     enum class ChunkState { SizeLine, Data, CrLfAfterData, Trailer };
     ChunkState chunkState_ = ChunkState::SizeLine;
     size_t chunkRemaining_ = 0;
-    char chunkLine_[24] = {};  // the size line (extensions cut)
-    uint8_t chunkLineLen_ = 0;
+    bool chunkSizeDigits_ = false;  // the size line has its first hex digit
+    bool chunkSizeExt_ = false;     // past the size: whitespace or ";extension" until the line end
     uint8_t crlfLeft_ = 0;
     size_t trailerLineLen_ = 0;
 };
@@ -125,5 +126,27 @@ private:
     uint8_t fragOpcode_ = 0;
     size_t largest_ = 0;
 };
+
+// A fixed table of DNS answers, one entry per host (both platforms' resolvers). Entry has
+// char host[] ("" = free), uint64_t usedMs and bool inflight. Returns the host's entry; with
+// create, a free or else the least recently used one not being looked up, cleared and named host.
+// nullptr when there is none, and for an empty or too long name.
+template <typename Entry, size_t Count>
+Entry *hostTableEntry(Entry (&table)[Count], std::string_view host, bool create) {
+    if (host.empty() || host.size() >= sizeof(Entry::host)) return nullptr;
+    Entry *victim = nullptr;
+    for (Entry &e : table) {
+        if (e.host[0] != '\0' && host == e.host) return &e;
+        if (!create || e.inflight) continue;
+        if (!victim || (e.host[0] == '\0' && victim->host[0] != '\0') ||
+            (victim->host[0] != '\0' && e.usedMs < victim->usedMs)) {
+            victim = &e;
+        }
+    }
+    if (!victim) return nullptr;
+    *victim = Entry{};
+    host.copy(victim->host, host.size());
+    return victim;
+}
 
 }  // namespace yad

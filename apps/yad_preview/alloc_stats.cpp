@@ -4,6 +4,8 @@
 #include <execinfo.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,8 +44,10 @@ PhaseTotals g_totals[static_cast<int>(Phase::Count)];
 
 // Call sites: the raw return addresses of each allocation, in a fixed table so that recording
 // allocates nothing. Symbolized only when printed.
-constexpr int kDepth = 12;
-constexpr int kSkip = 2;  // count() and operator new
+// Nothing skipped: with optimization the hooks are inlined into malloc / operator new, so a fixed
+// skip would drop the caller. Printing shows yad's frames only, which leaves the hooks out.
+constexpr int kDepth = 16;
+constexpr int kSkip = 0;
 struct Site {
     uint64_t hash = 0;
     Phase phase = Phase::Idle;
@@ -85,10 +89,12 @@ void recordSite(Phase phase, size_t n) {
 void count(size_t n) {
     if (!t_counting || t_inHook) return;
     t_inHook = true;
+    const int savedErrno = errno;  // backtrace() may set it; the allocation must not
     PhaseTotals &t = g_totals[static_cast<int>(t_phase)];
     ++t.allocs;
     t.bytes += n;
     if (g_recordSites) recordSite(t_phase, n);
+    errno = savedErrno;
     t_inHook = false;
 }
 
@@ -352,7 +358,7 @@ void *malloc(size_t n) {
     return __libc_malloc(n);
 }
 void *calloc(size_t count, size_t size) {
-    allocstats::countRaw(count * size);
+    allocstats::countRaw(size != 0 && count > SIZE_MAX / size ? SIZE_MAX : count * size);
     return __libc_calloc(count, size);
 }
 void *realloc(void *p, size_t n) {
@@ -361,9 +367,10 @@ void *realloc(void *p, size_t n) {
 }
 void free(void *p) { __libc_free(p); }
 int posix_memalign(void **out, size_t align, size_t n) {
+    if (align < sizeof(void *) || (align & (align - 1)) != 0) return EINVAL;
     allocstats::countRaw(n);
     void *p = __libc_memalign(align, n);
-    if (!p) return 12;  // ENOMEM
+    if (!p) return ENOMEM;
     *out = p;
     return 0;
 }

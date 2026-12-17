@@ -27,7 +27,6 @@ static constexpr bool kScrapeGzip = false;
 static constexpr bool kScrapeGzip = true;
 #endif
 // Weak 2.4 GHz links (-75 dBm) collapse with 4 simultaneous response bursts; 2 in flight is clean.
-static constexpr int kMaxConcurrentScrapes = 2;
 
 // Home Assistant connection setup: DNS + TCP + TLS + WebSocket upgrade + auth. Without it an
 // unanswered SYN (e.g. a VPN route to a dead peer) keeps the stream "connecting" for the
@@ -205,8 +204,8 @@ void YadEngine::setConfig(DashboardConfig config) {
     haProto_.useKeys(view_.keyTable());
     setupExporters();
     setupHa();
-    // Each exporter holds at most two streams (a request and an idle keep-alive one), HA one.
-    streams_.fill(platform_, 2 * exporters_.size() + (haEnabled_ ? 1 : 0));
+    // Each exporter holds one stream at most (a request's, or an idle keep-alive one), HA one.
+    streams_.fill(platform_, exporters_.size() + (haEnabled_ ? 1 : 0));
     setupPipeWire();
     hasLocalSample_ = false;
 }
@@ -224,6 +223,13 @@ static std::string trimLower(std::string_view sv) {
     return s;
 }
 
+// The host a card reads from ("node_exporter", else "source_host"), trimmed and lowercased; "" or
+// "local" for this machine.
+static std::string columnHost(const ColumnConfig &col) {
+    const ParamMap &p = col.cardParams;
+    return trimLower(p.contains("node_exporter") ? p.getText("node_exporter") : p.getText("source_host"));
+}
+
 static bool columnTargetsExporter(const ColumnConfig &col,
                                   const std::string &exporterName,
                                   bool isDefaultFallback,
@@ -238,8 +244,7 @@ static bool columnTargetsExporter(const ColumnConfig &col,
         !p.contains("node_exporter") && !p.contains("source_host") && p.getString("source").empty()) {
         return false;
     }
-    std::string host = p.contains("node_exporter") ? p.getString("node_exporter") : p.getString("source_host");
-    host = trimLower(host);
+    const std::string host = columnHost(col);
     const std::string nameLower = trimLower(exporterName);
     if (!host.empty() && host != "local") {
         return host == nameLower;
@@ -274,15 +279,9 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
                 if (ct == "net_activity") {
                     needNet = true;
                     const std::string spec = trimLower(col.cardParams.getString("iface", "eth0"));
-                    size_t pos = 0;
-                    while (pos <= spec.size()) {
-                        const size_t sep = spec.find_first_of("+,", pos);
-                        if (trimLower(spec.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos)) == "ip") {
-                            needNetstat = true;
-                        }
-                        if (sep == std::string::npos) break;
-                        pos = sep + 1;
-                    }
+                    forEachSplit(spec, "+,", [&](std::string_view item) {
+                        if (item == "ip") needNetstat = true;
+                    });
                 } else if (ct == "disk_activity") {
                     needDiskInfo = true;  // diskstats: byte counters + node_disk_info serial/rotational
                 } else if (ct == "btop_bar") {
@@ -408,18 +407,20 @@ void YadEngine::setupExporters() {
         streams_.put(ex->keepAliveStream);
     }
     exporters_.clear();
-    scratchFree_.clear();
-    for (auto &s : scratch_) scratchFree_.push_back(s.get());
+    for (auto &slot : slots_) {
+        if (slot) slot->inUse = false;
+    }
 
     if (localSys_) {
         localSys_->setDiskSums(collectDiskSums(config_, std::string(), [](const ColumnConfig &col) {
-            const ParamMap &p = col.cardParams;
-            const std::string host = trimLower(p.contains("node_exporter") ? p.getString("node_exporter")
-                                                                          : p.getString("source_host"));
+            const std::string host = columnHost(col);
             return host.empty() || host == "local";
         }));
     }
 
+    // Room made now, in the slots scrapes share: the longest request and the gzip inflater.
+    size_t longestRequest = 0;
+    std::string scratchReq;
     for (size_t i = 0; i < config_.nodeExporters.size(); ++i) {
         const auto &t = config_.nodeExporters[i];
         if (t.urls.empty()) continue;
@@ -427,32 +428,26 @@ void YadEngine::setupExporters() {
         job->target = t;
         const bool isDefaultFallback = (!localSys_ && i == 0);
         const std::string collectQs = buildCollectSuffix(config_, t.name, isDefaultFallback, localSys_ != nullptr);
-        job->filteredUrls.reserve(t.urls.size());
+        job->parsedUrls.reserve(t.urls.size());
+        job->parsedFilteredUrls.reserve(t.urls.size());
         for (const auto &u : t.urls) {
-            const ParsedUrl pu = ParsedUrl::parse(u, false);
+            const ParsedUrl &pu = job->parsedUrls.emplace_back(ParsedUrl::parse(u, false));
+            ParsedUrl &fu = job->parsedFilteredUrls.emplace_back(pu);
             if (t.collectFilter && pu.valid && pu.path.find('?') == std::string::npos &&
                 (pu.path == "/metrics" ||
                  (pu.path.size() >= 8 && pu.path.compare(pu.path.size() - 8, 8, "/metrics") == 0))) {
-                job->filteredUrls.push_back(u + collectQs);
-            } else {
-                job->filteredUrls.push_back(u);
+                fu.path += collectQs;
             }
         }
         job->useFiltered = t.collectFilter;
-        for (const auto &u : t.urls) job->parsedUrls.push_back(ParsedUrl::parse(u, false));
-        for (const auto &u : job->filteredUrls) job->parsedFilteredUrls.push_back(ParsedUrl::parse(u, false));
-        // Room made now: the longest request, the host's counters and the gzip inflater.
-        size_t longestRequest = 0;
         for (const auto *list : {&job->parsedUrls, &job->parsedFilteredUrls}) {
             for (const auto &pu : *list) {
-                std::string req;
-                appendHttpRequest(req, "GET", pu, kScrapeGzip, true);
-                longestRequest = std::max(longestRequest, req.size());
+                scratchReq.clear();
+                appendHttpRequest(scratchReq, "GET", pu, kScrapeGzip, true);
+                longestRequest = std::max(longestRequest, scratchReq.size());
             }
         }
-        job->txPending.reserve(longestRequest);
-        job->parser.reserve(6, 8);
-        if (kScrapeGzip) job->http.prepareGzip(20480);
+        job->parser.reserve(6, 8);  // the host's counters
         const std::string pfx = (t.name.empty() || t.name == "default") ? std::string() : (t.name + ".");
         job->parser.setPrefix(pfx);
         // Its results: the keys under its prefix, or every key for an exporter that also writes
@@ -467,25 +462,34 @@ void YadEngine::setupExporters() {
         job->parser.setDiskSums(job->diskSums);
         exporters_.push_back(std::move(job));
     }
-    while (!exporters_.empty() && scratch_.size() < static_cast<size_t>(kMaxConcurrentScrapes)) {
-        scratch_.push_back(std::make_unique<NodeExporterScratch>());
-        scratchFree_.push_back(scratch_.back().get());
+    for (auto &slot : slots_) {
+        if (exporters_.empty()) {
+            slot.reset();
+            continue;
+        }
+        if (!slot) {
+            slot = std::make_unique<ScrapeSlot>();
+            if (kScrapeGzip) slot->http.prepareGzip(20480);
+        }
+        if (slot->txPending.capacity() < longestRequest) slot->txPending.reserve(longestRequest);
     }
     updateExporterUsageForCurrentPage(platform_.nowMs());
 }
 
-NodeExporterScratch *YadEngine::takeScratch() {
-    if (scratchFree_.empty()) {  // more scrapes in flight than kMaxConcurrentScrapes: not expected
-        scratch_.push_back(std::make_unique<NodeExporterScratch>());
-        return scratch_.back().get();
+YadEngine::ScrapeSlot *YadEngine::takeSlot() {
+    for (auto &slot : slots_) {
+        if (slot && !slot->inUse) {
+            slot->inUse = true;
+            return slot.get();
+        }
     }
-    NodeExporterScratch *s = scratchFree_.back();
-    scratchFree_.pop_back();
-    return s;
+    return nullptr;  // kMaxConcurrentScrapes in flight
 }
 
-void YadEngine::putScratch(NodeExporterScratch *s) {
-    if (s) scratchFree_.push_back(s);
+void YadEngine::endScrape(ExporterJob &ex) {
+    ex.parser.releaseScratch();
+    if (ex.slot) ex.slot->inUse = false;
+    ex.slot = nullptr;
 }
 
 void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
@@ -524,14 +528,12 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
                 // hosts, so a host keeps little: its counters and room for a request.)
                 ex.parser.forgetHistory();
                 ex.hasWarmedDelta = false;
-                ex.staged.clear();
-                ex.txPending.clear();
             }
             if (ex.active) {
                 if (ex.stream) {
                     streams_.put(ex.stream);
                 }
-                putScratch(ex.parser.releaseScratch());
+                endScrape(ex);
                 ex.active = false;
                 ex.reusedKeepAlive = false;
             }
@@ -703,7 +705,7 @@ void YadEngine::setupPipeWire() {
 }
 
 void YadEngine::stepExporters(uint64_t nowMs) {
-    auto finalizePollIfDone = [&](size_t idx, ExporterJob &ex, const std::vector<std::string> &urls) -> bool {
+    auto finalizePollIfDone = [&](size_t idx, ExporterJob &ex, const std::vector<ParsedUrl> &urls) -> bool {
         if (ex.stream || ex.urlIndex < urls.size()) return false;
         const uint64_t doneMs = platform_.nowMs();
         ex.active = false;
@@ -712,7 +714,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                                    : 0u;
         ex.lastDurationMs = durMs;
         ex.lastParseMs = ex.curParseMs;
-        ex.lastBytes = ex.http.wireBytesReceived() > 0 ? ex.http.wireBytesReceived() : ex.curBytes;
+        ex.lastBytes = ex.slot->http.wireBytesReceived() > 0 ? ex.slot->http.wireBytesReceived() : ex.curBytes;
         ex.lastCompleteMs = doneMs;
         ex.lastReused = (ex.connStartMs == 0);
         ex.lastConnectMs = (ex.connStartMs > 0 && ex.connOpenMs >= ex.connStartMs)
@@ -733,8 +735,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 const bool defaultFallback = (!localSys_ && idx == 0);
                 ex.staged.clear();
                 ex.parser.endPoll(doneMs / 1000.0, ex.staged, defaultFallback);  // filtered like every poll
-                snapshot_.mergeFrom(ex.staged);
-                ex.staged.clear();
+                snapshot_.mergeFrom(ex.staged);  // kept: the keys to erase if the host goes stale
                 ex.hasWarmedDelta = true;
                 ++ex.pollCount;
                 ex.scheduled = true;
@@ -794,7 +795,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 ex.scheduledAtMs = doneMs + std::min(kExporterRetryMaxMs, kExporterRetryMinMs << shift);
             }
         }
-        putScratch(ex.parser.releaseScratch());
+        endScrape(ex);
         return true;
     };
 
@@ -809,6 +810,8 @@ void YadEngine::stepExporters(uint64_t nowMs) {
         if (!ex.active) {
             if (!ex.usedOnCurrentPage || !ex.scheduled) continue;
             if (iterNowMs < ex.scheduledAtMs || activeCount >= kMaxConcurrentScrapes) continue;
+            ex.slot = takeSlot();
+            if (!ex.slot) continue;
             ex.scheduled = false;
             ex.active = true;
             ++activeCount;
@@ -817,11 +820,44 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             ex.curBytes = 0;
             ex.curParseMs = 0;
             ex.lastStartMs = iterNowMs;
-            ex.parser.beginPoll(takeScratch());
+            ex.parser.beginPoll(&ex.slot->tables);
             streams_.put(ex.stream);
         }
 
-        const auto &urls = ex.useFiltered ? ex.filteredUrls : ex.target.urls;
+        const auto &urls = ex.useFiltered ? ex.parsedFilteredUrls : ex.parsedUrls;
+        // After a response: on to the next URL, or, when the server refused the filtered request
+        // (old node_exporter: 400 on collect[]), all URLs again unfiltered from the first.
+        const auto nextUrl = [&](int code) {
+            if (ex.useFiltered && code == 400) {
+                ex.useFiltered = false;
+                ex.urlIndex = 0;
+                ex.anySuccess = false;
+                ex.curBytes = 0;
+                ex.parser.beginPoll();
+            } else {
+                ++ex.urlIndex;
+            }
+        };
+        // A response ended (fromEof: the server closed the connection): its outcome, the
+        // connection kept for the next poll where it can be, then the next URL.
+        const auto finishResponse = [&](bool fromEof) {
+            const HttpResponseParser &http = ex.slot->http;
+            const bool done = http.state() == HttpResponseParser::State::Done;
+            const int code = http.statusCode();
+            if (done && code >= 200 && code < 300) ex.anySuccess = true;
+            else if (fromEof) ex.lastError.format("eof(%zuB)", http.wireBytesReceived());
+            else if (!done) ex.lastError = "http/gzip decode error";
+            else ex.lastError.format("http %d", code);
+            if (!fromEof && done && http.canKeepAlive() && ex.usedOnCurrentPage) {
+                ex.keepAliveUrl = ex.currentUrl;
+                ex.keepAliveStream = std::move(ex.stream);
+            } else {
+                streams_.put(ex.stream);
+            }
+            ex.reusedKeepAlive = false;
+            nextUrl(code);
+            if (finalizePollIfDone(i, ex, urls)) --activeCount;
+        };
 
         if (!ex.stream) {
             if (finalizePollIfDone(i, ex, urls)) {
@@ -829,21 +865,20 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 continue;
             }
 
-            const std::string &targetUrl = urls[ex.urlIndex];
-            ex.currentUrl = &(ex.useFiltered ? ex.parsedFilteredUrls : ex.parsedUrls)[ex.urlIndex];
+            ex.currentUrl = &urls[ex.urlIndex];
             if (!ex.currentUrl->valid) {
                 ex.lastError = "invalid url";
                 ++ex.urlIndex;
                 if (finalizePollIfDone(i, ex, urls)) --activeCount;
                 continue;
             }
-            ex.http.reset();
-            ex.txPending.clear();
-            appendHttpRequest(ex.txPending, "GET", *ex.currentUrl, kScrapeGzip, true);
+            ex.slot->http.reset();
+            ex.slot->txPending.clear();
+            appendHttpRequest(ex.slot->txPending, "GET", *ex.currentUrl, kScrapeGzip, true);
             ex.reqSentMs = 0;
             ex.firstByteMs = 0;
             const uint64_t timeoutMs = !ex.hasWarmedDelta ? 5500ULL : (ex.currentUrl->isTls ? 5500ULL : 4500ULL);
-            if (ex.keepAliveStream && ex.keepAliveUrl == &targetUrl) {
+            if (ex.keepAliveStream && ex.keepAliveUrl == ex.currentUrl) {
                 ex.stream = std::move(ex.keepAliveStream);
                 ex.reusedKeepAlive = true;
                 ex.connStartMs = 0;
@@ -873,7 +908,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
         if (ex.requestDeadlineMs > 0 && iterNowMs >= ex.requestDeadlineMs) {
             const char *stage = (ex.stream->state() != ITcpTlsStream::State::Open)
                                     ? "deadline(connect)"
-                                    : (ex.http.state() == HttpResponseParser::State::Headers
+                                    : (ex.slot->http.state() == HttpResponseParser::State::Headers
                                            ? "deadline(headers)"
                                            : "deadline(body)");
             const char *streamErr = ex.stream->lastError();
@@ -902,8 +937,8 @@ void YadEngine::stepExporters(uint64_t nowMs) {
         }
         if (ex.connOpenMs == 0) ex.connOpenMs = platform_.nowMs();
 
-        if (!ex.txPending.empty()) {
-            const int nw = ex.stream->write(reinterpret_cast<const uint8_t *>(ex.txPending.data()), ex.txPending.size());
+        if (!ex.slot->txPending.empty()) {
+            const int nw = ex.stream->write(reinterpret_cast<const uint8_t *>(ex.slot->txPending.data()), ex.slot->txPending.size());
             if (nw < 0) {
                 ex.lastError = "write failed";
                 streams_.put(ex.stream);
@@ -915,74 +950,40 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 if (finalizePollIfDone(i, ex, urls)) --activeCount;
                 continue;
             }
-            if (nw > 0) ex.txPending.erase(0, static_cast<size_t>(nw));
+            if (nw > 0) ex.slot->txPending.erase(0, static_cast<size_t>(nw));
         }
-        if (ex.txPending.empty() && ex.reqSentMs == 0) ex.reqSentMs = platform_.nowMs();
+        if (ex.slot->txPending.empty() && ex.reqSentMs == 0) ex.reqSentMs = platform_.nowMs();
 
-        if (ex.txPending.empty()) {
+        if (ex.slot->txPending.empty()) {
             char buf[4096];
             for (int iter = 0; iter < 16; ++iter) {
                 const int nr = ex.stream->read(reinterpret_cast<uint8_t *>(buf), sizeof(buf));
                 if (nr > 0) {
                     const uint64_t t0 = platform_.nowMs();
                     if (ex.firstByteMs == 0) ex.firstByteMs = t0;
-                    const auto hState = ex.http.feed(buf, static_cast<size_t>(nr), [&](const char *chunk, size_t len) {
+                    const auto hState = ex.slot->http.feed(buf, static_cast<size_t>(nr), [&](const char *chunk, size_t len) {
                         ex.curBytes += len;
                         ex.parser.feed(chunk, len);
                     });
                     ex.curParseMs += static_cast<uint32_t>(platform_.nowMs() - t0);
                     if (hState == HttpResponseParser::State::Done || hState == HttpResponseParser::State::Error) {
-                        const int code = ex.http.statusCode();
-                        if (hState == HttpResponseParser::State::Done && code >= 200 && code < 300) {
-                            ex.anySuccess = true;
-                        } else {
-                            if (hState == HttpResponseParser::State::Error) ex.lastError = "http/gzip decode error";
-                            else ex.lastError.format("http %d", code);
-                        }
-                        if (hState == HttpResponseParser::State::Done && ex.http.canKeepAlive() && ex.usedOnCurrentPage) {
-                            ex.keepAliveUrl = &urls[ex.urlIndex];
-                            ex.keepAliveStream = std::move(ex.stream);
-                        } else {
-                            streams_.put(ex.stream);
-                        }
-                        ex.reusedKeepAlive = false;
-                        if (ex.useFiltered && code == 400) {
-                            ex.useFiltered = false;
-                            ex.parser.beginPoll();
-                        } else {
-                            ++ex.urlIndex;
-                        }
-                        if (finalizePollIfDone(i, ex, urls)) --activeCount;
+                        finishResponse(false);
                         break;
                     }
                 } else if (nr < 0) {
-                    if (ex.reusedKeepAlive && ex.curBytes == 0 && ex.http.state() == HttpResponseParser::State::Headers) {
+                    if (ex.reusedKeepAlive && ex.curBytes == 0 && ex.slot->http.state() == HttpResponseParser::State::Headers) {
                         // Server closed idle keep-alive socket; reconnect immediately on same URL!
                         streams_.put(ex.stream);
                         ex.reusedKeepAlive = false;
                         break;
                     }
                     const uint64_t t0 = platform_.nowMs();
-                    ex.http.finishEof([&](const char *chunk, size_t len) {
+                    ex.slot->http.finishEof([&](const char *chunk, size_t len) {
                         ex.curBytes += len;
                         ex.parser.feed(chunk, len);
                     });
                     ex.curParseMs += static_cast<uint32_t>(platform_.nowMs() - t0);
-                    const int code = ex.http.statusCode();
-                    if (ex.http.state() == HttpResponseParser::State::Done && code >= 200 && code < 300) {
-                        ex.anySuccess = true;
-                    } else {
-                        ex.lastError.format("eof(%zuB)", ex.http.wireBytesReceived());
-                    }
-                    streams_.put(ex.stream);
-                    ex.reusedKeepAlive = false;
-                    if (ex.useFiltered && code == 400) {
-                        ex.useFiltered = false;
-                        ex.parser.beginPoll();
-                    } else {
-                        ++ex.urlIndex;
-                    }
-                    if (finalizePollIfDone(i, ex, urls)) --activeCount;
+                    finishResponse(true);
                     break;
                 } else {
                     break;
@@ -993,7 +994,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
         // Half-open keep-alive detection. Evaluated only AFTER draining what's already buffered, so a
         // response that arrived while the main loop was busy rendering is never thrown away. The limit
         // scales with this host's normal TTFB so a slow-but-alive exporter isn't aborted + re-requested.
-        if (ex.stream && ex.reusedKeepAlive && ex.reqSentMs > 0 && ex.http.wireBytesReceived() == 0) {
+        if (ex.stream && ex.reusedKeepAlive && ex.reqSentMs > 0 && ex.slot->http.wireBytesReceived() == 0) {
             const uint64_t kaLimitMs = std::max<uint64_t>(1500, uint64_t{ex.lastTtfbMs} * 3);
             if (platform_.nowMs() >= ex.reqSentMs + kaLimitMs) {
                 ++ex.kaAbortCount;

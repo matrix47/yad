@@ -1,4 +1,5 @@
 #include "yad/posix_platform.hpp"
+#include "yad/text_buf.hpp"
 
 #ifndef YAD_HAVE_PIPEWIRE
 
@@ -45,27 +46,6 @@ static uint64_t steadyNowMs() {
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-static std::string_view trimView(std::string_view s) {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
-    return s;
-}
-
-static bool equalsNoCase(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
-    }
-    return true;
-}
-
-static bool containsNoCase(std::string_view hay, std::string_view needle) {
-    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
-        if (equalsNoCase(hay.substr(i, needle.size()), needle)) return true;
-    }
-    return false;
-}
-
 // Case-insensitive, on views: it runs for every node on every frame.
 static bool matchesNodeFilter(std::string_view nodeName,
                               std::string_view mediaClass,
@@ -88,18 +68,11 @@ static bool matchesNodeFilter(std::string_view nodeName,
     }
 
     // Support '+' or ',' separated substring patterns (matching net_activity / disk_activity syntax).
-    size_t pos = 0;
-    while (pos <= filter.size()) {
-        const size_t sep = filter.find_first_of("+,", pos);
-        const std::string_view pat =
-            trimView(filter.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos));
-        if (!pat.empty() && containsNoCase(name, pat)) {
-            return true;
-        }
-        if (sep == std::string_view::npos) break;
-        pos = sep + 1;
-    }
-    return false;
+    bool hit = false;
+    forEachSplit(filter, "+,", [&](std::string_view pat) {
+        if (!hit && containsNoCase(name, pat)) hit = true;
+    });
+    return hit;
 }
 
 static bool parseProfilerInfo(const struct spa_pod *pod, uint32_t &outXrunCount) {

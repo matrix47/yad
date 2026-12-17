@@ -1,4 +1,5 @@
 #include "yad/posix_platform.hpp"
+#include "yad/net_proto.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -32,7 +33,7 @@ namespace {
 // ---- Shared, non-blocking name resolver -------------------------------------------------
 // getaddrinfo() can block for many seconds (e.g. a VPN-only DNS server that is unreachable),
 // and streams are driven from the caller's event loop (plasmashell's GUI thread in the Plasma
-// applet). Lookups run on a background thread, at most one per host:port at a time, and
+// applet). Lookups run on a background thread, at most one per host at a time, and
 // results are cached briefly so that retries don't queue more lookups (same idea as the
 // yad_dns worker in esp32_platform.cpp).
 
@@ -67,6 +68,11 @@ void toAddrs(const struct addrinfo *res, AddrList &out) {
         std::memcpy(&a.addr, rp->ai_addr, rp->ai_addrlen);
         a.len = rp->ai_addrlen;
     }
+}
+
+void setPort(ResolvedAddr &a, uint16_t port) {
+    if (a.family == AF_INET) reinterpret_cast<sockaddr_in *>(&a.addr)->sin_port = htons(port);
+    else if (a.family == AF_INET6) reinterpret_cast<sockaddr_in6 *>(&a.addr)->sin6_port = htons(port);
 }
 
 // A numeric IPv4 or IPv6 address, without getaddrinfo (which allocates).
@@ -111,7 +117,8 @@ public:
 
     // Returns Ok with the addresses, Failed with an error, or Pending while a lookup runs
     // (asking for one if none is running and the cached result is missing or stale).
-    Result lookup(const char *host, const char *port, AddrList &addrs, const char *&err) {
+    // The addresses come without a port (the caller sets it): one entry serves every port.
+    Result lookup(const char *host, AddrList &addrs, const char *&err) {
         std::lock_guard<std::mutex> lock(mu_);
         if (!workersStarted_) {
             workersStarted_ = true;
@@ -123,7 +130,7 @@ public:
                 }
             }
         }
-        Entry *e = entry(host, port, true);
+        Entry *e = entry(host, true);
         if (!e) return Result::Pending;  // every entry is being looked up
         const uint64_t now = monoMs();
         e->usedMs = now;
@@ -145,7 +152,6 @@ public:
 private:
     struct Entry {
         char host[kHostMax] = {};  // "" = free
-        char port[8] = {};
         bool inflight = false;
         bool claimed = false;  // a worker is resolving it
         uint64_t expireMs = 0;
@@ -154,27 +160,12 @@ private:
         const char *err = "";
     };
 
-    // The host:port entry; with create, a free or the least recently used idle one is taken.
-    Entry *entry(const char *host, const char *port, bool create) {
-        Entry *victim = nullptr;
-        for (Entry &e : entries_) {
-            if (e.host[0] != '\0' && std::strcmp(e.host, host) == 0 && std::strcmp(e.port, port) == 0) return &e;
-            if (!create || e.inflight) continue;
-            if (!victim || (e.host[0] == '\0' && victim->host[0] != '\0') ||
-                (victim->host[0] != '\0' && e.usedMs < victim->usedMs)) {
-                victim = &e;
-            }
-        }
-        if (!victim || std::strlen(host) >= kHostMax || std::strlen(port) >= sizeof(Entry::port)) return nullptr;
-        *victim = Entry{};
-        std::strcpy(victim->host, host);
-        std::strcpy(victim->port, port);
-        return victim;
-    }
+    // The host's entry; with create, a free or the least recently used idle one is taken. An empty
+    // name would look like a free entry, so there is none for it.
+    Entry *entry(const char *host, bool create) { return hostTableEntry(entries_, host, create); }
 
     void workerLoop() {
         char host[kHostMax];
-        char port[8];
         std::unique_lock<std::mutex> lock(mu_);
         while (true) {
             Entry *job = nullptr;
@@ -189,26 +180,24 @@ private:
             });
             job->claimed = true;
             std::strcpy(host, job->host);
-            std::strcpy(port, job->port);
             lock.unlock();
 
             struct addrinfo hints{};
             hints.ai_family = AF_UNSPEC;
             hints.ai_socktype = SOCK_STREAM;
             struct addrinfo *res = nullptr;
-            const int gai = ::getaddrinfo(host, port, &hints, &res);
+            const int gai = ::getaddrinfo(host, nullptr, &hints, &res);
             AddrList addrs;
             if (gai == 0 && res) toAddrs(res, addrs);
             if (res) ::freeaddrinfo(res);
 
+            // The job stays put meanwhile: an entry being looked up is never reused.
             lock.lock();
-            if (Entry *e = entry(host, port, false)) {
-                e->inflight = false;
-                e->claimed = false;
-                e->addrs = addrs;
-                e->err = gai ? ::gai_strerror(gai) : (addrs.n == 0 ? "DNS lookup failed" : "");
-                e->expireMs = monoMs() + (addrs.n == 0 ? kDnsFailTtlMs : kDnsOkTtlMs);
-            }
+            job->inflight = false;
+            job->claimed = false;
+            job->addrs = addrs;
+            job->err = gai ? ::gai_strerror(gai) : (addrs.n == 0 ? "DNS lookup failed" : "");
+            job->expireMs = monoMs() + (addrs.n == 0 ? kDnsFailTtlMs : kDnsOkTtlMs);
         }
     }
 
@@ -226,8 +215,8 @@ public:
     bool beginConnect(std::string_view host, uint16_t port, bool useTls, bool tlsVerify) override {
         close();
         err_ = "";
-        if (host.size() >= sizeof(host_)) {
-            err_ = "host name too long";
+        if (host.empty() || host.size() >= sizeof(host_)) {
+            err_ = host.empty() ? "no host name" : "host name too long";
             state_ = State::Error;
             return false;
         }
@@ -235,7 +224,7 @@ public:
         host_[host.size()] = '\0';
         useTls_ = useTls;
         tlsVerify_ = tlsVerify;
-        std::snprintf(port_, sizeof(port_), "%u", static_cast<unsigned>(port));
+        port_ = port;
 
         // Numeric addresses resolve without touching the network: do them inline.
         if (parseNumericHost(host_, port, addrs_)) return connectAny(addrs_);
@@ -263,7 +252,7 @@ public:
             pfd.events = POLLOUT;
             const int pr = ::poll(&pfd, 1, 0);
             if (pr < 0) {
-                err_ = std::strerror(errno);
+                setErrno(errno);
                 close();
                 state_ = State::Error;
                 return state_;
@@ -273,7 +262,7 @@ public:
             int soErr = 0;
             socklen_t len = sizeof(soErr);
             if (::getsockopt(fd_, SOL_SOCKET, SO_ERROR, &soErr, &len) < 0 || soErr != 0) {
-                err_ = std::strerror(soErr ? soErr : errno);
+                setErrno(soErr ? soErr : errno);
                 close();
                 state_ = State::Error;
                 return state_;
@@ -315,7 +304,7 @@ public:
                 return -1;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-            err_ = std::strerror(errno);
+            setErrno(errno);
             return -1;
         }
 
@@ -338,7 +327,7 @@ public:
             const ssize_t n = ::send(fd_, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL);
             if (n >= 0) return static_cast<int>(n);
             if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-            err_ = std::strerror(errno);
+            setErrno(errno);
             return -1;
         }
 
@@ -373,10 +362,15 @@ public:
     const char *lastError() const override { return err_; }
 
 private:
+    // errno's text, in this stream's own buffer (strerror's is shared between threads).
+    void setErrno(int e) { err_ = errnoText(::strerror_r(e, errBuf_, sizeof(errBuf_)), errBuf_); }
+    static const char *errnoText(int rc, const char *buf) { return rc == 0 ? buf : "I/O error"; }  // XSI
+    static const char *errnoText(const char *text, const char *) { return text; }                 // GNU
+
     // Checks the shared resolver; on an answer, starts connecting.
     void resolveStep() {
         const char *err = "";
-        switch (DnsCache::instance().lookup(host_, port_, addrs_, err)) {
+        switch (DnsCache::instance().lookup(host_, addrs_, err)) {
         case DnsCache::Result::Pending:
             return;
         case DnsCache::Result::Failed:
@@ -386,6 +380,7 @@ private:
             return;
         case DnsCache::Result::Ok:
             resolving_ = false;
+            for (int i = 0; i < addrs_.n; ++i) setPort(addrs_.a[i], port_);
             connectAny(addrs_);
             return;
         }
@@ -411,7 +406,7 @@ private:
             ::close(sock);
         }
         if (fd_ < 0) {
-            err_ = std::strerror(lastErrno ? lastErrno : ECONNREFUSED);
+            setErrno(lastErrno ? lastErrno : ECONNREFUSED);
             state_ = State::Error;
             return false;
         }
@@ -486,7 +481,7 @@ private:
     bool tlsVerify_ = true;
     bool tlsInit_ = false;
     char host_[kHostMax] = {};
-    char port_[8] = {};
+    uint16_t port_ = 0;
     const char *err_ = "";  // a literal, strerror(), or errBuf_
     char errBuf_[128] = {};
     AddrList addrs_;

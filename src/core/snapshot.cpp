@@ -55,9 +55,10 @@ void KeyTable::rehash(size_t slotCount) {
     }
 }
 
-std::shared_ptr<KeyTable> keySubset(const std::shared_ptr<const KeyTable> &table, std::string_view prefix) {
+std::shared_ptr<const KeyTable> keySubset(const std::shared_ptr<const KeyTable> &table, std::string_view prefix) {
     auto sub = std::make_shared<KeyTable>();
     sub->parent_ = table;
+    if (!table) return sub;
     for (size_t id = 0; id < table->size(); ++id) {
         const std::string_view k = table->key(static_cast<KeyId>(id));
         if (k.compare(0, prefix.size(), prefix) != 0) continue;
@@ -72,6 +73,7 @@ std::shared_ptr<KeyTable> keySubset(const std::shared_ptr<const KeyTable> &table
 Snapshot::Snapshot() : keys_(), own_(std::make_shared<KeyTable>()) { keys_ = own_; }
 
 void Snapshot::useKeys(std::shared_ptr<const KeyTable> keys) {
+    if (!keys) keys = std::make_shared<KeyTable>();  // no table: no keys
     std::vector<SnapshotValue> vals(keys->size());
     std::vector<uint8_t> present(keys->size(), 0);
     if (keys_) {
@@ -90,6 +92,7 @@ void Snapshot::useKeys(std::shared_ptr<const KeyTable> keys) {
 }
 
 KeyId Snapshot::slotFor(std::string_view key) {
+    if (key.empty()) return -1;  // a key that did not fit (KeyBuf)
     if (!own_) return keys_->find(key);
     const KeyId id = own_->add(key);
     if (static_cast<size_t>(id) >= present_.size()) {

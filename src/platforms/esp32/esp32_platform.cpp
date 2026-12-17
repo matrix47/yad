@@ -1,6 +1,8 @@
 #include "esp32_platform.hpp"
 
 #ifdef ESP_PLATFORM
+#include "yad/net_proto.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -58,19 +60,7 @@ static DnsCacheEntry s_dnsCache[kDnsEntries];
 // The host's entry (with s_dnsMutex held); with create, a free or the least recently used one
 // (not in flight) is taken for it. nullptr when there is none.
 static DnsCacheEntry *dnsEntry(std::string_view host, bool create) {
-    DnsCacheEntry *victim = nullptr;
-    for (DnsCacheEntry &e : s_dnsCache) {
-        if (e.host[0] != '\0' && host == e.host) return &e;
-        if (!create || e.inflight) continue;
-        if (!victim || (e.host[0] == '\0' && victim->host[0] != '\0') ||
-            (victim->host[0] != '\0' && e.usedMs < victim->usedMs)) {
-            victim = &e;
-        }
-    }
-    if (!victim) return nullptr;
-    *victim = DnsCacheEntry{};
-    host.copy(victim->host, host.size());
-    return victim;
+    return hostTableEntry(s_dnsCache, host, create);
 }
 
 static void dnsWorkerTask(void * /*arg*/) {
@@ -105,30 +95,36 @@ static void dnsWorkerTask(void * /*arg*/) {
     }
 }
 
-static void ensureDnsResolver() {
+// The worker and its queue, started on first use. Ready, Starting (another task is starting them:
+// ask again) or Failed (out of memory; a later call tries again).
+enum class DnsInit { Ready, Starting, Failed };
+static DnsInit ensureDnsResolver() {
+    static bool s_starting = false;
     portENTER_CRITICAL(&s_dnsInitMux);
-    const bool already = (s_dnsMutex != nullptr);
+    const bool ready = s_dnsMutex != nullptr;
+    const bool claimed = !ready && !s_starting;
+    if (claimed) s_starting = true;
     portEXIT_CRITICAL(&s_dnsInitMux);
-    if (already) return;
+    if (ready) return DnsInit::Ready;
+    if (!claimed) return DnsInit::Starting;
 
     SemaphoreHandle_t mtx = xSemaphoreCreateMutex();
     QueueHandle_t q = xQueueCreate(16, sizeof(DnsReq));
-
-    bool startWorker = false;
+    bool ok = mtx && q;
+    if (ok) {
+        s_dnsQueue = q;  // the worker's queue, before it starts
+        ok = xTaskCreate(dnsWorkerTask, "yad_dns", 4096, nullptr, 3, nullptr) == pdPASS;
+        if (!ok) s_dnsQueue = nullptr;
+    }
+    if (!ok) {
+        if (mtx) vSemaphoreDelete(mtx);
+        if (q) vQueueDelete(q);
+    }
     portENTER_CRITICAL(&s_dnsInitMux);
-    if (s_dnsMutex == nullptr) {
-        s_dnsMutex = mtx;
-        s_dnsQueue = q;
-        startWorker = true;
-    }
+    if (ok) s_dnsMutex = mtx;  // published last: lookups use the resolver from here on
+    s_starting = false;
     portEXIT_CRITICAL(&s_dnsInitMux);
-
-    if (startWorker) {
-        xTaskCreate(dnsWorkerTask, "yad_dns", 4096, nullptr, 3, nullptr);
-    } else {
-        vSemaphoreDelete(mtx);
-        vQueueDelete(q);
-    }
+    return ok ? DnsInit::Ready : DnsInit::Failed;
 }
 
 // Non-blocking lookup: sets done=true if resolved or negative-cached; done=false if queued async.
@@ -149,7 +145,11 @@ static void dnsLookupAsync(const char *host, bool enqueueIfNeeded, uint32_t &out
         return;
     }
 
-    ensureDnsResolver();
+    switch (ensureDnsResolver()) {
+        case DnsInit::Ready: break;
+        case DnsInit::Starting: return;  // asked again on the next poll
+        case DnsInit::Failed: outDone = true; return;  // no resolver: a failed lookup
+    }
     const uint64_t now = monoMs();
 
     xSemaphoreTake(s_dnsMutex, portMAX_DELAY);

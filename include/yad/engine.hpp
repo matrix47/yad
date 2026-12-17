@@ -127,21 +127,29 @@ public:
     ExporterDiag exporterDiagnostics(size_t index) const;  // index < exporterCount()
 
 private:
+    // What a scrape in flight needs: the tables it fills, the response parser and the request.
+    // kMaxConcurrentScrapes of them, shared by the hosts, made when the config is set.
+    static constexpr int kMaxConcurrentScrapes = 2;
+    struct ScrapeSlot {
+        NodeExporterScratch tables;
+        HttpResponseParser http;
+        std::string txPending;
+        bool inUse = false;
+    };
+
     struct ExporterJob {
         NodeExporterTarget target;
-        std::vector<std::string> filteredUrls;
         std::vector<ParsedUrl> parsedUrls;          // target.urls, parsed when the config is set
-        std::vector<ParsedUrl> parsedFilteredUrls;  // filteredUrls, the same
+        std::vector<ParsedUrl> parsedFilteredUrls;  // the same with collect[] (where it applies)
         NodeExporterParser parser;
         Snapshot staged;  // keys under its prefix (see setupExporters)
         std::vector<DiskSum> diskSums;  // disk sums its cards show; the parser computes them
         std::unique_ptr<ITcpTlsStream> stream;
         std::unique_ptr<ITcpTlsStream> keepAliveStream;
-        const std::string *keepAliveUrl = nullptr;  // the URL keepAliveStream is connected to
-        HttpResponseParser http;
+        const ParsedUrl *keepAliveUrl = nullptr;  // the URL keepAliveStream is connected to
+        ScrapeSlot *slot = nullptr;               // while active
         const ParsedUrl *currentUrl = nullptr;
         size_t urlIndex = 0;
-        std::string txPending;
         uint64_t scheduledAtMs = 0;
         uint64_t lastStartMs = 0;
         uint64_t lastCompleteMs = 0;
@@ -213,12 +221,9 @@ private:
 
     std::vector<std::unique_ptr<ExporterJob>> exporters_;
     StreamPool streams_;
-    // The tables a node_exporter scrape fills, one per scrape in flight, shared by the hosts:
-    // made when the config is set.
-    std::vector<std::unique_ptr<NodeExporterScratch>> scratch_;
-    std::vector<NodeExporterScratch *> scratchFree_;
-    NodeExporterScratch *takeScratch();
-    void putScratch(NodeExporterScratch *s);
+    std::unique_ptr<ScrapeSlot> slots_[kMaxConcurrentScrapes];  // none without exporters
+    ScrapeSlot *takeSlot();
+    static void endScrape(ExporterJob &ex);  // gives its slot back
 
     // Home Assistant WebSocket state
     HaProtocol haProto_;

@@ -12,86 +12,32 @@
 
 namespace yad {
 
-namespace {
-
-// A key built from parts in a stack buffer: base() is the parts so far, k(suffix) the base with
-// a suffix. An empty view when it does not fit.
-class KeyBuf {
-public:
-    explicit KeyBuf(std::string_view a = {}, std::string_view b = {}, std::string_view c = {}, std::string_view d = {}) {
-        append(a);
-        append(b);
-        append(c);
-        append(d);
-    }
-    void append(std::string_view part) {
-        if (!ok_ || n_ + part.size() > sizeof(buf_)) {
-            ok_ = false;
-            return;
-        }
-        part.copy(buf_ + n_, part.size());
-        n_ += part.size();
-    }
-    std::string_view base() const { return ok_ ? std::string_view(buf_, n_) : std::string_view(); }
-    std::string_view operator()(std::string_view suffix) {
-        if (!ok_ || n_ + suffix.size() > sizeof(buf_)) return {};
-        suffix.copy(buf_ + n_, suffix.size());
-        return std::string_view(buf_, n_ + suffix.size());
-    }
-
-private:
-    char buf_[160];  // host prefix + "disk." + a mountpoint (<= 95) + suffix
-    size_t n_ = 0;
-    bool ok_ = true;
-};
-
-// Snapshot::set, skipping a key that did not fit.
-void put(Snapshot &out, std::string_view key, double v) {
-    if (!key.empty()) out.set(key, v);
-}
-void put(Snapshot &out, std::string_view key, bool v) {
-    if (!key.empty()) out.set(key, v);
-}
-
-}  // namespace
-
 void writeDiskUsage(Snapshot &out, std::string_view pfx, double usedBytes, double totalBytes) {
     if (totalBytes <= 0.0 || pfx.empty()) return;  // empty: a name too long for a key
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     const double usedGb = std::max(0.0, usedBytes) / kGiB;
     const double totalGb = totalBytes / kGiB;
     KeyBuf key(pfx);
-    put(out, key("used_pct"), std::clamp((100.0 * usedBytes) / totalBytes, 0.0, 100.0));
-    put(out, key("used_gb"), usedGb);
-    put(out, key("total_gb"), totalGb);
+    out.set(key("used_pct"), std::clamp((100.0 * usedBytes) / totalBytes, 0.0, 100.0));
+    out.set(key("used_gb"), usedGb);
+    out.set(key("total_gb"), totalGb);
 }
 
 bool parseDiskSum(std::string_view spec, DiskSum &out) {
     out = DiskSum{};
-    size_t pos = 0;
-    while (pos <= spec.size()) {
-        const size_t sep = spec.find_first_of("+,", pos);
-        std::string_view item = spec.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos);
-        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.remove_prefix(1);
-        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.remove_suffix(1);
-        if (!item.empty()) {
-            if (!out.name.empty()) out.name += '+';
-            out.name.append(item.data(), item.size());
-            out.items.emplace_back(item);
-        }
-        if (sep == std::string_view::npos) break;
-        pos = sep + 1;
-    }
+    forEachSplit(spec, "+,", [&](std::string_view item) {
+        if (!out.name.empty()) out.name += '+';
+        out.name.append(item.data(), item.size());
+        out.items.emplace_back(item);
+    });
     return out.items.size() >= 2;
 }
 
 bool DiskSumTotals::Names::add(std::string_view s) {
     for (int i = 0; i < n; ++i) {
-        if (s == name[i]) return false;
+        if (name[i] == s) return false;
     }
-    if (n == kMax || s.size() >= sizeof(name[0])) return false;
-    s.copy(name[n], s.size());
-    name[n][s.size()] = '\0';
+    if (n == kMax || !name[n].trySet(s)) return false;
     ++n;
     return true;
 }
@@ -113,9 +59,9 @@ void DiskSumTotals::write(Snapshot &out, std::string_view pfx) const {
     if (fs_.n > 0) writeDiskUsage(out, pfx, used_, total_);
     if (disks_.n > 0 && !pfx.empty()) {
         KeyBuf key(pfx);
-        put(out, key("rd_bps"), rd_);
-        put(out, key("wr_bps"), wr_);
-        put(out, key("max_bps"), max_);
+        out.set(key("rd_bps"), rd_);
+        out.set(key("wr_bps"), wr_);
+        out.set(key("max_bps"), max_);
     }
 }
 
@@ -218,14 +164,13 @@ NodeExporterScratch::NodeExporterScratch() {
     labels.reserve(8);
     temps.reserve(12);
     gpus.reserve(1);
-    line.reserve(640);
 }
 
 size_t NodeExporterScratch::bytes() const {
     return sizeof(*this) + fs.capacity() * sizeof(Fs) + mounts.capacity() * sizeof(Mount) +
            disks.capacity() * sizeof(Disk) + nets.capacity() * sizeof(Net) + chips.capacity() * sizeof(HwmonChip) +
            labels.capacity() * sizeof(HwmonLabel) + temps.capacity() * sizeof(HwmonTemp) +
-           gpus.capacity() * sizeof(Gpu) + line.capacity();
+           gpus.capacity() * sizeof(Gpu) + sizeof(line);
 }
 
 void NodeExporterScratch::clear() {
@@ -237,7 +182,8 @@ void NodeExporterScratch::clear() {
     labels.clear();
     temps.clear();
     gpus.clear();
-    line.clear();
+    lineLen = 0;
+    lineTooLong = false;
 }
 
 namespace {
@@ -266,12 +212,6 @@ E *findOrAdd(std::vector<E> &v, TextBuf<N> E::*field, std::string_view name) {
     v.emplace_back();
     (v.back().*field) = name;
     return &v.back();
-}
-
-// Sets `buf` to `v` when it fits whole (a cut name would make a wrong key).
-template <size_t N>
-void setIfFits(TextBuf<N> &buf, std::string_view v) {
-    if (v.size() < N) buf = v;
 }
 
 }  // namespace
@@ -351,29 +291,40 @@ void NodeExporterParser::forgetHistory() {
 
 void NodeExporterParser::feed(const char *data, size_t len) {
     if (!data || len == 0 || !cur_) return;
-    std::string &partial = cur_->line;
+    NodeExporterScratch &t = *cur_;
     std::string_view sv(data, len);
 
-    // If a partial line was carried over from the previous TCP chunk, complete it first.
-    if (!partial.empty()) {
+    // A line carried over from the previous read: complete it first.
+    if (t.lineLen > 0 || t.lineTooLong) {
         const size_t nl = sv.find('\n');
-        if (nl == std::string_view::npos) {
-            partial.append(data, len);
-            return;
+        const size_t take = nl == std::string_view::npos ? sv.size() : nl;
+        if (!t.lineTooLong && take <= sizeof(t.line) - t.lineLen) {
+            std::memcpy(t.line + t.lineLen, sv.data(), take);
+            t.lineLen += take;
+        } else {
+            t.lineTooLong = true;
         }
-        partial.append(data, nl);
-        std::string_view completed(partial);
-        if (!completed.empty() && completed.back() == '\r') completed.remove_suffix(1);
-        processLine(completed);
-        partial.clear();
+        if (nl == std::string_view::npos) return;
+        if (!t.lineTooLong) {
+            std::string_view completed(t.line, t.lineLen);
+            if (!completed.empty() && completed.back() == '\r') completed.remove_suffix(1);
+            processLine(completed);
+        }
+        t.lineLen = 0;
+        t.lineTooLong = false;
         sv.remove_prefix(nl + 1);
     }
 
-    // Zero-copy scan over complete lines directly inside `sv`!
+    // Complete lines are parsed where they are.
     while (!sv.empty()) {
         const size_t nl = sv.find('\n');
         if (nl == std::string_view::npos) {
-            partial.assign(sv.data(), sv.size());
+            if (sv.size() <= sizeof(t.line)) {
+                std::memcpy(t.line, sv.data(), sv.size());
+                t.lineLen = sv.size();
+            } else {
+                t.lineTooLong = true;
+            }
             break;
         }
         std::string_view line = sv.substr(0, nl);
@@ -432,7 +383,7 @@ void NodeExporterParser::processLine(std::string_view line) {
         if (!extractLabel(labels, "device", dev)) return;
         S::Disk *d = findOrAdd(t.disks, &S::Disk::dev, dev);
         if (!d) return;
-        if (extractLabel(labels, "serial", serial) && !serial.empty()) setIfFits(d->serial, serial);
+        if (extractLabel(labels, "serial", serial) && !serial.empty()) d->serial.trySet(serial);
         if (extractLabel(labels, "rotational", rot)) d->rotational = (rot == "1");
         return;
     }
@@ -445,7 +396,7 @@ void NodeExporterParser::processLine(std::string_view line) {
         if (!d) return;
         d->hasSpunDown = true;
         d->spunDown = val > 0.5;
-        if (d->serial.empty() && extractLabel(labels, "serial", serial) && !serial.empty()) setIfFits(d->serial, serial);
+        if (d->serial.empty() && extractLabel(labels, "serial", serial) && !serial.empty()) d->serial.trySet(serial);
         return;
     }
 
@@ -477,13 +428,13 @@ void NodeExporterParser::processLine(std::string_view line) {
             if (S::Mount *m = findOrAdd(t.mounts, &S::Mount::path, mp)) {
                 if (name == "node_filesystem_size_bytes") m->sizeBytes = val;
                 else m->availBytes = val;
-                if (m->dev.empty() && dev.substr(0, 5) == "/dev/") setIfFits(m->dev, dev.substr(5));
+                if (m->dev.empty() && dev.substr(0, 5) == "/dev/") m->dev.trySet(dev.substr(5));
             }
         }
         if (mp == "/") {
             extractLabel(labels, "fstype", fstype);
             if (fstype != "rootfs" && fstype != "tmpfs") {
-                if (rootDev_.empty() && dev.substr(0, 5) == "/dev/") setIfFits(rootDev_, dev.substr(5));
+                if (rootDev_.empty() && dev.substr(0, 5) == "/dev/") rootDev_.trySet(dev.substr(5));
                 if (name == "node_filesystem_size_bytes" && val > 0.0) {
                     fsRootSizeBytes_ = val;
                     sawFsRootSize_ = true;
@@ -511,7 +462,10 @@ void NodeExporterParser::processLine(std::string_view line) {
             sensor.size() < sizeof(S::HwmonLabel::sensor.s)) {
             S::HwmonLabel *l = nullptr;
             for (auto &e : t.labels) {
-                if (e.chip == chip && e.sensor == sensor) l = &e;
+                if (e.chip == chip && e.sensor == sensor) {
+                    l = &e;
+                    break;
+                }
             }
             if (!l) {
                 l = &t.labels.emplace_back();
@@ -652,8 +606,8 @@ static double counterRate(double cur, double prev, double dtSec) {
     return 0.0;
 }
 
-static bool isVirtualNetDevice(std::string_view d) {
-    if (d == "ip") return true;  // IP-level pseudo interface, not a NIC
+bool isVirtualNetDevice(std::string_view d) {
+    if (d == "ip") return true;  // node_exporter's IP-level counters (netstat), not a NIC
     static const char *const kPrefixes[] = {"lo", "docker", "veth", "br-", "virbr", "wg", "tun", "tap",
                                             "vmnet", "vboxnet", "zt", "tailscale", "cni", "flannel",
                                             "cali", "dummy", "ifb", "sit", "ip6tnl", "gre", "podman", "lxc"};
@@ -668,8 +622,8 @@ void NodeExporterParser::computeRates(double dtSec) {
     for (auto &n : t.nets) {
         n.rxBps = n.txBps = 0.0;
         if (const PrevCounters *prev = findEntry(prevNet_, &PrevCounters::dev, n.dev.view())) {
-            if (n.hasRx) n.rxBps = counterRate(n.rxBytes, prev->a, dtSec);
-            if (n.hasTx) n.txBps = counterRate(n.txBytes, prev->b, dtSec);
+            if (n.hasRx && prev->a >= 0.0) n.rxBps = counterRate(n.rxBytes, prev->a, dtSec);
+            if (n.hasTx && prev->b >= 0.0) n.txBps = counterRate(n.txBytes, prev->b, dtSec);
         }
     }
     for (auto &d : t.disks) {
@@ -687,20 +641,20 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
     const NodeExporterScratch &t = tables();
     using S = NodeExporterScratch;
     KeyBuf k(pfx);
-    put(out, k("_seq"), static_cast<double>(pollSeq_));
+    out.set(k("_seq"), static_cast<double>(pollSeq_));
     if (sawCpu_) {
-        put(out, k("cpu.total"), cpuPct);
-        if (cpuTempC_ >= 0.0) put(out, k("cpu.temp"), cpuTempC_);
+        out.set(k("cpu.total"), cpuPct);
+        if (cpuTempC_ >= 0.0) out.set(k("cpu.temp"), cpuTempC_);
     }
 
     if (sawLoad_) {
         const int nCpu = std::max(1, cpuIdleCount_);
         const double load1 = std::max(0.0, load1_ - loadBaseline_);
         const double loadPct = std::clamp((100.0 * load1) / static_cast<double>(nCpu), 0.0, 100.0);
-        put(out, k("load.1m"), load1);
-        put(out, k("load.pct"), loadPct);
+        out.set(k("load.1m"), load1);
+        out.set(k("load.pct"), loadPct);
         const double freqHz = (maxCpuFreqHz_ >= 1e8) ? maxCpuFreqHz_ : fallbackCpuFreqHz_;
-        if (freqHz >= 1e8) put(out, k("cpu.freq_hz"), freqHz);
+        if (freqHz >= 1e8) out.set(k("cpu.freq_hz"), freqHz);
     }
 
     if (sawMem_ && memTotalBytes_ > 0.0) {
@@ -709,26 +663,26 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
         const double pct = (100.0 * usedBytes) / memTotalBytes_;
         const double usedGb = usedBytes / (1024.0 * 1024.0 * 1024.0);
         const double totalGb = memTotalBytes_ / (1024.0 * 1024.0 * 1024.0);
-        put(out, k("mem.used_pct"), pct);
-        put(out, k("mem.used_gb"), usedGb);
-        put(out, k("mem.total_gb"), totalGb);
+        out.set(k("mem.used_pct"), pct);
+        out.set(k("mem.used_gb"), usedGb);
+        out.set(k("mem.total_gb"), totalGb);
 
         if (swapTotalBytes_ > 0.0) {
             const double swapUsed = std::max(0.0, swapTotalBytes_ - swapFreeBytes_);
             const double swapPct = (100.0 * swapUsed) / swapTotalBytes_;
             const double sUsedGb = swapUsed / (1024.0 * 1024.0 * 1024.0);
             const double sTotalGb = swapTotalBytes_ / (1024.0 * 1024.0 * 1024.0);
-            put(out, k("swap.used_pct"), swapPct);
-            put(out, k("swap.used_gb"), sUsedGb);
-            put(out, k("swap.total_gb"), sTotalGb);
+            out.set(k("swap.used_pct"), swapPct);
+            out.set(k("swap.used_gb"), sUsedGb);
+            out.set(k("swap.total_gb"), sTotalGb);
         } else {
-            put(out, k("swap.used_pct"), 0.0);
-            put(out, k("swap.total_gb"), 0.0);  // the detail line shows "0G"
+            out.set(k("swap.used_pct"), 0.0);
+            out.set(k("swap.total_gb"), 0.0);  // the detail line shows "0G"
         }
     }
 
     if (sawFsRootSize_ && sawFsRootAvail_ && fsRootSizeBytes_ > 0.0) {
-        writeDiskUsage(out, KeyBuf(pfx, "disk.").base(), fsRootSizeBytes_ - fsRootAvailBytes_, fsRootSizeBytes_);
+        writeDiskUsage(out, KeyBuf(pfx, "disk.").view(), fsRootSizeBytes_ - fsRootAvailBytes_, fsRootSizeBytes_);
     }
 
     // Per whole disk, all mounted partitions summed: disk.<kernel name>.* and, when the
@@ -747,14 +701,14 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 total += t.fs[j].sizeBytes;
             }
         }
-        writeDiskUsage(out, KeyBuf(pfx, "disk.", disk, ".").base(), used, total);
+        writeDiskUsage(out, KeyBuf(pfx, "disk.", disk, ".").view(), used, total);
         const S::Disk *d = findEntry(t.disks, &S::Disk::dev, disk);
-        if (d && !d->serial.empty()) writeDiskUsage(out, KeyBuf(pfx, "disk.", d->serial.view(), ".").base(), used, total);
+        if (d && !d->serial.empty()) writeDiskUsage(out, KeyBuf(pfx, "disk.", d->serial.view(), ".").view(), used, total);
     }
 
     for (const auto &m : t.mounts) {
         if (m.sizeBytes > 0.0 && m.availBytes >= 0.0) {
-            writeDiskUsage(out, KeyBuf(pfx, "disk.", m.path.view(), ".").base(), m.sizeBytes - m.availBytes, m.sizeBytes);
+            writeDiskUsage(out, KeyBuf(pfx, "disk.", m.path.view(), ".").view(), m.sizeBytes - m.availBytes, m.sizeBytes);
         }
     }
 
@@ -764,11 +718,11 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
         for (std::string_view name : {d.dev.view(), d.serial.view()}) {
             if (name.empty()) continue;
             KeyBuf dk(pfx, "disk.", name, ".");
-            if (d.hasSpunDown) put(out, dk("spinning"), !d.spunDown);
+            if (d.hasSpunDown) out.set(dk("spinning"), !d.spunDown);
             if (d.hasIo) {
-                put(out, dk("rd_bps"), d.rdBps);
-                put(out, dk("wr_bps"), d.wrBps);
-                put(out, dk("max_bps"), d.maxBps);
+                out.set(dk("rd_bps"), d.rdBps);
+                out.set(dk("wr_bps"), d.wrBps);
+                out.set(dk("max_bps"), d.maxBps);
             }
         }
     }
@@ -793,9 +747,7 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 addDiskIo(diskOfPartition(m->dev.view()));
             } else {
                 std::string_view disk = item;  // kernel name, or a serial
-                for (const auto &d : t.disks) {
-                    if (!d.serial.empty() && d.serial == item) disk = d.dev.view();
-                }
+                if (const S::Disk *d = findEntry(t.disks, &S::Disk::serial, item)) disk = d->dev.view();
                 for (const auto &fs : t.fs) {
                     if (usable(fs) && diskOfPartition(fs.dev.view()) == disk) {
                         tot.addFs(fs.dev.view(), fs.sizeBytes - fs.freeBytes, fs.sizeBytes);
@@ -804,38 +756,38 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 addDiskIo(disk);
             }
         }
-        tot.write(out, KeyBuf(pfx, "disk.", sum.name, ".").base());
+        tot.write(out, KeyBuf(pfx, "disk.", sum.name, ".").view());
     }
 
     if (sawVoltAlarm_) {
-        put(out, k("health.volt_ok"), !voltAlarm_);
+        out.set(k("health.volt_ok"), !voltAlarm_);
     }
     if (sawBtrfs_) {
-        put(out, k("health.btrfs_ok"), btrfsErrors_ < 0.5);
+        out.set(k("health.btrfs_ok"), btrfsErrors_ < 0.5);
     }
     if (sawSystemdFailed_) {
-        put(out, k("health.systemd_ok"), systemdFailed_ < 0.5);
+        out.set(k("health.systemd_ok"), systemdFailed_ < 0.5);
     }
     if (sawMd_) {
         // OK = no array degraded and no failed member; the health.md detail line shows "5/5".
-        put(out, k("health.md_ok"), mdDegraded_ < 0.5 && mdFailed_ < 0.5);
-        put(out, k("health.md_active"), mdActive_);
-        put(out, k("health.md_required"), mdRequired_);
+        out.set(k("health.md_ok"), mdDegraded_ < 0.5 && mdFailed_ < 0.5);
+        out.set(k("health.md_active"), mdActive_);
+        out.set(k("health.md_required"), mdRequired_);
     }
     if (bootTimeSec_ > 0.0 && scrapeTimeSec_ > bootTimeSec_) {
         const long up = static_cast<long>(scrapeTimeSec_ - bootTimeSec_);
-        put(out, k("sys.uptime_s"), static_cast<double>(up));  // the "sys.uptime" detail line
+        out.set(k("sys.uptime_s"), static_cast<double>(up));  // the "sys.uptime" detail line
     }
-    if (driveTempMaxC_ >= 0.0) put(out, k("drives.temp_max"), driveTempMaxC_);
+    if (driveTempMaxC_ >= 0.0) out.set(k("drives.temp_max"), driveTempMaxC_);
 
     double allNetRxBps = 0.0, allNetTxBps = 0.0;
     bool allNetUp = false, sawPhysNet = false;
     for (const auto &n : t.nets) {
         KeyBuf np(pfx, "net.", n.dev.view(), ".");
         const bool isUp = n.hasUp ? n.up : true;
-        put(out, np("up"), isUp);
-        put(out, np("rx_bps"), n.rxBps);
-        put(out, np("tx_bps"), n.txBps);
+        out.set(np("up"), isUp);
+        out.set(np("rx_bps"), n.rxBps);
+        out.set(np("tx_bps"), n.txBps);
         if (!isVirtualNetDevice(n.dev.view())) {
             sawPhysNet = true;
             allNetUp = allNetUp || isUp;
@@ -845,65 +797,65 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
         if (n.dev == autoNetDev_.view()) {
             // "auto" alias: the host's main physical interface, for cards that don't know its name.
             KeyBuf ap(pfx, "net.auto.");
-            put(out, ap("up"), isUp);
-            put(out, ap("rx_bps"), n.rxBps);
-            put(out, ap("tx_bps"), n.txBps);
+            out.set(ap("up"), isUp);
+            out.set(ap("rx_bps"), n.rxBps);
+            out.set(ap("tx_bps"), n.txBps);
         }
     }
     if (sawPhysNet) {
         KeyBuf ap(pfx, "net.all.");
-        put(out, ap("up"), allNetUp);
-        put(out, ap("rx_bps"), allNetRxBps);
-        put(out, ap("tx_bps"), allNetTxBps);
+        out.set(ap("up"), allNetUp);
+        out.set(ap("rx_bps"), allNetRxBps);
+        out.set(ap("tx_bps"), allNetTxBps);
     }
 
     if (!t.gpus.empty()) {
         for (const auto &g : t.gpus) {
             KeyBuf gp(pfx, "gpu.", g.idx.view(), ".");
             double memPct = -1.0;
-            put(out, gp("suspended"), g.suspended != 0);
+            out.set(gp("suspended"), g.suspended != 0);
             if (g.utilPct >= 0.0) {
-                put(out, gp("util"), g.utilPct);
-                if (g.tempC >= 0.0) put(out, gp("temp"), g.tempC);
+                out.set(gp("util"), g.utilPct);
+                if (g.tempC >= 0.0) out.set(gp("temp"), g.tempC);
             }
             if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {
                 const double pct = (100.0 * g.memUsedBytes) / g.memTotalBytes;
                 const double usedGb = g.memUsedBytes / (1024.0 * 1024.0 * 1024.0);
                 const double totalGb = g.memTotalBytes / (1024.0 * 1024.0 * 1024.0);
                 memPct = pct;
-                put(out, gp("mem_pct"), pct);
-                put(out, gp("mem_used_gb"), usedGb);
-                put(out, gp("mem_total_gb"), totalGb);
+                out.set(gp("mem_pct"), pct);
+                out.set(gp("mem_used_gb"), usedGb);
+                out.set(gp("mem_total_gb"), totalGb);
             }
             if (g.powerW >= 0.0) {
-                put(out, gp("power_w"), g.powerW);
+                out.set(gp("power_w"), g.powerW);
                 if (g.powerLimitW > 0.0) {
-                    put(out, gp("power_limit_w"), g.powerLimitW);
-                    put(out, gp("power_pct"), (100.0 * g.powerW) / g.powerLimitW);
+                    out.set(gp("power_limit_w"), g.powerLimitW);
+                    out.set(gp("power_pct"), (100.0 * g.powerW) / g.powerLimitW);
                 }
             }
-            if (g.memUtilPct >= 0.0) put(out, gp("mem_util"), g.memUtilPct);
-            if (g.encPct >= 0.0) put(out, gp("enc_pct"), g.encPct);
-            if (g.decPct >= 0.0) put(out, gp("dec_pct"), g.decPct);
-            if (g.fanPct >= 0.0) put(out, gp("fan_pct"), g.fanPct);
+            if (g.memUtilPct >= 0.0) out.set(gp("mem_util"), g.memUtilPct);
+            if (g.encPct >= 0.0) out.set(gp("enc_pct"), g.encPct);
+            if (g.decPct >= 0.0) out.set(gp("dec_pct"), g.decPct);
+            if (g.fanPct >= 0.0) out.set(gp("fan_pct"), g.fanPct);
 
             if (g.idx == "0") {
-                if (g.utilPct >= 0.0) put(out, k("gpu.util"), g.utilPct);
-                if (g.tempC >= 0.0) put(out, k("gpu.temp"), g.tempC);
+                if (g.utilPct >= 0.0) out.set(k("gpu.util"), g.utilPct);
+                if (g.tempC >= 0.0) out.set(k("gpu.temp"), g.tempC);
                 if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {
-                    put(out, k("gpu.mem_pct"), memPct);
-                    put(out, k("gpu.mem_used_gb"), g.memUsedBytes / (1024.0 * 1024.0 * 1024.0));
-                    put(out, k("gpu.mem_total_gb"), g.memTotalBytes / (1024.0 * 1024.0 * 1024.0));
+                    out.set(k("gpu.mem_pct"), memPct);
+                    out.set(k("gpu.mem_used_gb"), g.memUsedBytes / (1024.0 * 1024.0 * 1024.0));
+                    out.set(k("gpu.mem_total_gb"), g.memTotalBytes / (1024.0 * 1024.0 * 1024.0));
                 }
                 if (g.powerW >= 0.0) {
-                    put(out, k("gpu.power_w"), g.powerW);
-                    if (g.powerLimitW > 0.0) put(out, k("gpu.power_limit_w"), g.powerLimitW);
+                    out.set(k("gpu.power_w"), g.powerW);
+                    if (g.powerLimitW > 0.0) out.set(k("gpu.power_limit_w"), g.powerLimitW);
                 }
             }
         }
     } else {
-        if (gpuUtilPct_ >= 0.0) put(out, k("gpu.util"), gpuUtilPct_);
-        if (gpuTempC_ >= 0.0) put(out, k("gpu.temp"), gpuTempC_);
+        if (gpuUtilPct_ >= 0.0) out.set(k("gpu.util"), gpuUtilPct_);
+        if (gpuTempC_ >= 0.0) out.set(k("gpu.temp"), gpuTempC_);
 
         if (gpuMemUsedBytes_ >= 0.0 && (gpuMemTotalBytes_ > 0.0 || gpuMemFreeBytes_ >= 0.0)) {
             const double total = (gpuMemTotalBytes_ > 0.0) ? gpuMemTotalBytes_ : (gpuMemUsedBytes_ + gpuMemFreeBytes_);
@@ -911,9 +863,9 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 const double pct = (100.0 * gpuMemUsedBytes_) / total;
                 const double usedGb = gpuMemUsedBytes_ / (1024.0 * 1024.0 * 1024.0);
                 const double totalGb = total / (1024.0 * 1024.0 * 1024.0);
-                put(out, k("gpu.mem_pct"), pct);
-                put(out, k("gpu.mem_used_gb"), usedGb);
-                put(out, k("gpu.mem_total_gb"), totalGb);
+                out.set(k("gpu.mem_pct"), pct);
+                out.set(k("gpu.mem_used_gb"), usedGb);
+                out.set(k("gpu.mem_total_gb"), totalGb);
             }
         }
     }
@@ -922,8 +874,8 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
 void NodeExporterParser::pickAutoNetDevice() {
     // Keep the current choice while it exists and is up, so the card doesn't hop between NICs.
     const auto &nets = tables().nets;
-    for (const auto &n : nets) {
-        if (n.dev == autoNetDev_.view() && (!n.hasUp || n.up)) return;
+    if (const auto *n = findEntry(nets, &NodeExporterScratch::Net::dev, autoNetDev_.view()); n && (!n->hasUp || n->up)) {
+        return;
     }
     std::string_view best;
     double bestBytes = -1.0;
@@ -943,12 +895,13 @@ void NodeExporterParser::pickAutoNetDevice() {
 
 void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnprefixed) {
     if (!cur_) beginPoll();
-    std::string &partial = cur_->line;
-    if (!partial.empty()) {
-        if (partial.back() == '\r') partial.pop_back();
-        processLine(partial);
-        partial.clear();
+    if (cur_->lineLen > 0 && !cur_->lineTooLong) {
+        std::string_view last(cur_->line, cur_->lineLen);
+        if (last.back() == '\r') last.remove_suffix(1);
+        processLine(last);
     }
+    cur_->lineLen = 0;
+    cur_->lineTooLong = false;
     NodeExporterScratch &t = tables();
     lastSlowestMs_ = (curSlowestSec_ >= 0.0) ? curSlowestSec_ * 1000.0 : -1.0;
     lastSlowestName_ = curSlowestName_.view();
@@ -972,13 +925,8 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
     }
 
     for (const auto &ht : t.temps) {
-        std::string_view resolved = ht.chip.view();
-        for (const auto &c : t.chips) {
-            if (c.chip == ht.chip.view()) {
-                resolved = c.name.view();
-                break;
-            }
-        }
+        const NodeExporterScratch::HwmonChip *chip = findEntry(t.chips, &NodeExporterScratch::HwmonChip::chip, ht.chip.view());
+        const std::string_view resolved = chip ? chip->name.view() : ht.chip.view();
         int prio = 99;
         if (resolved.find("coretemp") != std::string_view::npos) prio = 0;
         else if (resolved.find("k10temp") != std::string_view::npos) prio = 1;
@@ -1032,8 +980,8 @@ void NodeExporterParser::endPoll(double nowSec, Snapshot &out, bool alsoWriteUnp
     for (const auto &n : t.nets) {
         PrevCounters &p = prevNet_.emplace_back();
         p.dev = n.dev.view();
-        p.a = n.rxBytes;
-        p.b = n.txBytes;
+        p.a = n.hasRx ? n.rxBytes : -1.0;  // -1: no counter to take a rate from
+        p.b = n.hasTx ? n.txBytes : -1.0;
     }
     prevDiskIo_.clear();
     for (const auto &d : t.disks) {
@@ -1102,47 +1050,21 @@ static SnapshotValue haStateValue(std::string_view t) {
     return SnapshotValue{};
 }
 
-namespace {
-
-// "ha.<entity>" and "ha.<entity>.<name>" in a stack buffer; an empty view when too long.
-class HaKey {
-public:
-    explicit HaKey(std::string_view entityId) {
-        ok_ = 3 + entityId.size() + 1 < sizeof(buf_);
-        if (!ok_) return;
-        std::memcpy(buf_, "ha.", 3);
-        entityId.copy(buf_ + 3, entityId.size());
-        base_ = 3 + entityId.size();
-    }
-    std::string_view base() const { return ok_ ? std::string_view(buf_, base_) : std::string_view(); }
-    std::string_view with(std::string_view name) {
-        if (!ok_ || base_ + 1 + name.size() > sizeof(buf_)) return {};
-        buf_[base_] = '.';
-        name.copy(buf_ + base_ + 1, name.size());
-        return std::string_view(buf_, base_ + 1 + name.size());
-    }
-
-private:
-    char buf_[256];
-    size_t base_ = 0;
-    bool ok_ = false;
-};
-
-}  // namespace
-
 static bool applyHaStateAndAttrs(std::string_view entityId,
                                  const json::Value &st,
                                  const json::Value &attrs,
                                  Snapshot &states) {
-    HaKey key(entityId);
-    if (key.base().empty()) return false;
+    KeyBuf<> key("ha.", entityId);
+    const std::string_view id = key.view();  // "ha.<entity>"; attributes are "ha.<entity>.<name>"
+    if (id.empty()) return false;
+    key << ".";
     bool changed = false;
     if (st.isString()) {
         char text[64];
         const std::string_view t = st.text(text);
-        changed |= states.setIfChanged(key.base(), haStateValue(t));
+        changed |= states.setIfChanged(id, haStateValue(t));
         const WeatherCondition cond = weatherConditionFromText(t);
-        const std::string_view condKey = key.with("condition");
+        const std::string_view condKey = key("condition");
         if (cond != WeatherCondition::None) {
             changed |= states.setIfChanged(condKey, SnapshotValue::fromDouble(static_cast<double>(cond)));
         } else if (states.contains(condKey)) {
@@ -1150,9 +1072,9 @@ static bool applyHaStateAndAttrs(std::string_view entityId,
             changed = true;
         }
     } else if (st.isNumber()) {
-        changed |= states.setIfChanged(key.base(), SnapshotValue::fromDouble(st.number()));
+        changed |= states.setIfChanged(id, SnapshotValue::fromDouble(st.number()));
     } else if (st.isBool()) {
-        changed |= states.setIfChanged(key.base(), SnapshotValue::fromBool(st.isTrue()));
+        changed |= states.setIfChanged(id, SnapshotValue::fromBool(st.isTrue()));
     }
 
     attrs.forEachMember([&](const json::Value &k, const json::Value &a) {
@@ -1163,11 +1085,11 @@ static bool applyHaStateAndAttrs(std::string_view entityId,
             char unitText[32];
             const int unit = haUnitCode(a.text(unitText));
             if (unit == 0) return;
-            changed |= states.setIfChanged(key.with(attrName), SnapshotValue::fromDouble(unit));
+            changed |= states.setIfChanged(key(attrName), SnapshotValue::fromDouble(unit));
         } else if (a.isNumber()) {
-            changed |= states.setIfChanged(key.with(attrName), SnapshotValue::fromDouble(a.number()));
+            changed |= states.setIfChanged(key(attrName), SnapshotValue::fromDouble(a.number()));
         } else if (a.isBool()) {
-            changed |= states.setIfChanged(key.with(attrName), SnapshotValue::fromBool(a.isTrue()));
+            changed |= states.setIfChanged(key(attrName), SnapshotValue::fromBool(a.isTrue()));
         }
     });
     return changed;
