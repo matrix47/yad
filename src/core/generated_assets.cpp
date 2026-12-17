@@ -16439,24 +16439,24 @@ static const BitmapFont kFonts[] = {
 
 }  // namespace
 
-const NinePatchAsset *findNinePatchAsset(const std::string &pathOrName) {
+const NinePatchAsset *findNinePatchAsset(std::string_view pathOrName) {
     if (pathOrName.empty()) return nullptr;
-    std::string key = pathOrName;
+    std::string_view key = pathOrName;
     const size_t slash = key.find_last_of('/');
-    if (slash != std::string::npos) key = key.substr(slash + 1);
+    if (slash != std::string_view::npos) key = key.substr(slash + 1);
     for (const auto &np : kNinePatches) {
         if (key == np.name) return &np;
     }
     return nullptr;
 }
 
-const IconAsset *findIconAsset(const std::string &name, int desiredSize) {
+const IconAsset *findIconAsset(std::string_view name, int desiredSize) {
     if (name.empty()) return nullptr;
-    std::string key = name;
+    std::string_view key = name;
     const size_t slash = key.find_last_of('/');
-    if (slash != std::string::npos) key = key.substr(slash + 1);
+    if (slash != std::string_view::npos) key = key.substr(slash + 1);
     if (key.size() > 4 && key.substr(key.size() - 4) == ".svg") {
-        key.resize(key.size() - 4);
+        key.remove_suffix(4);
     }
     const IconAsset *best = nullptr;
     int bestDiff = 1000000;

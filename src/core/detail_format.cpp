@@ -82,11 +82,13 @@ int roundInt(double v) { return static_cast<int>(std::llround(v)); }
 
 }  // namespace
 
-bool detailInputs(std::string_view key, std::vector<std::string> *inputs) {
+bool prepareDetail(std::string_view key, DetailLine &out) {
+    out = DetailLine{};
     const Spec s = classify(key);
     if (s.kind == Kind::None) return false;
-    if (!inputs) return true;
-    auto add = [&](const char *name) { inputs->push_back(s.base + name); };
+    out.kind = static_cast<int>(s.kind);
+    int n = 0;
+    auto add = [&](const char *name) { out.keys[n++] = s.base + name; };
     switch (s.kind) {
         case Kind::PctTemp:
             add(s.value);
@@ -95,7 +97,7 @@ bool detailInputs(std::string_view key, std::vector<std::string> *inputs) {
             break;
         case Kind::Load:
             add("1m");
-            inputs->push_back(loadFreqKey(s.base));
+            out.keys[n++] = loadFreqKey(s.base);
             break;
         case Kind::Mem:
         case Kind::Swap:
@@ -123,27 +125,38 @@ bool detailInputs(std::string_view key, std::vector<std::string> *inputs) {
     return true;
 }
 
-bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t n) {
+bool detailInputs(std::string_view key, std::vector<std::string> *inputs) {
+    DetailLine line;
+    if (!prepareDetail(key, line)) return false;
+    if (inputs) {
+        for (const auto &k : line.keys) {
+            if (!k.empty()) inputs->push_back(k);
+        }
+    }
+    return true;
+}
+
+bool formatDetail(const Snapshot &snap, const DetailLine &line, char *buf, size_t n) {
     if (n == 0) return false;
     buf[0] = '\0';
-    const Spec s = classify(key);
-    if (s.kind == Kind::None) return false;
-    auto num = [&](const char *name, double &out) {
+    const Kind kind = static_cast<Kind>(line.kind);
+    if (kind == Kind::None) return false;
+    auto num = [&](int i, double &out) {
         bool ok = false;
-        out = snap.getDouble(s.base + name, 0.0, &ok);
+        out = snap.getDouble(line.keys[i], 0.0, &ok);
         return ok;
     };
     // A provider that knows there is no such device says so with "<base>present" = false.
-    auto absent = [&]() { return snap.contains(s.base + "present") && !snap.getBool(s.base + "present", true); };
+    auto absent = [&](int i) { return snap.contains(line.keys[i]) && !snap.getBool(line.keys[i], true); };
 
-    switch (s.kind) {
+    switch (kind) {
         case Kind::PctTemp: {
-            if (absent()) {
+            if (absent(2)) {
                 std::snprintf(buf, n, "N/A");
                 return true;
             }
             double v = 0.0, t = 0.0;
-            const bool hasV = num(s.value, v), hasT = num("temp", t) && t >= 0.0;
+            const bool hasV = num(0, v), hasT = num(1, t) && t >= 0.0;
             if (hasV && hasT) std::snprintf(buf, n, "%d%% %d°C", roundInt(v), roundInt(t));
             else if (hasV) std::snprintf(buf, n, "%d%%", roundInt(v));
             else if (hasT) std::snprintf(buf, n, "%d°C", roundInt(t));
@@ -152,28 +165,26 @@ bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t 
         }
         case Kind::Load: {
             double load = 0.0, hz = 0.0;
-            if (!num("1m", load)) return false;
-            bool ok = false;
-            hz = snap.getDouble(loadFreqKey(s.base), 0.0, &ok);
-            if (ok && hz >= 1e8) std::snprintf(buf, n, "%.2f %.1fG", load, hz / 1e9);
+            if (!num(0, load)) return false;
+            if (num(1, hz) && hz >= 1e8) std::snprintf(buf, n, "%.2f %.1fG", load, hz / 1e9);
             else std::snprintf(buf, n, "%.2f", load);
             return true;
         }
         case Kind::Mem: {
             double used = 0.0, total = 0.0;
-            if (!num("used_gb", used) || !num("total_gb", total) || total <= 0.0) return false;
+            if (!num(0, used) || !num(1, total) || total <= 0.0) return false;
             if (total < 2.0) std::snprintf(buf, n, "%.1f/%.1fG", used, total);
             else std::snprintf(buf, n, "%.1f/%.0fG", used, total);
             return true;
         }
         case Kind::Swap: {
             double used = 0.0, total = 0.0;
-            if (!num("total_gb", total)) return false;
+            if (!num(1, total)) return false;
             if (total <= 0.0) {
                 std::snprintf(buf, n, "0G");
                 return true;
             }
-            if (!num("used_gb", used)) return false;
+            if (!num(0, used)) return false;
             if (total < 1.0) std::snprintf(buf, n, "%.0f/%.0fM", used * 1024.0, total * 1024.0);
             else if (total < 2.0) std::snprintf(buf, n, "%.1f/%.1fG", used, total);
             else std::snprintf(buf, n, "%.1f/%.0fG", used, total);
@@ -181,7 +192,7 @@ bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t 
         }
         case Kind::Disk: {
             double used = 0.0, total = 0.0;
-            if (!num("used_gb", used) || !num("total_gb", total) || total <= 0.0) return false;
+            if (!num(0, used) || !num(1, total) || total <= 0.0) return false;
             if (total >= 1000.0) std::snprintf(buf, n, "%.1f/%.1fT", used / 1024.0, total / 1024.0);
             else if (total >= 100.0) std::snprintf(buf, n, "%.0f/%.0fG", used, total);
             else if (total >= 10.0) std::snprintf(buf, n, "%.1f/%.0fG", used, total);
@@ -189,25 +200,25 @@ bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t 
             return true;
         }
         case Kind::GpuMem: {
-            if (absent()) {
+            if (absent(2)) {
                 std::snprintf(buf, n, "N/A");
                 return true;
             }
             double used = 0.0, total = 0.0;
-            if (!num("mem_used_gb", used) || !num("mem_total_gb", total) || total <= 0.0) return false;
+            if (!num(0, used) || !num(1, total) || total <= 0.0) return false;
             std::snprintf(buf, n, "%.1f/%.0fG", used, total);
             return true;
         }
         case Kind::Power: {
             double w = 0.0, limit = 0.0;
-            if (!num("power_w", w)) return false;
-            if (num("power_limit_w", limit) && limit > 0.0) std::snprintf(buf, n, "%.0f/%.0fW", w, limit);
+            if (!num(0, w)) return false;
+            if (num(1, limit) && limit > 0.0) std::snprintf(buf, n, "%.0f/%.0fW", w, limit);
             else std::snprintf(buf, n, "%.0fW", w);
             return true;
         }
         case Kind::Uptime: {
             double secs = 0.0;
-            if (!num("uptime_s", secs)) return false;
+            if (!num(0, secs)) return false;
             const long up = static_cast<long>(secs);
             if (up >= 86400) std::snprintf(buf, n, "%ldd%ldh", up / 86400, (up % 86400) / 3600);
             else if (up >= 3600) std::snprintf(buf, n, "%ldh%02ldm", up / 3600, (up % 3600) / 60);
@@ -216,19 +227,25 @@ bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t 
         }
         case Kind::DriveTemp: {
             double t = 0.0;
-            if (!num("temp_max", t)) return false;
+            if (!num(0, t)) return false;
             std::snprintf(buf, n, "%.0f\xC2\xB0" "C", t);
             return true;
         }
         case Kind::Md: {  // md RAID members: active/required
             double active = 0.0, required = 0.0;
-            if (!num("md_active", active) || !num("md_required", required)) return false;
+            if (!num(0, active) || !num(1, required)) return false;
             std::snprintf(buf, n, "%.0f/%.0f", active, required);
             return true;
         }
         case Kind::None: break;
     }
     return false;
+}
+
+bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t n) {
+    if (n > 0) buf[0] = '\0';
+    DetailLine line;
+    return prepareDetail(key, line) && formatDetail(snap, line, buf, n);
 }
 
 }  // namespace yad

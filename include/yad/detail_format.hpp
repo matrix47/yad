@@ -17,12 +17,24 @@
 
 namespace yad {
 
+// A detail line resolved once (when a card is built): what it shows and the snapshot keys it reads.
+struct DetailLine {
+    int kind = 0;  // 0: not a detail line
+    std::string keys[3];
+};
+
+// Resolves `key`; false (and out.kind == 0) if it is not a detail line.
+bool prepareDetail(std::string_view key, DetailLine &out);
+
+// Formats a resolved line from the snapshot into buf (NUL-terminated); false if its numbers are
+// missing. Builds no strings.
+bool formatDetail(const Snapshot &snapshot, const DetailLine &line, char *buf, size_t bufSize);
+
 // True if `key` names a detail line. Appends the numeric snapshot keys it is formatted from to
 // `inputs` (if given), so exporters keep them.
 bool detailInputs(std::string_view key, std::vector<std::string> *inputs = nullptr);
 
-// Formats the detail line `key` from the snapshot into buf (NUL-terminated). False if `key` is not
-// a detail line or its numbers are missing.
+// prepareDetail + formatDetail.
 bool formatDetail(const Snapshot &snapshot, std::string_view key, char *buf, size_t bufSize);
 
 }  // namespace yad

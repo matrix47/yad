@@ -3,6 +3,7 @@
 #include "yad/types.hpp"
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace yad {
 
@@ -50,8 +51,8 @@ struct BitmapFont {
     const uint8_t *alphaData = nullptr;
 };
 
-const NinePatchAsset *findNinePatchAsset(const std::string &pathOrName);
-const IconAsset *findIconAsset(const std::string &name, int desiredSize);
+const NinePatchAsset *findNinePatchAsset(std::string_view pathOrName);
+const IconAsset *findIconAsset(std::string_view name, int desiredSize);
 const BitmapFont *findBitmapFont(int desiredSize, bool bold);
 
 }  // namespace yad

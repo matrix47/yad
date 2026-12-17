@@ -10,6 +10,7 @@
 namespace yad {
 
 class IPipeWireProvider;
+struct CardState;  // one card of the current page (view.cpp)
 
 class DashboardView {
 public:
@@ -66,7 +67,6 @@ public:
     void restore();
 
 private:
-    struct CardState;
     void rebuildPage();
 
     DashboardConfig ownedConfig_;

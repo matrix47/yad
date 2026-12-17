@@ -76,7 +76,7 @@ static inline uint32_t blend32(uint32_t dst, uint8_t r, uint8_t g, uint8_t b, ui
     return pack32(or_, og_, ob_);
 }
 
-static uint32_t nextUtf8Codepoint(const std::string &s, size_t &idx) {
+static uint32_t nextUtf8Codepoint(std::string_view s, size_t &idx) {
     const unsigned char c0 = static_cast<unsigned char>(s[idx]);
     if (c0 < 0x80) {
         ++idx;
@@ -501,7 +501,7 @@ void Framebuffer::drawIcon(int x, int y, const IconAsset &icon, Color tint) {
     }
 }
 
-int Framebuffer::measureText(const BitmapFont &font, const std::string &utf8) const {
+int Framebuffer::measureText(const BitmapFont &font, std::string_view utf8) const {
     int w = 0;
     size_t idx = 0;
     while (idx < utf8.size()) {
@@ -511,9 +511,9 @@ int Framebuffer::measureText(const BitmapFont &font, const std::string &utf8) co
     return w;
 }
 
-std::string Framebuffer::elideText(const BitmapFont &font, const std::string &utf8, int maxWidth) const {
+std::string Framebuffer::elideText(const BitmapFont &font, std::string_view utf8, int maxWidth) const {
     if (maxWidth <= 0) return {};
-    if (measureText(font, utf8) <= maxWidth) return utf8;
+    if (measureText(font, utf8) <= maxWidth) return std::string(utf8);
 
     const std::string ellipsis = "...";
     const int ellW = measureText(font, ellipsis);
@@ -528,7 +528,7 @@ std::string Framebuffer::elideText(const BitmapFont &font, const std::string &ut
         const FontGlyph *g = findGlyph(font, cp);
         const int adv = g ? g->advance : 0;
         if (curW + adv + ellW > maxWidth) break;
-        out.append(utf8, prevIdx, idx - prevIdx);
+        out.append(utf8.substr(prevIdx, idx - prevIdx));
         curW += adv;
     }
     return out + ellipsis;
@@ -536,7 +536,7 @@ std::string Framebuffer::elideText(const BitmapFont &font, const std::string &ut
 
 void Framebuffer::drawText(const Rect &r,
                            const BitmapFont &font,
-                           const std::string &utf8,
+                           std::string_view utf8,
                            Color color,
                            uint8_t align,
                            int xOffset) {

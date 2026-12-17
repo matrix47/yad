@@ -183,6 +183,9 @@ cmake --build build-stats --target yad_preview
     --alloc-stats 60 --alloc-sites 15
 ```
 
+Cards resolve their params and snapshot keys when a page is built and format their text into
+fixed buffers, so preparing and drawing a frame allocate nothing; building a page still does.
+
 ## WeAct Studio USB display (`yad_weact`)
 
 `apps/yad_weact` drives WeAct Studio Display FS V1 USB CDC screens (`1a86:fe0c`, e.g. 0.96" `80×160` and 3.5" `320×480`) directly in `RGB565` with zero SDL/Qt dependencies, hotplug reconnect, and `inotify` live config reload.

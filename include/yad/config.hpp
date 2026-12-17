@@ -40,17 +40,29 @@ struct ParamValue {
     Type type = Type::Null;
     bool bVal = false;
     double dVal = 0.0;
+    // The value as text, for every type but Null: a number or bool keeps its text too (written
+    // when the config is loaded), so a card can hold any text param as a view.
     std::string_view sVal;
 
+    static std::string numberText(double v) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%.6g", v);
+        return std::string(buf);
+    }
+
     std::string asString(const std::string &fallback = {}) const {
-        if (type == Type::String) return std::string(sVal);
+        if (type == Type::Null) return fallback;
+        if (type == Type::String || !sVal.empty()) return std::string(sVal);
         if (type == Type::Bool) return bVal ? "true" : "false";
-        if (type == Type::Double) {
-            char buf[48];
-            std::snprintf(buf, sizeof(buf), "%.6g", dVal);
-            return std::string(buf);
-        }
-        return fallback;
+        return numberText(dVal);
+    }
+
+    // As asString, without a copy: views into the config (or into `fallback`).
+    std::string_view text(std::string_view fallback = {}) const {
+        if (type == Type::Null) return fallback;
+        if (type == Type::String || !sVal.empty()) return sVal;
+        if (type == Type::Bool) return bVal ? "true" : "false";
+        return fallback;  // a number without its text (a ParamValue built by hand)
     }
 
     double asDouble(double fallback = 0.0) const {
@@ -102,6 +114,11 @@ public:
     std::string getString(std::string_view key, const std::string &fallback = {}) const {
         const ParamValue *v = find(key);
         return v ? v->asString(fallback) : fallback;
+    }
+    // A text param as a view into the config, which outlives the cards built from it.
+    std::string_view getText(std::string_view key, std::string_view fallback = {}) const {
+        const ParamValue *v = find(key);
+        return v ? v->text(fallback) : fallback;
     }
     double getDouble(std::string_view key, double fallback = 0.0) const {
         const ParamValue *v = find(key);

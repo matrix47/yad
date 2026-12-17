@@ -179,9 +179,11 @@ static ParamMap parseParamMap(PageParser &st, const cJSON *obj) {
         if (cJSON_IsBool(child)) {
             pv.type = ParamValue::Type::Bool;
             pv.bVal = static_cast<bool>(cJSON_IsTrue(child));
+            pv.sVal = pv.bVal ? "true" : "false";
         } else if (cJSON_IsNumber(child)) {
             pv.type = ParamValue::Type::Double;
             pv.dVal = child->valuedouble;
+            pv.sVal = st.str(ParamValue::numberText(pv.dVal).c_str());
         } else if (cJSON_IsString(child) && child->valuestring) {
             pv.type = ParamValue::Type::String;
             pv.sVal = st.str(child->valuestring);

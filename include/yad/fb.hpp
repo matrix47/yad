@@ -4,6 +4,7 @@
 #include "yad/types.hpp"
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yad {
@@ -68,14 +69,15 @@ public:
     // Opaque copy of an RGB565 image (srcStride in pixels) with its top-left at (x, y), clipped.
     void blit565(int x, int y, int w, int h, const uint16_t *src, int srcStride);
 
-    int measureText(const BitmapFont &font, const std::string &utf8) const;
+    int measureText(const BitmapFont &font, std::string_view utf8) const;
     void drawText(const Rect &r,
                   const BitmapFont &font,
-                  const std::string &utf8,
+                  std::string_view utf8,
                   Color color,
                   uint8_t align,
                   int xOffset = 0);
-    std::string elideText(const BitmapFont &font, const std::string &utf8, int maxWidth) const;
+    // utf8 cut to fit maxWidth, "..." appended when it had to be cut.
+    std::string elideText(const BitmapFont &font, std::string_view utf8, int maxWidth) const;
 
 private:
     void blendUnchecked(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
