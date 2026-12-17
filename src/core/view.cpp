@@ -1098,22 +1098,6 @@ std::string DashboardView::hitTestPageSwitcherLink(int x, int y) const {
     return {};
 }
 
-void DashboardView::release() {
-    released_ = true;
-    cards_ = nullptr;
-    cardCount_ = 0;
-    arena_.release();
-    fb_.release();
-}
-
-void DashboardView::restore() {
-    if (!released_) return;
-    released_ = false;
-    fb_.resize(fb_.width(), fb_.height());
-    arena_.reserve(arenaBytes_);
-    rebuildPage();
-}
-
 std::string DashboardView::hitTestTapAction(int x, int y) const {
     for (const CardState *st : cards()) {
         if (!st->col) continue;
@@ -1153,14 +1137,14 @@ void DashboardView::prepareConfig(bool collectKeys) {
     cardCount_ = 0;
     if (table) keys_ = std::move(table);
     arenaBytes_ = biggest;
-    if (!released_) arena_.reserve(arenaBytes_);
+    arena_.reserve(arenaBytes_);
 }
 
 void DashboardView::rebuildPage() {
     cards_ = nullptr;
     cardCount_ = 0;
     arena_.reset();
-    if (released_ || config().pages.empty()) return;
+    if (config().pages.empty()) return;
     buildPage(currentPage_, nullptr);
 }
 

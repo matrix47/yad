@@ -143,8 +143,6 @@ std::string YadEngine::takeAppRequest() {
 void YadEngine::setSuspended(bool suspended) {
     if (suspended == suspended_) return;
     suspended_ = suspended;
-    if (suspended) view_.release();
-    else view_.restore();
     updateExporterUsageForCurrentPage(platform_.nowMs());
 }
 

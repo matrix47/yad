@@ -9,14 +9,22 @@
 set(YAD_IMMICH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/photo_frame.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/jpeg_decode.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/jpeg_memory_esp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/image.cpp)
 
 if(DEFINED ESP_PLATFORM)
     idf_component_register(
         SRCS ${YAD_IMMICH_SOURCES}
         INCLUDE_DIRS include
-        REQUIRES yad json espressif__esp_new_jpeg
+        REQUIRES yad espressif__esp_new_jpeg
         PRIV_REQUIRES heap)
+    # esp_new_jpeg's allocations come from an arena reserved once (src/jpeg_memory_esp.cpp).
+    target_link_libraries(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=jpeg_calloc_inner" "-Wl,--wrap=jpeg_calloc_align_inner"
+        "-Wl,--wrap=jpeg_free" "-Wl,--wrap=jpeg_free_align"
+        # The wrappers' object is pulled in before the decoder library asks for them.
+        "-Wl,-u,__wrap_jpeg_calloc_inner" "-Wl,-u,__wrap_jpeg_calloc_align_inner"
+        "-Wl,-u,__wrap_jpeg_free" "-Wl,-u,__wrap_jpeg_free_align")
     return()
 endif()
 

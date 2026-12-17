@@ -180,8 +180,8 @@ private:
 }  // namespace
 
 // Internal SRAM and PSRAM at an app switch: what the switch freed or took.
-static void logHeap(const char *tag, const char *what) {
-    ESP_LOGI(tag, "[app] %s: internal free=%u largest=%u | psram free=%u largest=%u", what,
+static void logHeap(const char *tag, const char *what, const char *name = "") {
+    ESP_LOGI(tag, "[app] %s%s: internal free=%u largest=%u | psram free=%u largest=%u", what, name,
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
@@ -220,6 +220,20 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
         }
     }
 
+    // Apps are created once, now: each reserves the memory it will use, so switching to one and
+    // back allocates nothing.
+    std::vector<std::unique_ptr<IScreenApp>> apps;
+    apps.reserve(b.apps.size());
+    {
+        const ScreenAppContext ctx{platform, engine.appFramebuffer(),
+                                   std::string_view(dashboard.settingsJson, dashboard.settingsLen)};
+        for (const auto &f : b.apps) {
+            apps.push_back(f.create ? f.create(ctx) : nullptr);
+            if (!apps.back()) ESP_LOGE(TAG, "[app] %s failed to start", f.name.c_str());
+        }
+        if (!b.apps.empty()) logHeap(TAG, "apps created");
+    }
+
     b.wifi.hostname = hostname;
     b.wifi.logTag = TAG;
     esp32wifi::start(b.wifi);
@@ -231,40 +245,35 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
     Diagnostics diag(TAG, engine);
 
     // The full-screen app on screen instead of the dashboard, if any.
-    std::unique_ptr<IScreenApp> app;
-    std::string appName;
+    IScreenApp *app = nullptr;
+    const char *appName = "";
     uint64_t lastAppDiagMs = 0;
-    const auto enterApp = [&](const std::string &name) {
-        const ScreenAppFactory *factory = nullptr;
-        for (const auto &f : b.apps) {
-            if (f.name == name) factory = &f;
+    static IScreenApp::DiagText appDiag;
+    const auto enterApp = [&](std::string_view name) {
+        size_t idx = b.apps.size();
+        for (size_t i = 0; i < b.apps.size(); ++i) {
+            if (b.apps[i].name == name) idx = i;
         }
-        if (!factory || !factory->create) {
-            ESP_LOGW(TAG, "[app] no app \"%s\" on this device", name.c_str());
+        if (idx == b.apps.size() || !apps[idx]) {
+            ESP_LOGW(TAG, "[app] no app \"%.*s\" on this device", static_cast<int>(name.size()), name.data());
             return;
         }
-        logHeap(TAG, "dashboard");
-        engine.setSuspended(true);  // free the dashboard's page state before the app allocates
-        const ScreenAppContext ctx{platform, b.renderW, b.renderH, b.engineStripLines,
-                                   std::string_view(dashboard.settingsJson, dashboard.settingsLen)};
-        app = factory->create(ctx);
-        if (!app) {
-            ESP_LOGE(TAG, "[app] %s failed to start", name.c_str());
-            engine.setSuspended(false);
-            return;
-        }
-        appName = name;
-        s_app = app.get();
+        engine.setSuspended(true);
+        app = apps[idx].get();
+        appName = b.apps[idx].name.c_str();
+        app->enter(platform.nowMs());
+        s_app = app;
         lastAppDiagMs = 0;
-        logHeap(TAG, ("started " + name).c_str());
+        logHeap(TAG, "entered ", appName);
     };
     const auto leaveApp = [&]() {
         s_app = nullptr;
-        app.reset();
+        app->leave();
+        app = nullptr;
         engine.setSuspended(false);
         diag.onPageChanged(engine.currentPage());
-        logHeap(TAG, ("left " + appName).c_str());
-        appName.clear();
+        logHeap(TAG, "left ", appName);
+        appName = "";
     };
 
     // Hard 1 Hz render metronome; wall-clock ticks +1 s on every scheduled render and resyncs
@@ -352,13 +361,14 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
                     diag.onScheduledFrame(frameNowMs, renderMs);
                 } else if (frameNowMs - lastAppDiagMs >= 10000) {
                     lastAppDiagMs = frameNowMs;
-                    ESP_LOGI(TAG, "[app %s] render=%llu ms ha=%d sram=%u/%u psram=%u/%u | %s", appName.c_str(),
+                    app->diagnostics(appDiag);
+                    ESP_LOGI(TAG, "[app %s] render=%llu ms ha=%d sram=%u/%u psram=%u/%u | %s", appName,
                              static_cast<unsigned long long>(renderMs), engine.haConnected() ? 1 : 0,
                              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
                              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
                              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
-                             app->diagnostics().c_str());
+                             appDiag.c_str());
                 }
             }
         }

@@ -2,21 +2,42 @@
 #include "jpeg_decode.hpp"
 
 #if defined(ESP_PLATFORM)
-#include "esp_heap_caps.h"
 #include "esp_jpeg_dec.h"
 #elif defined(YAD_HAVE_TURBOJPEG)
 #include <turbojpeg.h>
 #endif
 
 #include <algorithm>
-#include <string>
-#include <vector>
+#include <new>
 
 namespace yad::immich {
 
+namespace {
+
+// The part of `buf` after its first `used` bytes, 16-byte aligned: room for an intermediate image.
+uint8_t *spareAfter(uint8_t *buf, size_t used, size_t capacity, size_t &spareLen) {
+    const uintptr_t at = (reinterpret_cast<uintptr_t>(buf) + used + 15) & ~static_cast<uintptr_t>(15);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(buf) + capacity;
+    spareLen = at < end ? end - at : 0;
+    return reinterpret_cast<uint8_t *>(at);
+}
+
+}  // namespace
+
+JpegDecoder::~JpegDecoder() { ::operator delete(tables_); }
+
 #if defined(ESP_PLATFORM)
 
-static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image565 &out, std::string &err) {
+namespace {
+
+// esp_new_jpeg 1.0.2, measured: an image W pixels wide takes W x 96 bytes of row buffers (twice
+// that for some scale factors, e.g. 972 -> 632 wide) and up to ~20 KB of tables per decoder
+// instance.
+constexpr size_t kRowBytesPerPixel = 192;
+constexpr size_t kTablesBytes = 24 * 1024;
+
+bool espDecodeOnce(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out,
+                   TextBuf<64> &err) {
     jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
     cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
     jpeg_dec_handle_t dec = nullptr;
@@ -34,9 +55,10 @@ static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image56
     jpeg_dec_close(dec);
     dec = nullptr;
     if (rc != JPEG_ERR_OK) {
-        err = "header rc=" + std::to_string(static_cast<int>(rc));
+        err.format("header rc=%d", static_cast<int>(rc));
         return false;
     }
+
     // The decoder scales down by at most 1/8 (to multiples of 8). Wider panoramas than that
     // decode at the smallest size it allows, as RGB888, and are resampled to outW x outH here.
     const auto minScaled = [](int src) { return ((src + 7) / 8 + 7) / 8 * 8; };
@@ -61,93 +83,73 @@ static bool espDecodeOnce(uint8_t *data, size_t len, int outW, int outH, Image56
     rc = jpeg_dec_parse_header(dec, &io, &info);
     if (rc == JPEG_ERR_OK) rc = jpeg_dec_get_outbuf_len(dec, &outLen);
     if (rc == JPEG_ERR_OK && twoStep && outLen == midW * midH * 3) {
-        // Check each block before allocating it, since a failed allocation aborts.
-        const size_t outBytes = static_cast<size_t>(outW) * outH * sizeof(uint16_t);
-        if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < static_cast<size_t>(outLen) + 64 * 1024) {
-            err = "no memory for decoded image";
+        // The intermediate image goes behind the JPEG in its own buffer.
+        size_t spareLen = 0;
+        uint8_t *rgb = spareAfter(data, len, capacity, spareLen);
+        if (spareLen < static_cast<size_t>(outLen)) {
+            err = "photo too large to scale";
         } else {
-            std::vector<uint8_t, Aligned16Allocator<uint8_t>> rgb(static_cast<size_t>(outLen));
-            io.outbuf = rgb.data();
+            io.outbuf = rgb;
             rc = jpeg_dec_process(dec, &io);
             jpeg_dec_close(dec);
             dec = nullptr;
             if (rc == JPEG_ERR_OK) {
-                if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < outBytes + 64 * 1024) {
-                    err = "no memory for resampled image";
-                } else {
-                    resampleRgb888To565(rgb.data(), midW, midH, midW * 3, out, outW, outH);
-                    ok = true;
-                }
+                ok = resampleRgb888To565(rgb, midW, midH, midW * 3, out, outW, outH);
+                if (!ok) err = "image buffer too small";
             }
         }
     } else if (rc == JPEG_ERR_OK && !twoStep && outLen == outW * outH * 2) {
-        // Decode straight into the (16-byte-aligned) image instead of a decoder buffer plus a copy:
-        // the copy needed a second ~700 KB block, which fragmented PSRAM often could not supply.
-        // Check first, since a failed allocation aborts.
-        if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < static_cast<size_t>(outLen) + 64 * 1024) {
-            err = "no memory for decoded image";
+        // Decode straight into the (16-byte-aligned) image instead of a decoder buffer plus a copy.
+        if (!out.setSize(outW, outH)) {
+            err = "image buffer too small";
         } else {
-            out.px.resize(static_cast<size_t>(outW) * outH);
-            io.outbuf = reinterpret_cast<uint8_t *>(out.px.data());
+            io.outbuf = reinterpret_cast<uint8_t *>(out.data());
             rc = jpeg_dec_process(dec, &io);
-            if (rc == JPEG_ERR_OK) {
-                out.width = outW;
-                out.height = outH;
-                ok = true;
-            } else {
-                out.clear();
-            }
+            ok = rc == JPEG_ERR_OK;
+            if (!ok) out.clear();
         }
     } else if (rc == JPEG_ERR_OK) {
-        err = "unexpected out size " + std::to_string(outLen);
+        err.format("unexpected out size %d", outLen);
     }
-    if (!ok && err.empty()) err = "rc=" + std::to_string(static_cast<int>(rc));
+    if (!ok && err.empty()) err.format("rc=%d", static_cast<int>(rc));
     if (dec) jpeg_dec_close(dec);
     return ok;
 }
 
-bool decodeJpeg(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out, std::string &err) {
-    // esp_new_jpeg is strictly baseline (SOF0, 2 DC + 2 AC Huffman tables). Encoders such as Immich's
-    // emit SOF1 with a third table, so re-encode those losslessly to standard tables first.
-    if (jpegIsStrictBaseline(data, len)) return espDecodeOnce(data, len, outW, outH, out, err);
+}  // namespace
 
-    // Preferred: transcode inside the download buffer, so no second multi-MB block is needed
-    // (separate buffers fragmented PSRAM until large previews no longer fit).
-    std::string terr;
-    if (capacity >= len + 64 * 1024) {
-        size_t outLen = 0;
-        if (!jpegToBaselineInPlace(data, len, capacity, outLen, &terr)) {
-            err = "transcode: " + terr;
-            return false;
-        }
-        return espDecodeOnce(data, outLen, outW, outH, out, err);
-    }
-
-    // Fallback: a temporary buffer, only if the heap has a block for it (a failed operator new
-    // aborts). Retry once larger, since re-encoding can grow small, highly compressed files a lot.
-    const size_t reserves[] = {jpegInPlaceCapacity(len), len * 2 + 64 * 1024};
-    for (size_t reserve : reserves) {
-        const size_t need = reserve + 64 * 1024;
-        const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-        if (largest < need) {
-            err = "no memory to transcode (need " + std::to_string(need / 1024) + " KB, largest " +
-                  std::to_string(largest / 1024) + " KB)";
-            return false;
-        }
-        std::vector<uint8_t> baseline;
-        if (jpegToBaseline(data, len, baseline, &terr, reserve)) {
-            return espDecodeOnce(baseline.data(), baseline.size(), outW, outH, out, err);
-        }
-        if (terr != "transcoded output too large") break;
-    }
-    err = "transcode: " + terr;
-    return false;
+bool JpegDecoder::prepare(int maxWidth) {
+    if (!tables_) tables_ = ::operator new(jpegTranscodeTablesBytes(), std::nothrow);
+    if (!tables_) return false;
+    const size_t rows = static_cast<size_t>(std::max(0, maxWidth)) * kRowBytesPerPixel;
+    return jpegArenaReserve(rows + kTablesBytes);
 }
+
+bool JpegDecoder::decode(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out,
+                         TextBuf<64> &err) {
+    err.clear();
+    // esp_new_jpeg is strictly baseline (SOF0, 2 DC + 2 AC Huffman tables). Encoders such as Immich's
+    // emit SOF1 with a third table, so re-encode those losslessly to standard tables first, inside
+    // the download buffer.
+    if (jpegIsStrictBaseline(data, len)) return espDecodeOnce(data, len, capacity, outW, outH, out, err);
+    size_t baselineLen = 0;
+    const char *why = "";
+    if (!jpegToBaselineInPlace(data, len, capacity, tables_, baselineLen, why)) {
+        err.format("transcode: %s", why);
+        return false;
+    }
+    return espDecodeOnce(data, baselineLen, capacity, outW, outH, out, err);
+}
+
+unsigned JpegDecoder::spills() { return jpegArenaSpills(); }
 
 #elif defined(YAD_HAVE_TURBOJPEG)
 
-bool decodeJpeg(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out, std::string &err) {
-    (void)capacity;
+bool JpegDecoder::prepare(int) { return true; }
+
+bool JpegDecoder::decode(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out,
+                         TextBuf<64> &err) {
+    err.clear();
     tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
     if (!tj) {
         err = "tj3Init failed";
@@ -172,24 +174,44 @@ bool decodeJpeg(uint8_t *data, size_t len, size_t capacity, int outW, int outH, 
             }
         }
         tj3SetScalingFactor(tj, best);
-        std::vector<uint8_t> rgb(static_cast<size_t>(bestW) * bestH * 3);
-        if (tj3Decompress8(tj, data, len, rgb.data(), bestW * 3, TJPF_RGB) == 0) {
-            resampleRgb888To565(rgb.data(), bestW, bestH, bestW * 3, out, outW, outH);
-            ok = true;
+        // Put the intermediate image behind the JPEG in its own buffer when it fits; fall back to
+        // a temporary heap buffer on desktop if a large preview + scaled RGB888 exceeds capacity.
+        const size_t rgbBytes = static_cast<size_t>(bestW) * static_cast<size_t>(bestH) * 3;
+        size_t spareLen = 0;
+        uint8_t *rgb = spareAfter(data, len, capacity, spareLen);
+        uint8_t *ownedRgb = nullptr;
+        if (spareLen < rgbBytes) {
+            ownedRgb = new (std::nothrow) uint8_t[rgbBytes];
+            rgb = ownedRgb;
         }
+        if (!rgb) {
+            err = "no memory to scale";
+        } else if (tj3Decompress8(tj, data, len, rgb, bestW * 3, TJPF_RGB) == 0) {
+            ok = resampleRgb888To565(rgb, bestW, bestH, bestW * 3, out, outW, outH);
+            if (!ok) err = "image buffer too small";
+        } else {
+            err = tj3GetErrorStr(tj);
+        }
+        delete[] ownedRgb;
+    } else {
+        err = tj3GetErrorStr(tj);
     }
-    if (!ok) err = tj3GetErrorStr(tj);
     tj3Destroy(tj);
     return ok;
 }
 
+unsigned JpegDecoder::spills() { return 0; }
+
 #else
 
-bool decodeJpeg(uint8_t *data, size_t len, size_t capacity, int outW, int outH, Image565 &out, std::string &err) {
-    (void)data; (void)len; (void)capacity; (void)outW; (void)outH; (void)out;
+bool JpegDecoder::prepare(int) { return true; }
+
+bool JpegDecoder::decode(uint8_t *, size_t, size_t, int, int, Image565 &, TextBuf<64> &err) {
     err = "no JPEG decoder in this build (libturbojpeg not found)";
     return false;
 }
+
+unsigned JpegDecoder::spills() { return 0; }
 
 #endif
 

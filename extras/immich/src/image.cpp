@@ -3,10 +3,45 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <new>
+#include <utility>
 
 namespace yad::immich {
+
+Image565::~Image565() { release(); }
+
+void Image565::release() {
+    if (px_) ::operator delete(px_, std::align_val_t{16});
+    px_ = nullptr;
+    cap_ = 0;
+    width = height = 0;
+}
+
+bool Image565::reserve(size_t pixels) {
+    if (pixels <= cap_) return true;
+    if (pixels > SIZE_MAX / sizeof(uint16_t)) return false;
+    void *p = ::operator new(pixels * sizeof(uint16_t), std::align_val_t{16}, std::nothrow);
+    if (!p) return false;
+    if (px_) ::operator delete(px_, std::align_val_t{16});
+    px_ = static_cast<uint16_t *>(p);
+    cap_ = pixels;
+    width = height = 0;
+    return true;
+}
+
+bool Image565::setSize(int w, int h) {
+    if (w <= 0 || h <= 0 || static_cast<size_t>(w) * static_cast<size_t>(h) > cap_) return false;
+    width = w;
+    height = h;
+    return true;
+}
+
+void swap(Image565 &a, Image565 &b) noexcept {
+    std::swap(a.width, b.width);
+    std::swap(a.height, b.height);
+    std::swap(a.px_, b.px_);
+    std::swap(a.cap_, b.cap_);
+}
 
 bool jpegDimensions(const uint8_t *data, size_t len, int &width, int &height, int *sofMarker) {
     width = height = 0;
@@ -58,11 +93,8 @@ void fitContain(int srcW, int srcH, int boxW, int boxH, int multiple, int &outW,
     outH = static_cast<int>(std::max<long long>(multiple, h));
 }
 
-void resampleRgb888To565(const uint8_t *src, int srcW, int srcH, int srcStride, Image565 &dst, int dstW, int dstH) {
-    dst.width = dstW;
-    dst.height = dstH;
-    dst.px.assign(static_cast<size_t>(dstW) * dstH, 0);
-    if (!src || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return;
+bool resampleRgb888To565(const uint8_t *src, int srcW, int srcH, int srcStride, Image565 &dst, int dstW, int dstH) {
+    if (!src || srcW <= 0 || srcH <= 0 || !dst.setSize(dstW, dstH)) return false;
 
     // 16.16 fixed point, sampling at pixel centres.
     const int64_t sx = (static_cast<int64_t>(srcW) << 16) / dstW;
@@ -76,7 +108,7 @@ void resampleRgb888To565(const uint8_t *src, int srcW, int srcH, int srcStride, 
         const int wy = static_cast<int>((fy >> 8) & 0xFF);
         const uint8_t *r0 = src + static_cast<size_t>(y0) * srcStride;
         const uint8_t *r1 = src + static_cast<size_t>(y1) * srcStride;
-        uint16_t *out = &dst.px[static_cast<size_t>(y) * dstW];
+        uint16_t *out = dst.data() + static_cast<size_t>(y) * dstW;
         for (int x = 0; x < dstW; ++x) {
             int64_t fx = (x * sx) + (sx >> 1) - (1 << 15);
             if (fx < 0) fx = 0;
@@ -95,6 +127,7 @@ void resampleRgb888To565(const uint8_t *src, int srcW, int srcH, int srcStride, 
             out[x] = static_cast<uint16_t>(((c[0] & 0xF8) << 8) | ((c[1] & 0xFC) << 3) | (c[2] >> 3));
         }
     }
+    return true;
 }
 
 }  // namespace yad::immich
@@ -292,8 +325,22 @@ struct SpanOut {
     }
 };
 
-void appendBytes(std::vector<uint8_t> &o, const uint8_t *p, size_t n) { o.insert(o.end(), p, p + n); }
-void appendBytes(SpanOut &o, const uint8_t *p, size_t n) {
+// A few bytes built on the stack (segment payloads, the kept DQT segments).
+template <size_t N>
+struct FixedOut {
+    uint8_t b[N];
+    size_t pos = 0;
+    bool overflow = false;
+    void push_back(uint8_t x) {
+        if (pos < N) b[pos++] = x;
+        else overflow = true;
+    }
+    const uint8_t *data() const { return b; }
+    size_t size() const { return pos; }
+};
+
+template <class O>
+void appendBytes(O &o, const uint8_t *p, size_t n) {
     for (size_t k = 0; k < n; ++k) o.push_back(p[k]);
 }
 
@@ -335,10 +382,10 @@ template <class O>
 void putDht(O &o, uint8_t tcth, const uint8_t bits[16], const uint8_t *vals) {
     int n = 0;
     for (int i = 0; i < 16; ++i) n += bits[i];
-    std::vector<uint8_t> p;
+    FixedOut<1 + 16 + 256> p;
     p.push_back(tcth);
-    p.insert(p.end(), bits, bits + 16);
-    p.insert(p.end(), vals, vals + n);
+    appendBytes(p, bits, 16);
+    appendBytes(p, vals, static_cast<size_t>(n));
     putSeg(o, 0xC4, p.data(), p.size());
 }
 
@@ -392,32 +439,35 @@ bool jpegIsStrictBaseline(const uint8_t *data, size_t len) {
 
 namespace {
 
-// Re-encodes `data` as strict baseline into `out`. When `srcOffset` != SIZE_MAX the input lives
-// inside out.base at that offset (in-place mode) and out.limit trails the reader.
-bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t srcOffset, std::string *err) {
+// ~15 KB of tables: kept off the (small, on MCUs) task stack, in memory the caller reserved.
+struct TranscodeTables {
+    DecTable dc[4], ac[4];
+    EncTable encDc[2], encAc[2];
+};
+
+// Re-encodes `data` as strict baseline into `out`, in place: the input lives inside out.base at
+// `srcOffset` and out.limit trails the reader.
+bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t srcOffset, TranscodeTables &tabs,
+                         const char *&err) {
     auto fail = [&](const char *why) {
-        if (err) *err = why;
+        err = why;
         return false;
     };
     if (!data || len < 4 || data[0] != 0xFF || data[1] != 0xD8) return fail("not a JPEG");
 
-    // ~15 KB of tables: keep them off the (small, on MCUs) task stack.
-    struct Tables {
-        DecTable dc[4], ac[4];
-        EncTable encDc[2], encAc[2];
-    };
-    std::unique_ptr<Tables> tabs(new (std::nothrow) Tables());
-    if (!tabs) return fail("out of memory");
-    DecTable *dc = tabs->dc;
-    DecTable *ac = tabs->ac;
-    std::vector<uint8_t> dqt;
-    std::vector<Comp> comps;
+    DecTable *dc = tabs.dc;
+    DecTable *ac = tabs.ac;
+    for (int k = 0; k < 4; ++k) dc[k].valid = ac[k].valid = false;
+    FixedOut<1024> dqt;  // the DQT segments, copied as they are (4 tables take 4 x 133 bytes at most)
+    Comp comps[4];
+    int compCount = 0;
     int width = 0, height = 0;
     unsigned restartInterval = 0;
     bool haveSof = false;
     size_t i = 2;
     size_t scanStart = 0;
-    std::vector<Comp> scanComps;
+    Comp scanComps[4];
+    int scanCount = 0;
 
     while (i + 4 <= len) {
         if (data[i] != 0xFF) return fail("bad marker");
@@ -432,6 +482,7 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
 
         if (m == 0xDB) {
             putSeg(dqt, 0xDB, s, n);
+            if (dqt.overflow) return fail("too many quantization tables");
         } else if (m == 0xC4) {
             size_t j = 0;
             while (j + 17 <= n) {
@@ -452,6 +503,7 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
             width = (s[3] << 8) | s[4];
             const int nf = s[5];
             if (nf < 1 || nf > 4 || n < static_cast<size_t>(6 + 3 * nf)) return fail("bad SOF");
+            compCount = 0;
             for (int k = 0; k < nf; ++k) {
                 Comp c;
                 c.id = s[6 + 3 * k];
@@ -459,7 +511,7 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
                 c.v = s[7 + 3 * k] & 0x0F;
                 c.tq = s[8 + 3 * k];
                 if (c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4) return fail("bad sampling");
-                comps.push_back(c);
+                comps[compCount++] = c;
             }
             haveSof = true;
         } else if (m >= 0xC2 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
@@ -467,18 +519,18 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
         } else if (m == 0xDA) {
             if (!haveSof || width <= 0 || height <= 0) return fail("SOS before SOF");
             const int ns = s[0];
-            if (ns != static_cast<int>(comps.size()) || n < static_cast<size_t>(1 + 2 * ns + 3)) {
+            if (ns != compCount || n < static_cast<size_t>(1 + 2 * ns + 3)) {
                 return fail("multi-scan JPEG not supported");
             }
             for (int k = 0; k < ns; ++k) {
                 const uint8_t cid = s[1 + 2 * k];
-                auto it = std::find_if(comps.begin(), comps.end(), [&](const Comp &c) { return c.id == cid; });
-                if (it == comps.end()) return fail("bad SOS component");
+                const Comp *it = std::find_if(comps, comps + compCount, [&](const Comp &c) { return c.id == cid; });
+                if (it == comps + compCount) return fail("bad SOS component");
                 Comp c = *it;
                 c.dcSel = s[2 + 2 * k] >> 4;
                 c.acSel = s[2 + 2 * k] & 0x0F;
                 if (c.dcSel > 3 || c.acSel > 3 || !dc[c.dcSel].valid || !ac[c.acSel].valid) return fail("missing Huffman table");
-                scanComps.push_back(c);
+                scanComps[scanCount++] = c;
             }
             const uint8_t ss = s[1 + 2 * ns], se = s[2 + 2 * ns], ahal = s[3 + 2 * ns];
             if (ss != 0 || se != 63 || ahal != 0) return fail("not a sequential scan");
@@ -495,14 +547,15 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
     out.push_back(0xD8);
     appendBytes(out, dqt.data(), dqt.size());
     {
-        std::vector<uint8_t> p;
+        FixedOut<6 + 3 * 4> p;
         p.push_back(8);
         p.push_back(static_cast<uint8_t>(height >> 8));
         p.push_back(static_cast<uint8_t>(height & 0xFF));
         p.push_back(static_cast<uint8_t>(width >> 8));
         p.push_back(static_cast<uint8_t>(width & 0xFF));
-        p.push_back(static_cast<uint8_t>(comps.size()));
-        for (const auto &c : comps) {
+        p.push_back(static_cast<uint8_t>(compCount));
+        for (int k = 0; k < compCount; ++k) {
+            const Comp &c = comps[k];
             p.push_back(c.id);
             p.push_back(static_cast<uint8_t>((c.h << 4) | c.v));
             p.push_back(c.tq);
@@ -511,7 +564,7 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
     }
     putDht(out, 0x00, kStdDcLumBits, kStdDcLumVals);
     putDht(out, 0x10, kStdAcLumBits, kStdAcLumVals);
-    const bool color = scanComps.size() > 1;
+    const bool color = scanCount > 1;
     if (color) {
         putDht(out, 0x01, kStdDcChrBits, kStdDcChrVals);
         putDht(out, 0x11, kStdAcChrBits, kStdAcChrVals);
@@ -521,9 +574,9 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
         putSeg(out, 0xDD, p, 2);
     }
     {
-        std::vector<uint8_t> p;
-        p.push_back(static_cast<uint8_t>(scanComps.size()));
-        for (size_t k = 0; k < scanComps.size(); ++k) {
+        FixedOut<1 + 2 * 4 + 3> p;
+        p.push_back(static_cast<uint8_t>(scanCount));
+        for (int k = 0; k < scanCount; ++k) {
             p.push_back(scanComps[k].id);
             p.push_back(k == 0 ? 0x00 : 0x11);
         }
@@ -533,8 +586,8 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
         putSeg(out, 0xDA, p.data(), p.size());
     }
 
-    EncTable *encDc = tabs->encDc;
-    EncTable *encAc = tabs->encAc;
+    EncTable *encDc = tabs.encDc;
+    EncTable *encAc = tabs.encAc;
     encDc[0].build(kStdDcLumBits, kStdDcLumVals);
     encAc[0].build(kStdAcLumBits, kStdAcLumVals);
     encDc[1].build(kStdDcChrBits, kStdDcChrVals);
@@ -542,32 +595,33 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
 
     // MCU geometry.
     int hmax = 1, vmax = 1;
-    for (const auto &c : comps) {
+    for (int k = 0; k < compCount; ++k) {
+        const Comp &c = comps[k];
         hmax = std::max<int>(hmax, c.h);
         vmax = std::max<int>(vmax, c.v);
     }
     long mcus;
-    std::vector<int> blocksPer;  // blocks per MCU, per scan component
-    if (scanComps.size() == 1) {
+    int blocksPer[4] = {};  // blocks per MCU, per scan component
+    if (scanCount == 1) {
         // Non-interleaved: one block per MCU, sized by the component's own resolution.
         const Comp &c = scanComps[0];
         const int cw = (width * c.h + hmax - 1) / hmax;
         const int ch = (height * c.v + vmax - 1) / vmax;
         mcus = static_cast<long>((cw + 7) / 8) * ((ch + 7) / 8);
-        blocksPer.push_back(1);
+        blocksPer[0] = 1;
     } else {
         const int mcuW = 8 * hmax, mcuH = 8 * vmax;
         mcus = static_cast<long>((width + mcuW - 1) / mcuW) * ((height + mcuH - 1) / mcuH);
-        for (const auto &c : scanComps) blocksPer.push_back(c.h * c.v);
+        for (int k = 0; k < scanCount; ++k) blocksPer[k] = scanComps[k].h * scanComps[k].v;
     }
 
     BitReader br(data + scanStart, len - scanStart);
     BitWriter bw(out);
     int rstIdx = 0;
     for (long mcu = 0; mcu < mcus; ++mcu) {
-        // In place, output may only reach input the reader has already consumed. Either way keep a
-        // margin: one MCU (<= 10 blocks, byte-stuffed) writes far less than this.
-        if (srcOffset != SIZE_MAX) out.limit = srcOffset + scanStart + br.pos();
+        // In place, output may only reach input the reader has already consumed. Keep a margin:
+        // one MCU (<= 10 blocks, byte-stuffed) writes far less than this.
+        out.limit = srcOffset + scanStart + br.pos();
         if (out.overflow || out.pos + 8 * 1024 > out.limit) return fail("transcoded output too large");
         if (restartInterval && mcu > 0 && (mcu % restartInterval) == 0) {
             if (!br.restart()) return fail("missing restart marker");
@@ -576,7 +630,7 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
             out.push_back(static_cast<uint8_t>(0xD0 + rstIdx));
             rstIdx = (rstIdx + 1) & 7;
         }
-        for (size_t k = 0; k < scanComps.size(); ++k) {
+        for (int k = 0; k < scanCount; ++k) {
             const DecTable &dTab = dc[scanComps[k].dcSel];
             const DecTable &aTab = ac[scanComps[k].acSel];
             const EncTable &eDc = encDc[k == 0 ? 0 : 1];
@@ -610,28 +664,18 @@ bool transcodeToBaseline(const uint8_t *data, size_t len, SpanOut &out, size_t s
     out.push_back(0xFF);
     out.push_back(0xD9);
     if (out.overflow) return fail("transcoded output too large");
-    if (err) err->clear();
+    err = "";
     return true;
 }
 
 }  // namespace
 
-bool jpegToBaseline(const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::string *err,
-                    size_t reserveBytes) {
-    out.clear();
-    out.resize(reserveBytes ? reserveBytes : jpegBaselineReserve(len));
-    SpanOut so;
-    so.base = out.data();
-    so.limit = out.size();
-    const bool ok = transcodeToBaseline(data, len, so, SIZE_MAX, err);
-    out.resize(ok ? so.pos : 0);
-    return ok;
-}
+size_t jpegTranscodeTablesBytes() { return sizeof(TranscodeTables); }
 
-bool jpegToBaselineInPlace(uint8_t *buf, size_t len, size_t cap, size_t &outLen, std::string *err) {
+bool jpegToBaselineInPlace(uint8_t *buf, size_t len, size_t cap, void *tables, size_t &outLen, const char *&err) {
     outLen = 0;
-    if (!buf || cap < len + 64 * 1024) {
-        if (err) *err = "no room to transcode in place";
+    if (!buf || !tables || cap < len + 64 * 1024) {
+        err = "no room to transcode in place";
         return false;
     }
     // Input to the tail, output from the head: the header goes into the gap, scan data trails the reader.
@@ -640,7 +684,9 @@ bool jpegToBaselineInPlace(uint8_t *buf, size_t len, size_t cap, size_t &outLen,
     SpanOut so;
     so.base = buf;
     so.limit = srcOffset;
-    if (!transcodeToBaseline(buf + srcOffset, len, so, srcOffset, err)) return false;
+    if (!transcodeToBaseline(buf + srcOffset, len, so, srcOffset, *static_cast<TranscodeTables *>(tables), err)) {
+        return false;
+    }
     outLen = so.pos;
     return true;
 }

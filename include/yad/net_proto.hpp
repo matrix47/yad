@@ -33,6 +33,8 @@ public:
     HttpResponseParser &operator=(const HttpResponseParser &) = delete;
 
     void reset();
+    // Room for response headers of `bytes` before the first response arrives.
+    void reserveHeaders(size_t bytes) { buf_.reserve(bytes); }
     // Readies gzip bodies now (the inflater's state and window, and room for `compressedBytes` of
     // a body where it is inflated whole), so the responses that come need no memory for it.
     void prepareGzip(size_t compressedBytes);
@@ -91,14 +93,6 @@ void appendHttpRequest(std::string &out,
                        std::string_view extraHeaders = {},
                        std::string_view body = {},
                        const char *contentType = nullptr);
-// The same as a new string.
-std::string buildHttpRequest(const char *method,
-                             const ParsedUrl &url,
-                             bool acceptGzip,
-                             bool keepAlive,
-                             const std::string &extraHeaders = {},
-                             const std::string &body = {},
-                             const char *contentType = nullptr);
 
 // Pure C++ RFC 6455 WebSocket client framer (upgrade handshake + masked TX + RX frames).
 class WebSocketFramer {

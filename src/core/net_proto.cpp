@@ -397,18 +397,6 @@ void appendHttpRequest(std::string &out,
     out.append(body);
 }
 
-std::string buildHttpRequest(const char *method,
-                             const ParsedUrl &url,
-                             bool acceptGzip,
-                             bool keepAlive,
-                             const std::string &extraHeaders,
-                             const std::string &body,
-                             const char *contentType) {
-    std::string req;
-    appendHttpRequest(req, method, url, acceptGzip, keepAlive, extraHeaders, body, contentType);
-    return req;
-}
-
 // gzip of "x": inflating it once makes the inflater allocate what it keeps (state, window).
 static const uint8_t kTinyGzip[] = {0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab,
                                     0x00, 0x00, 0x83, 0x16, 0xdc, 0x8c, 0x01, 0x00, 0x00, 0x00};

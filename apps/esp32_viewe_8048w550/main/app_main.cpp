@@ -311,8 +311,7 @@ extern "C" void app_main(void) {
     // switches to it, a tap on the photo switches back.
     b.env.emplace_back("IMMICH_API_KEY", CONFIG_YAD_IMMICH_API_KEY);
     b.apps.push_back({"photos", [](const yad::esp32app::ScreenAppContext &c) {
-                          return yad::immich::createPhotoFrame(c.platform, c.width, c.height, c.stripLines,
-                                                               c.settingsJson);
+                          return yad::immich::createPhotoFrame(c.platform, c.framebuffer, c.settingsJson);
                       }});
     b.wifi.networks = {{CONFIG_YAD_WIFI_SSID, CONFIG_YAD_WIFI_PASSWORD},
                        {CONFIG_YAD_WIFI_SSID2, CONFIG_YAD_WIFI_PASSWORD2}};

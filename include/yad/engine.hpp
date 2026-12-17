@@ -45,8 +45,8 @@ public:
     // The app an "app:<name>" tap action asked for ("" = none), and clears the request. The device
     // decides what that app is (see IScreenApp); yad itself only passes the name on.
     std::string takeAppRequest();
-    // While suspended (another app is on screen) the engine keeps its data and the Home Assistant
-    // link, frees the view's page state and framebuffer, and polls no node_exporter.
+    // While suspended (another app is on screen) the engine keeps its data, its page state and the
+    // Home Assistant link, and polls no node_exporter.
     void setSuspended(bool suspended);
     bool suspended() const { return suspended_; }
     int pageCount() const { return view_.pageCount(); }
@@ -86,6 +86,9 @@ public:
     const uint32_t *renderLine32(int y) { return renderStrip(y, 1).data32(); }
 
     const Framebuffer &framebuffer() const { return view_.framebuffer(); }
+    // The framebuffer (or strip buffer) for an app on screen to draw into: the engine draws nothing
+    // while suspended. The engine redraws all of it when resumed.
+    Framebuffer &appFramebuffer() { return view_.framebuffer(); }
     const uint32_t *pixels32() const { return view_.pixels32(); }
     const uint16_t *pixels565() const { return view_.pixels565(); }
     int width() const override { return view_.width(); }

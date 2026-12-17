@@ -22,18 +22,16 @@ namespace esp32app {
 
 enum class Nav { None, Next, Prev };
 
-// What a full-screen app gets when it starts.
+// What a full-screen app gets when it is created.
 struct ScreenAppContext {
     IPlatform &platform;
-    int width;
-    int height;
-    int stripLines;                 // Board::engineStripLines: the same strip budget as the dashboard
+    Framebuffer &framebuffer;       // the dashboard's strip buffer, the app's while it is on screen
     std::string_view settingsJson;  // the dashboard config's top-level settings, as JSON
 };
 
 // A full-screen app beside the dashboard, started by a yad tap action "app:<name>". It is created
-// when the dashboard switches to it and destroyed when it switches back; meanwhile the dashboard
-// is suspended (keeps its data and Home Assistant link, frees its page state and framebuffer).
+// once at startup, where it reserves its memory; while it is on screen the dashboard is suspended
+// (keeps its data, page state and Home Assistant link, stops polling exporters).
 struct ScreenAppFactory {
     std::string name;  // lower case, as in "app:<name>"
     std::function<std::unique_ptr<IScreenApp>(const ScreenAppContext &)> create;

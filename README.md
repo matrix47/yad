@@ -137,10 +137,10 @@ and an indicator that opens a host's page: `"card_params": { "entity": "binary_s
 
 A device can carry full-screen apps next to the dashboard, outside yad's core: yad itself knows
 nothing about them, and the desktop builds (G19, Plasma, Xfce, WeAct) never link them. A tap action
-`app:<name>` switches to one; the app switches back (the Immich photo frame on any tap). While an
-app is on screen the dashboard is suspended: it keeps its data and its Home Assistant connection,
-but frees its page state and framebuffer and polls no `node_exporter`. Coming back rebuilds the
-page as a page switch does.
+`app:<name>` switches to one; the app switches back (the Immich photo frame on any tap). A device
+creates its apps at startup, where each reserves the memory it will use. While an app is on screen
+the dashboard is suspended: it keeps its data, its page and its Home Assistant connection, lends
+the app its framebuffer and polls no `node_exporter`.
 
 A `page_switcher` can list such apps as extra tabs after the pages, as `label=action` items:
 
@@ -203,6 +203,9 @@ URLs are parsed when the config is set, requests are written into reserved buffe
 bodies are handed to the parser in place (gzip state is set up once). A node_exporter scrape fills
 tables of fixed-size entries that are shared by the hosts (one set per scrape in flight); each host
 keeps only its last counters. A table grows only when a host reports more devices than any before.
+The Immich photo frame (`extras/immich`) reserves its buffers, and the JPEG decoder's working
+memory, when the device starts: showing photos and switching to the frame and back allocate
+nothing either.
 
 ## WeAct Studio USB display (`yad_weact`)
 

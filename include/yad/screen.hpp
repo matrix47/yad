@@ -1,9 +1,9 @@
 #pragma once
 
 #include "yad/fb.hpp"
+#include "yad/text_buf.hpp"
 #include <cstdint>
 #include <ctime>
-#include <string>
 
 namespace yad {
 
@@ -27,15 +27,23 @@ public:
 
 // A full-screen app beside the dashboard (e.g. the Immich photo frame in extras/immich). A yad tap
 // action "app:<name>" asks the device to switch to it; the app asks to switch back.
+//
+// A device creates its apps once, at startup, where they reserve all the memory they will use;
+// switching to an app and back allocates nothing.
 class IScreenApp : public IScreen {
 public:
+    using DiagText = TextBuf<224>;
+
+    // The app goes on screen / off screen. Only an app on screen is stepped and rendered.
+    virtual void enter(uint64_t nowMs) = 0;
+    virtual void leave() = 0;
     // Non-blocking: advances the app's network work.
     virtual void step(uint64_t nowMs) = 0;
     virtual bool hasActiveWork() const = 0;
     // A tap at (x, y). Returns true to leave the app and go back to the dashboard.
     virtual bool onTap(int x, int y) = 0;
-    // One line for the periodic device log; "" = nothing to log.
-    virtual std::string diagnostics() const { return {}; }
+    // One line for the periodic device log; left empty = nothing to log.
+    virtual void diagnostics(DiagText &out) const { out.clear(); }
 };
 
 }  // namespace yad

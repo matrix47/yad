@@ -64,13 +64,9 @@ public:
     void renderStrip(const Snapshot &snapshot, int y, int lineCount = 1);
 
     const Framebuffer &framebuffer() const { return fb_; }
+    Framebuffer &framebuffer() { return fb_; }
     const uint32_t *pixels32() const { return fb_.data32(); }
     const uint16_t *pixels565() const { return fb_.data565(); }
-
-    // Frees the page's card state and the framebuffer while something else is on screen; nothing
-    // may be rendered until restore(), which allocates them again.
-    void release();
-    void restore();
 
 private:
     void rebuildPage();
@@ -92,7 +88,6 @@ private:
     size_t arenaBytes_ = 0;
     CardState **cards_ = nullptr;
     size_t cardCount_ = 0;
-    bool released_ = false;
     IPipeWireProvider *pipeWire_ = nullptr;
 };
 
