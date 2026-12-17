@@ -198,8 +198,11 @@ non-owning references. The desktop local sensors read files into stack buffers, 
 with `getdents64` and keep per-interface and per-disk state in fixed tables (NVIDIA's NVML still
 allocates inside the driver). Home Assistant messages are read in place by a small JSON reader
 (`json_view.hpp`, no tree), and replies are built in buffers sized when the config is set; the
-receive buffer grows once if a message is bigger than any before, and keeps its size. What still
-allocates at runtime is the HTTP and node_exporter parsing.
+receive buffer grows once if a message is bigger than any before, and keeps its size. Exporter
+URLs are parsed when the config is set, requests are written into reserved buffers, and HTTP
+bodies are handed to the parser in place (gzip state is set up once). A node_exporter scrape fills
+tables of fixed-size entries that are shared by the hosts (one set per scrape in flight); each host
+keeps only its last counters. A table grows only when a host reports more devices than any before.
 
 ## WeAct Studio USB display (`yad_weact`)
 

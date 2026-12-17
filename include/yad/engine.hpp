@@ -127,14 +127,16 @@ private:
     struct ExporterJob {
         NodeExporterTarget target;
         std::vector<std::string> filteredUrls;
+        std::vector<ParsedUrl> parsedUrls;          // target.urls, parsed when the config is set
+        std::vector<ParsedUrl> parsedFilteredUrls;  // filteredUrls, the same
         NodeExporterParser parser;
         Snapshot staged;  // keys under its prefix (see setupExporters)
         std::vector<DiskSum> diskSums;  // disk sums its cards show; the parser computes them
         std::unique_ptr<ITcpTlsStream> stream;
         std::unique_ptr<ITcpTlsStream> keepAliveStream;
-        std::string keepAliveUrl;
+        const std::string *keepAliveUrl = nullptr;  // the URL keepAliveStream is connected to
         HttpResponseParser http;
-        ParsedUrl currentUrl;
+        const ParsedUrl *currentUrl = nullptr;
         size_t urlIndex = 0;
         std::string txPending;
         uint64_t scheduledAtMs = 0;
@@ -208,6 +210,12 @@ private:
 
     std::vector<std::unique_ptr<ExporterJob>> exporters_;
     StreamPool streams_;
+    // The tables a node_exporter scrape fills, one per scrape in flight, shared by the hosts:
+    // made when the config is set.
+    std::vector<std::unique_ptr<NodeExporterScratch>> scratch_;
+    std::vector<NodeExporterScratch *> scratchFree_;
+    NodeExporterScratch *takeScratch();
+    void putScratch(NodeExporterScratch *s);
 
     // Home Assistant WebSocket state
     HaProtocol haProto_;

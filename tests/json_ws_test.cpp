@@ -1,4 +1,5 @@
-// The in-place JSON reader (yad/json_view.hpp) and the WebSocket framer (yad/net_proto.hpp).
+// The in-place JSON reader (yad/json_view.hpp), the WebSocket framer and the HTTP response parser
+// (yad/net_proto.hpp).
 
 #include "yad/json_view.hpp"
 #include "yad/net_proto.hpp"
@@ -112,9 +113,81 @@ static void testWebSocket() {
     check(refused.state() == WebSocketFramer::State::Error, "no 101: error");
 }
 
+struct HttpRun {
+    HttpResponseParser::State state;
+    std::string body;
+    bool keepAlive;
+    int code;
+};
+
+// Feeds `wire` in pieces of `step` bytes.
+static HttpRun runHttp(HttpResponseParser &p, const std::string &wire, size_t step, bool eof = false) {
+    HttpRun r{};
+    auto onBody = [&](const char *d, size_t n) { r.body.append(d, n); };
+    p.reset();
+    for (size_t i = 0; i < wire.size(); i += step) p.feed(wire.data() + i, std::min(step, wire.size() - i), onBody);
+    if (eof) p.finishEof(onBody);
+    r.state = p.state();
+    r.keepAlive = p.canKeepAlive();
+    r.code = p.statusCode();
+    return r;
+}
+
+static void testHttp() {
+    HttpResponseParser p;
+    const std::string chunked =
+        "HTTP/1.1 200 OK\r\nTransfer-ENCODING: Chunked\r\nContent-Type: text/plain\r\n\r\n"
+        "5;ext=1\r\nhello\r\n7\r\n, world\r\n0\r\nX-Trailer: 1\r\n\r\n";
+    for (size_t step : {size_t{1}, size_t{3}, size_t{4096}}) {
+        const HttpRun r = runHttp(p, chunked, step);
+        check(r.state == HttpResponseParser::State::Done && r.body == "hello, world" && r.keepAlive && r.code == 200,
+              "chunked body, any split");
+    }
+    HttpRun r = runHttp(p, "\r\n\r\nHTTP/1.1 404 Not Found\r\ncontent-length: 3\r\n\r\nabcEXTRA", 2);
+    check(r.state == HttpResponseParser::State::Done && r.body == "abc" && r.code == 404 && !r.keepAlive,
+          "stray line ends, Content-Length, bytes past the end");
+    r = runHttp(p, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: Close\r\n\r\nok", 5);
+    check(r.state == HttpResponseParser::State::Done && r.body == "ok" && !r.keepAlive, "Connection: close");
+    r = runHttp(p, "HTTP/1.0 200 OK\r\n\r\nuntil eof", 4, true);
+    check(r.state == HttpResponseParser::State::Done && r.body == "until eof" && !r.keepAlive, "body until EOF");
+    r = runHttp(p, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", 64, true);
+    check(r.state == HttpResponseParser::State::Error, "short body is an error");
+    check(runHttp(p, "HTTP/1.1 200 OK\r\n" + std::string(20000, 'x'), 512).state == HttpResponseParser::State::Error,
+          "oversized headers are an error");
+
+    // gzip of "hello, gzip" (mtime 0), chunked.
+    const uint8_t gz[] = {0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xcb, 0x48, 0xcd, 0xc9,
+                          0xc9, 0xd7, 0x51, 0x48, 0xaf, 0xca, 0x2c, 0x00, 0x00, 0x4a, 0x9b, 0xb1, 0x5c, 0x0b,
+                          0x00, 0x00, 0x00};
+    char size[8];
+    std::snprintf(size, sizeof(size), "%zx", sizeof(gz));
+    const std::string gzWire = std::string("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n") +
+                               size + "\r\n" + std::string(reinterpret_cast<const char *>(gz), sizeof(gz)) + "\r\n0\r\n\r\n";
+    HttpResponseParser gp;
+    gp.prepareGzip(1024);
+    for (int i = 0; i < 2; ++i) {  // the inflater is reused
+        r = runHttp(gp, gzWire, 7);
+        check(r.state == HttpResponseParser::State::Done && r.body == "hello, gzip", "gzip body");
+    }
+
+    std::string req;
+    ParsedUrl url = ParsedUrl::parse("http://host.lan:9100/metrics?collect[]=cpu", false);
+    appendHttpRequest(req, "GET", url, true, true);
+    check(req == "GET /metrics?collect[]=cpu HTTP/1.1\r\nHost: host.lan:9100\r\nAccept-Encoding: gzip\r\n"
+                 "Connection: keep-alive\r\nUser-Agent: yad/1.0\r\n\r\n",
+          "GET request");
+    req.clear();
+    appendHttpRequest(req, "POST", ParsedUrl::parse("https://h/api", false), false, false, "X-Key: k\r\n", "{}",
+                      "application/json");
+    check(req == "POST /api HTTP/1.1\r\nHost: h\r\nConnection: close\r\nUser-Agent: yad/1.0\r\nX-Key: k\r\n"
+                 "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+          "POST request");
+}
+
 int main() {
     testJson();
     testWebSocket();
+    testHttp();
     if (g_failures == 0) std::printf("json_ws: all checks passed\n");
     return g_failures == 0 ? 0 : 1;
 }

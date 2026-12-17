@@ -26,6 +26,8 @@ static constexpr bool kScrapeGzip = false;
 #else
 static constexpr bool kScrapeGzip = true;
 #endif
+// Weak 2.4 GHz links (-75 dBm) collapse with 4 simultaneous response bursts; 2 in flight is clean.
+static constexpr int kMaxConcurrentScrapes = 2;
 
 // Home Assistant connection setup: DNS + TCP + TLS + WebSocket upgrade + auth. Without it an
 // unanswered SYN (e.g. a VPN route to a dead peer) keeps the stream "connecting" for the
@@ -408,6 +410,8 @@ void YadEngine::setupExporters() {
         streams_.put(ex->keepAliveStream);
     }
     exporters_.clear();
+    scratchFree_.clear();
+    for (auto &s : scratch_) scratchFree_.push_back(s.get());
 
     if (localSys_) {
         localSys_->setDiskSums(collectDiskSums(config_, std::string(), [](const ColumnConfig &col) {
@@ -437,6 +441,20 @@ void YadEngine::setupExporters() {
             }
         }
         job->useFiltered = t.collectFilter;
+        for (const auto &u : t.urls) job->parsedUrls.push_back(ParsedUrl::parse(u, false));
+        for (const auto &u : job->filteredUrls) job->parsedFilteredUrls.push_back(ParsedUrl::parse(u, false));
+        // Room made now: the longest request, the host's counters and the gzip inflater.
+        size_t longestRequest = 0;
+        for (const auto *list : {&job->parsedUrls, &job->parsedFilteredUrls}) {
+            for (const auto &pu : *list) {
+                std::string req;
+                appendHttpRequest(req, "GET", pu, kScrapeGzip, true);
+                longestRequest = std::max(longestRequest, req.size());
+            }
+        }
+        job->txPending.reserve(longestRequest);
+        job->parser.reserve(6, 8);
+        if (kScrapeGzip) job->http.prepareGzip(20480);
         const std::string pfx = (t.name.empty() || t.name == "default") ? std::string() : (t.name + ".");
         job->parser.setPrefix(pfx);
         // Its results: the keys under its prefix, or every key for an exporter that also writes
@@ -451,7 +469,25 @@ void YadEngine::setupExporters() {
         job->parser.setDiskSums(job->diskSums);
         exporters_.push_back(std::move(job));
     }
+    while (!exporters_.empty() && scratch_.size() < static_cast<size_t>(kMaxConcurrentScrapes)) {
+        scratch_.push_back(std::make_unique<NodeExporterScratch>());
+        scratchFree_.push_back(scratch_.back().get());
+    }
     updateExporterUsageForCurrentPage(platform_.nowMs());
+}
+
+NodeExporterScratch *YadEngine::takeScratch() {
+    if (scratchFree_.empty()) {  // more scrapes in flight than kMaxConcurrentScrapes: not expected
+        scratch_.push_back(std::make_unique<NodeExporterScratch>());
+        return scratch_.back().get();
+    }
+    NodeExporterScratch *s = scratchFree_.back();
+    scratchFree_.pop_back();
+    return s;
+}
+
+void YadEngine::putScratch(NodeExporterScratch *s) {
+    if (s) scratchFree_.push_back(s);
 }
 
 void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
@@ -485,30 +521,25 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
             ex.scheduled = false;
             ex.hasPendingResult = false;  // drop stale staged data from the page we left
             if (ex.usedOnCurrentPage || ex.hasWarmedDelta) {
-                // Release everything this host's parsing holds (disk/net/hwmon maps, buffers): on a
-                // board without PSRAM, six visited hosts would otherwise keep ~10 KB each. Coming
-                // back re-runs the baseline + quick delta poll, so rates are live again within ~0.5 s.
-                const std::string pfx = ex.parser.prefix();
-                ex.parser = NodeExporterParser();
-                ex.parser.setPrefix(pfx);
-                ex.parser.setFallbackCpuFreqHz(ex.target.cpuFreqGhz * 1e9);
-                ex.parser.setLoadBaseline(ex.target.loadBaseline);
-                ex.parser.setDiskSums(ex.diskSums);
+                // Forget this host's counters: coming back re-runs the baseline + quick delta poll,
+                // so rates are live again within ~0.5 s. (A scrape's tables are shared by the
+                // hosts, so a host keeps little: its counters and room for a request.)
+                ex.parser.forgetHistory();
                 ex.hasWarmedDelta = false;
                 ex.staged.clear();
-                ex.http.releaseBuffers();
-                std::string().swap(ex.txPending);
+                ex.txPending.clear();
             }
             if (ex.active) {
                 if (ex.stream) {
                     streams_.put(ex.stream);
                 }
+                putScratch(ex.parser.releaseScratch());
                 ex.active = false;
                 ex.reusedKeepAlive = false;
             }
             if (ex.keepAliveStream) {
                 streams_.put(ex.keepAliveStream);
-                ex.keepAliveUrl.clear();
+                ex.keepAliveUrl = nullptr;
             }
         }
         ex.usedOnCurrentPage = used;
@@ -765,6 +796,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 ex.scheduledAtMs = doneMs + std::min(kExporterRetryMaxMs, kExporterRetryMinMs << shift);
             }
         }
+        putScratch(ex.parser.releaseScratch());
         return true;
     };
 
@@ -772,8 +804,6 @@ void YadEngine::stepExporters(uint64_t nowMs) {
     for (const auto &e : exporters_) {
         if (e->active) ++activeCount;
     }
-    // Weak 2.4 GHz links (-75 dBm) collapse with 4 simultaneous response bursts; 2 in flight is clean.
-    constexpr int kMaxConcurrentScrapes = 2;
 
     for (size_t i = 0; i < exporters_.size(); ++i) {
         const uint64_t iterNowMs = platform_.nowMs();
@@ -789,7 +819,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             ex.curBytes = 0;
             ex.curParseMs = 0;
             ex.lastStartMs = iterNowMs;
-            ex.parser.beginPoll();
+            ex.parser.beginPoll(takeScratch());
             streams_.put(ex.stream);
         }
 
@@ -802,19 +832,20 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             }
 
             const std::string &targetUrl = urls[ex.urlIndex];
-            ex.currentUrl = ParsedUrl::parse(targetUrl, false);
-            if (!ex.currentUrl.valid) {
+            ex.currentUrl = &(ex.useFiltered ? ex.parsedFilteredUrls : ex.parsedUrls)[ex.urlIndex];
+            if (!ex.currentUrl->valid) {
                 ex.lastError = "invalid url";
                 ++ex.urlIndex;
                 if (finalizePollIfDone(i, ex, urls)) --activeCount;
                 continue;
             }
             ex.http.reset();
-            ex.txPending = buildHttpGetRequest(ex.currentUrl, kScrapeGzip, true);
+            ex.txPending.clear();
+            appendHttpRequest(ex.txPending, "GET", *ex.currentUrl, kScrapeGzip, true);
             ex.reqSentMs = 0;
             ex.firstByteMs = 0;
-            const uint64_t timeoutMs = !ex.hasWarmedDelta ? 5500ULL : (ex.currentUrl.isTls ? 5500ULL : 4500ULL);
-            if (ex.keepAliveStream && ex.keepAliveUrl == targetUrl) {
+            const uint64_t timeoutMs = !ex.hasWarmedDelta ? 5500ULL : (ex.currentUrl->isTls ? 5500ULL : 4500ULL);
+            if (ex.keepAliveStream && ex.keepAliveUrl == &targetUrl) {
                 ex.stream = std::move(ex.keepAliveStream);
                 ex.reusedKeepAlive = true;
                 ex.connStartMs = 0;
@@ -824,13 +855,13 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                 if (ex.keepAliveStream) {
                     streams_.put(ex.keepAliveStream);
                 }
-                ex.keepAliveUrl.clear();
+                ex.keepAliveUrl = nullptr;
                 ex.reusedKeepAlive = false;
                 ex.connStartMs = iterNowMs;
                 ex.connOpenMs = 0;
                 ex.stream = streams_.take(platform_);
-                if (!ex.stream || !ex.stream->beginConnect(ex.currentUrl.host, ex.currentUrl.port,
-                                                           ex.currentUrl.isTls, ex.target.tlsVerify)) {
+                if (!ex.stream || !ex.stream->beginConnect(ex.currentUrl->host, ex.currentUrl->port,
+                                                           ex.currentUrl->isTls, ex.target.tlsVerify)) {
                     ex.lastError = ex.stream ? ex.stream->lastError() : "no stream";
                     streams_.put(ex.stream);
                     ++ex.urlIndex;
@@ -911,7 +942,7 @@ void YadEngine::stepExporters(uint64_t nowMs) {
                             else ex.lastError.format("http %d", code);
                         }
                         if (hState == HttpResponseParser::State::Done && ex.http.canKeepAlive() && ex.usedOnCurrentPage) {
-                            ex.keepAliveUrl = urls[ex.urlIndex];
+                            ex.keepAliveUrl = &urls[ex.urlIndex];
                             ex.keepAliveStream = std::move(ex.stream);
                         } else {
                             streams_.put(ex.stream);

@@ -4,6 +4,7 @@
 #include "yad/text_buf.hpp"
 #include "yad/types.hpp"
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -40,9 +41,80 @@ private:
     double used_ = 0.0, total_ = 0.0, rd_ = 0.0, wr_ = 0.0, max_ = 0.0;
 };
 // Whole-disk kernel name for a partition name: sdb1 -> sdb, nvme0n1p3 -> nvme0n1, mmcblk0p1 -> mmcblk0.
-std::string diskOfPartition(std::string_view dev);
+// A prefix of `dev`.
+std::string_view diskOfPartition(std::string_view dev);
 // Default top of the disk_activity graph scale (bytes/s): HDD 300 MB/s, SATA SSD 600 MB/s, NVMe 4 GB/s.
 double diskMaxBpsHint(std::string_view dev, bool rotational);
+
+// What one node_exporter scrape reports, before NodeExporterParser::endPoll turns it into keys.
+// The tables keep their capacity: once they hold the biggest host's devices, scraping allocates
+// nothing. Hosts share them: a parser holds one only while its scrape is in flight (the engine
+// keeps one per scrape it runs at a time).
+class NodeExporterScratch {
+public:
+    NodeExporterScratch();  // room for a typical host
+    void clear();
+    size_t bytes() const;  // the memory it holds
+
+private:
+    friend class NodeExporterParser;
+    struct Fs {  // a partition (sdb1, md127, mapper/ubuntu--vg-ubuntu--lv)
+        TextBuf<32> dev;
+        double sizeBytes = -1.0;
+        double freeBytes = -1.0;
+    };
+    struct Mount {  // a mountpoint (/volume1) other than "/"
+        TextBuf<96> path;
+        TextBuf<32> dev;
+        double sizeBytes = -1.0;
+        double availBytes = -1.0;
+    };
+    struct Disk {  // a whole disk (sdb)
+        TextBuf<24> dev;
+        TextBuf<40> serial;  // udev ID_SERIAL_SHORT
+        double rdBytes = -1.0, wrBytes = -1.0;
+        double rdBps = 0.0, wrBps = 0.0, maxBps = 0.0;  // set by endPoll
+        bool hasIo = false;
+        bool rotational = false;
+        bool hasSpunDown = false;
+        bool spunDown = false;  // textfile node_disk_spun_down
+    };
+    struct Net {
+        TextBuf<16> dev;  // IFNAMSIZ
+        double rxBytes = 0.0, txBytes = 0.0;
+        double rxBps = 0.0, txBps = 0.0;  // set by endPoll
+        bool hasRx = false, hasTx = false, up = false, hasUp = false;
+    };
+    struct HwmonChip {
+        TextBuf<32> chip;
+        TextBuf<24> name;
+    };
+    struct HwmonLabel {
+        TextBuf<32> chip;
+        TextBuf<20> sensor;
+        TextBuf<24> label;
+    };
+    struct HwmonTemp {
+        TextBuf<32> chip;
+        TextBuf<20> sensor;
+        double val = 0.0;
+    };
+    struct Gpu {
+        TextBuf<8> idx;
+        double utilPct = -1.0, tempC = -1.0, memUsedBytes = -1.0, memTotalBytes = -1.0, powerW = -1.0,
+               powerLimitW = -1.0, memUtilPct = -1.0, encPct = -1.0, decPct = -1.0, fanPct = -1.0;
+        int suspended = 0;
+    };
+    std::vector<Fs> fs;
+    std::vector<Mount> mounts;
+    std::vector<Disk> disks;
+    std::vector<Net> nets;
+    std::vector<HwmonChip> chips;
+    std::vector<HwmonLabel> labels;
+    std::vector<HwmonTemp> temps;  // in the order the exporter lists them
+    std::vector<Gpu> gpus;
+    std::string line;  // a line split across reads
+};
 
 class NodeExporterParser {
 public:
@@ -55,27 +127,40 @@ public:
     void setLoadBaseline(double load) { loadBaseline_ = load; }
     // Disk sums the cards show for this host (see DiskSum): kept across polls.
     void setDiskSums(std::vector<DiskSum> sums) { diskSums_ = std::move(sums); }
+    // Room for a host's history (network and disk counters), made now.
+    void reserve(size_t nets, size_t disks);
 
-    void beginPoll();
+    // A scrape: beginPoll with the tables to fill (without, the parser makes its own), feed the
+    // body, endPoll. A failed scrape just ends with releaseScratch.
+    void beginPoll(NodeExporterScratch *scratch = nullptr);
     void feed(const char *data, size_t len);
     void endPoll(double nowSec, Snapshot &out, bool alsoWriteUnprefixed = false);
+    // The tables beginPoll was given, back for another scrape; nullptr when none.
+    NodeExporterScratch *releaseScratch();
+    // Forgets the counters rates are computed from, keeping the room for them.
+    void forgetHistory();
 
     // Host-side timing from node_scrape_collector_duration_seconds of the last completed poll.
     // Collectors run in parallel on the host, so the slowest one ~= server wall time. -1 if absent.
     double serverSlowestMs() const { return lastSlowestMs_; }
-    const std::string &serverSlowestCollector() const { return lastSlowestName_; }
+    const char *serverSlowestCollector() const { return lastSlowestName_.c_str(); }
 
 private:
     void processLine(std::string_view line);
-    void writeMetrics(const std::string &pfx, double cpuPct, double dtSec, Snapshot &out) const;
+    void computeRates(double dtSec);
+    void writeMetrics(std::string_view pfx, double cpuPct, Snapshot &out) const;
+    void pickAutoNetDevice();
+    NodeExporterScratch &tables() { return *cur_; }
+    const NodeExporterScratch &tables() const { return *cur_; }
 
     std::string prefix_;
-    std::string lineBuf_;
+    NodeExporterScratch *cur_ = nullptr;          // the tables of the scrape in flight
+    std::unique_ptr<NodeExporterScratch> own_;    // made when beginPoll gets none
 
     double curSlowestSec_ = -1.0;
-    std::string curSlowestName_;
+    TextBuf<32> curSlowestName_;
     double lastSlowestMs_ = -1.0;
-    std::string lastSlowestName_;
+    TextBuf<32> lastSlowestName_;
 
     double cpuTotalSum_ = 0.0;
     double cpuIdleSum_ = 0.0;
@@ -99,36 +184,12 @@ private:
     double fsRootAvailBytes_ = 0.0;
     bool sawFsRootSize_ = false;
     bool sawFsRootAvail_ = false;
-    struct FsSample {
-        double sizeBytes = -1.0;
-        double freeBytes = -1.0;
-        std::string dev;  // curMount_: the filesystem's device (sdb1, md127, dm-1)
-    };
-    std::string rootDev_;  // the device mounted on "/"
+    TextBuf<32> rootDev_;  // the device mounted on "/"
     std::vector<DiskSum> diskSums_;
-    std::unordered_map<std::string, FsSample> curFs_;          // partition (sdb1) -> sizes
-    std::unordered_map<std::string, std::string> diskSerial_;  // disk (sdb) -> udev ID_SERIAL_SHORT
-    std::unordered_map<std::string, bool> diskRotational_;      // disk (sdb) -> node_disk_info rotational
-    std::unordered_map<std::string, FsSample> curMount_;  // mountpoint (/volume1) -> size, avail (in freeBytes)
-    std::unordered_map<std::string, bool> diskSpunDown_;  // disk (sda) -> textfile node_disk_spun_down
-    struct DiskIo {
-        double rdBytes = -1.0;
-        double wrBytes = -1.0;
-    };
-    std::unordered_map<std::string, DiskIo> curDiskIo_;   // disk (sdb) -> byte counters this poll
-    std::unordered_map<std::string, DiskIo> prevDiskIo_;
 
     double cpuTempC_ = -1.0;
     double thermalZoneCpuTempC_ = -1.0;
     int cpuTempPriority_ = 99;
-    std::unordered_map<std::string, std::string> hwmonChipNames_;
-    std::unordered_map<std::string, std::string> hwmonLabels_;  // "chip/sensor" -> node_hwmon_sensor_label
-    struct HwmonTempSample {
-        std::string chip;
-        std::string sensor;
-        double val = 0.0;
-    };
-    std::vector<HwmonTempSample> hwmonTemps_;
 
     bool sawVoltAlarm_ = false;
     bool voltAlarm_ = false;
@@ -146,36 +207,11 @@ private:
     double scrapeTimeSec_ = -1.0;   // node_time_seconds: the host's clock at scrape time
     double driveTempMaxC_ = -1.0;   // hottest drivetemp sensor
 
-    struct NetSample {
-        double rxBytes = 0.0;
-        double txBytes = 0.0;
-        bool hasRx = false;
-        bool hasTx = false;
-        bool up = false;
-        bool hasUp = false;
-    };
-    std::unordered_map<std::string, NetSample> curNet_;
-
     double gpuUtilPct_ = -1.0;
     double gpuTempC_ = -1.0;
     double gpuMemUsedBytes_ = -1.0;
     double gpuMemTotalBytes_ = -1.0;
     double gpuMemFreeBytes_ = -1.0;
-
-    struct NodeGpuSample {
-        double utilPct = -1.0;
-        double tempC = -1.0;
-        double memUsedBytes = -1.0;
-        double memTotalBytes = -1.0;
-        double powerW = -1.0;
-        double powerLimitW = -1.0;
-        double memUtilPct = -1.0;
-        double encPct = -1.0;
-        double decPct = -1.0;
-        double fanPct = -1.0;
-        int suspended = 0;
-    };
-    std::unordered_map<std::string, NodeGpuSample> curGpus_;
 
     double prevTimeSec_ = -1.0;
     double prevCpuTotal_ = 0.0;
@@ -183,14 +219,14 @@ private:
     bool hasPrevCpu_ = false;
     uint64_t pollSeq_ = 0;
 
-    struct PrevNet {
-        double rxBytes = 0.0;
-        double txBytes = 0.0;
-        bool valid = false;
+    // The last scrape's counters, for rates.
+    struct PrevCounters {
+        TextBuf<24> dev;
+        double a = -1.0, b = -1.0;  // rx/tx bytes, or read/written bytes
     };
-    std::unordered_map<std::string, PrevNet> prevNet_;
-    std::string autoNetDev_;  // device aliased as "net.auto.*"
-    void pickAutoNetDevice();
+    std::vector<PrevCounters> prevNet_;
+    std::vector<PrevCounters> prevDiskIo_;
+    TextBuf<16> autoNetDev_;  // device aliased as "net.auto.*"
 };
 
 // Home Assistant's WebSocket API: authentication, the watched entities' states and changes.

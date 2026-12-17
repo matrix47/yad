@@ -370,8 +370,31 @@ ParsedUrl ParsedUrl::parse(const std::string &raw, bool forWebSocket) {
     return out;
 }
 
-std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip, bool keepAlive) {
-    return buildHttpRequest("GET", url, acceptGzip, keepAlive);
+void appendHttpRequest(std::string &out,
+                       std::string_view method,
+                       const ParsedUrl &url,
+                       bool acceptGzip,
+                       bool keepAlive,
+                       std::string_view extraHeaders,
+                       std::string_view body,
+                       const char *contentType) {
+    out.append(method).append(" ").append(url.path).append(" HTTP/1.1\r\nHost: ").append(url.host);
+    char num[24];
+    if ((url.isTls && url.port != 443) || (!url.isTls && url.port != 80)) {
+        std::snprintf(num, sizeof(num), ":%u", static_cast<unsigned>(url.port));
+        out.append(num);
+    }
+    if (acceptGzip) out.append("\r\nAccept-Encoding: gzip");
+    out.append(keepAlive ? "\r\nConnection: keep-alive" : "\r\nConnection: close");
+    out.append("\r\nUser-Agent: yad/1.0\r\n");
+    out.append(extraHeaders);
+    if (!body.empty() || method == "POST") {
+        if (contentType) out.append("Content-Type: ").append(contentType).append("\r\n");
+        std::snprintf(num, sizeof(num), "%zu", body.size());
+        out.append("Content-Length: ").append(num).append("\r\n");
+    }
+    out.append("\r\n");
+    out.append(body);
 }
 
 std::string buildHttpRequest(const char *method,
@@ -381,37 +404,29 @@ std::string buildHttpRequest(const char *method,
                              const std::string &extraHeaders,
                              const std::string &body,
                              const char *contentType) {
-    std::string req = std::string(method) + " " + url.path + " HTTP/1.1\r\n";
-    req += "Host: " + url.host;
-    if ((url.isTls && url.port != 443) || (!url.isTls && url.port != 80)) {
-        req += ":" + std::to_string(url.port);
-    }
-    if (acceptGzip) {
-        req += "\r\nAccept-Encoding: gzip";
-    }
-    req += keepAlive ? "\r\nConnection: keep-alive" : "\r\nConnection: close";
-    req += "\r\nUser-Agent: yad/1.0\r\n";
-    req += extraHeaders;
-    if (!body.empty() || std::string(method) == "POST") {
-        if (contentType) req += std::string("Content-Type: ") + contentType + "\r\n";
-        req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    }
-    req += "\r\n";
-    req += body;
+    std::string req;
+    appendHttpRequest(req, method, url, acceptGzip, keepAlive, extraHeaders, body, contentType);
     return req;
 }
+
+// gzip of "x": inflating it once makes the inflater allocate what it keeps (state, window).
+static const uint8_t kTinyGzip[] = {0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab,
+                                    0x00, 0x00, 0x83, 0x16, 0xdc, 0x8c, 0x01, 0x00, 0x00, 0x00};
 
 struct HttpResponseParser::GzipCtx {
 #ifdef YAD_HAS_ZLIB
     z_stream zs{};
+    bool inited = false;  // inflateInit2 done; reused with inflateReset
 #endif
-    bool active = false;
+    bool active = false;  // in the middle of a body
 };
 
-HttpResponseParser::HttpResponseParser() = default;
+HttpResponseParser::HttpResponseParser() { buf_.reserve(320); }  // a node_exporter reply's headers
 
 HttpResponseParser::~HttpResponseParser() {
-    reset();
+#ifdef YAD_HAS_ZLIB
+    if (gzipCtx_ && gzipCtx_->inited) ::inflateEnd(&gzipCtx_->zs);
+#endif
     delete gzipCtx_;
     gzipCtx_ = nullptr;
 }
@@ -425,25 +440,44 @@ void HttpResponseParser::reset() {
     wireBytes_ = 0;
     gzipEncoded_ = false;
     connectionClose_ = false;
+    extraBytes_ = false;
 #ifdef YAD_HAS_ZLIB
     if (gzipCtx_ && gzipCtx_->active) {
-        ::inflateEnd(&gzipCtx_->zs);
+        ::inflateReset(&gzipCtx_->zs);
         gzipCtx_->active = false;
     }
 #endif
-    if (buf_.capacity() > 4096) {
-        std::string().swap(buf_);
-    } else {
-        buf_.clear();
-    }
-    std::string().swap(gzRawBuf_);
+    buf_.clear();
+    headerEndMatch_ = 0;
+    gzRawBuf_.clear();
     chunkState_ = ChunkState::SizeLine;
     chunkRemaining_ = 0;
+    chunkLineLen_ = 0;
+    crlfLeft_ = 0;
+    trailerLineLen_ = 0;
 }
 
-void HttpResponseParser::releaseBuffers() {
-    reset();
-    std::string().swap(buf_);
+void HttpResponseParser::prepareGzip(size_t compressedBytes) {
+#ifdef YAD_HAS_ZLIB
+    (void)compressedBytes;
+    if (!gzipCtx_) gzipCtx_ = new GzipCtx();
+    if (!gzipCtx_->inited) {
+        if (::inflateInit2(&gzipCtx_->zs, 15 + 16) != Z_OK) return;
+        gzipCtx_->inited = true;
+    }
+    // zlib allocates its window on the first output.
+    char out[16];
+    gzipCtx_->zs.next_in = const_cast<Bytef *>(kTinyGzip);
+    gzipCtx_->zs.avail_in = sizeof(kTinyGzip);
+    gzipCtx_->zs.next_out = reinterpret_cast<Bytef *>(out);
+    gzipCtx_->zs.avail_out = sizeof(out);
+    ::inflate(&gzipCtx_->zs, Z_NO_FLUSH);
+    ::inflateReset(&gzipCtx_->zs);
+    gzipCtx_->active = false;
+#else
+    gzRawBuf_.reserve(compressedBytes);
+    inflateGzipBuffer(kTinyGzip, sizeof(kTinyGzip), {});
+#endif
 }
 
 void HttpResponseParser::emitBody(const char *data,
@@ -456,15 +490,15 @@ void HttpResponseParser::emitBody(const char *data,
         return;
     }
 #ifdef YAD_HAS_ZLIB
-    if (!gzipCtx_) gzipCtx_ = new GzipCtx();
-    if (!gzipCtx_->active) {
-        gzipCtx_->zs = {};
+    if (!gzipCtx_) gzipCtx_ = new GzipCtx();  // without prepareGzip
+    if (!gzipCtx_->inited) {
         if (::inflateInit2(&gzipCtx_->zs, 15 + 16) != Z_OK) {
             state_ = State::Error;
             return;
         }
-        gzipCtx_->active = true;
+        gzipCtx_->inited = true;
     }
+    gzipCtx_->active = true;
     gzipCtx_->zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data));
     gzipCtx_->zs.avail_in = static_cast<uInt>(len);
     char outBuf[4096];
@@ -477,12 +511,12 @@ void HttpResponseParser::emitBody(const char *data,
             onBodyChunk(outBuf, have);
         }
         if (rc == Z_STREAM_END) {
-            ::inflateEnd(&gzipCtx_->zs);
+            ::inflateReset(&gzipCtx_->zs);
             gzipCtx_->active = false;
             break;
         }
         if (rc != Z_OK && rc != Z_BUF_ERROR) {
-            ::inflateEnd(&gzipCtx_->zs);
+            ::inflateReset(&gzipCtx_->zs);
             gzipCtx_->active = false;
             state_ = State::Error;
             break;
@@ -508,7 +542,7 @@ void HttpResponseParser::finishBody(FunctionRef<void(const char *, size_t)> onBo
     if (gzipEncoded_ && state_ != State::Error) {
         const bool ok = inflateGzipBuffer(
             reinterpret_cast<const uint8_t *>(gzRawBuf_.data()), gzRawBuf_.size(), onBodyChunk);
-        std::string().swap(gzRawBuf_);
+        gzRawBuf_.clear();
         if (!ok) {
             state_ = State::Error;
             return;
@@ -522,125 +556,189 @@ void HttpResponseParser::finishBody(FunctionRef<void(const char *, size_t)> onBo
     }
 }
 
+namespace {
+
+char lowerChar(char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
+
+bool equalsNoCase(std::string_view a, std::string_view lowerB) {
+    if (a.size() != lowerB.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (lowerChar(a[i]) != lowerB[i]) return false;
+    }
+    return true;
+}
+
+bool containsNoCase(std::string_view hay, std::string_view lowerNeedle) {
+    if (lowerNeedle.size() > hay.size()) return false;
+    for (size_t i = 0; i + lowerNeedle.size() <= hay.size(); ++i) {
+        if (equalsNoCase(hay.substr(i, lowerNeedle.size()), lowerNeedle)) return true;
+    }
+    return false;
+}
+
+constexpr size_t kMaxHeaderBytes = 16384;
+
+}  // namespace
+
+// The status line and headers in buf_ (without their blank line).
+bool HttpResponseParser::parseHeaders() {
+    std::string_view hdrs(buf_);
+    hdrs.remove_suffix(4);  // "\r\n\r\n"
+    while (hdrs.size() >= 2 && hdrs[0] == '\r' && hdrs[1] == '\n') hdrs.remove_prefix(2);
+    bodyMode_ = BodyMode::UntilEof;
+    bool firstLine = true;
+    while (!hdrs.empty()) {
+        size_t eol = hdrs.find("\r\n");
+        if (eol == std::string_view::npos) eol = hdrs.size();
+        const std::string_view line = hdrs.substr(0, eol);
+        hdrs.remove_prefix(std::min(hdrs.size(), eol + 2));
+
+        if (firstLine) {
+            firstLine = false;
+            const size_t sp = line.find(' ');
+            if (sp != std::string_view::npos) {
+                int code = 0;
+                for (size_t i = sp + 1; i < line.size() && line[i] >= '0' && line[i] <= '9'; ++i) code = code * 10 + (line[i] - '0');
+                statusCode_ = code;
+            }
+            continue;
+        }
+
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) continue;
+        const std::string_view key = line.substr(0, colon);
+        std::string_view val = line.substr(colon + 1);
+        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+
+        if (equalsNoCase(key, "transfer-encoding") && containsNoCase(val, "chunked")) {
+            bodyMode_ = BodyMode::Chunked;
+        } else if (equalsNoCase(key, "content-length") && bodyMode_ != BodyMode::Chunked) {
+            bodyMode_ = BodyMode::ContentLength;
+            size_t n = 0;
+            for (size_t i = 0; i < val.size() && val[i] >= '0' && val[i] <= '9'; ++i) n = n * 10 + static_cast<size_t>(val[i] - '0');
+            contentLength_ = n;
+        } else if (equalsNoCase(key, "content-encoding") && containsNoCase(val, "gzip")) {
+            gzipEncoded_ = true;
+        } else if (equalsNoCase(key, "connection") && containsNoCase(val, "close")) {
+            connectionClose_ = true;
+        }
+    }
+    return true;
+}
+
+void HttpResponseParser::consumeBody(const char *p, size_t n, FunctionRef<void(const char *, size_t)> onBodyChunk) {
+    if (bodyMode_ == BodyMode::UntilEof) {
+        if (n > 0) emitBody(p, n, onBodyChunk);
+        return;
+    }
+    if (bodyMode_ == BodyMode::ContentLength) {
+        const size_t take = std::min(contentLength_ - bodyReceived_, n);
+        if (take > 0) {
+            emitBody(p, take, onBodyChunk);
+            bodyReceived_ += take;
+        }
+        if (state_ != State::Error && bodyReceived_ >= contentLength_) {
+            finishBody(onBodyChunk);
+            if (n > take) extraBytes_ = true;
+        }
+        return;
+    }
+    // Chunked
+    size_t i = 0;
+    while (i < n && state_ == State::Body) {
+        switch (chunkState_) {
+            case ChunkState::SizeLine: {
+                const char c = p[i++];
+                if (c == '\n') {
+                    chunkLine_[chunkLineLen_] = '\0';
+                    if (char *semi = std::strchr(chunkLine_, ';')) *semi = '\0';
+                    chunkRemaining_ = static_cast<size_t>(std::strtoull(chunkLine_, nullptr, 16));
+                    chunkLineLen_ = 0;
+                    trailerLineLen_ = 0;
+                    chunkState_ = chunkRemaining_ == 0 ? ChunkState::Trailer : ChunkState::Data;
+                } else if (c != '\r' && chunkLineLen_ < sizeof(chunkLine_) - 1) {
+                    chunkLine_[chunkLineLen_++] = c;
+                }
+                break;
+            }
+            case ChunkState::Data: {
+                const size_t take = std::min(chunkRemaining_, n - i);
+                emitBody(p + i, take, onBodyChunk);
+                i += take;
+                chunkRemaining_ -= take;
+                if (chunkRemaining_ == 0) {
+                    chunkState_ = ChunkState::CrLfAfterData;
+                    crlfLeft_ = 2;
+                }
+                break;
+            }
+            case ChunkState::CrLfAfterData:
+                ++i;
+                if (--crlfLeft_ == 0) chunkState_ = ChunkState::SizeLine;
+                break;
+            case ChunkState::Trailer: {
+                const char c = p[i++];
+                if (c == '\n') {
+                    if (trailerLineLen_ == 0) finishBody(onBodyChunk);
+                    trailerLineLen_ = 0;
+                } else if (c != '\r') {
+                    ++trailerLineLen_;
+                }
+                break;
+            }
+        }
+    }
+    if (state_ != State::Body && i < n) extraBytes_ = true;
+}
+
 HttpResponseParser::State HttpResponseParser::feed(
     const char *data,
     size_t len,
     FunctionRef<void(const char *, size_t)> onBodyChunk) {
-    if (state_ == State::Done || state_ == State::Error) return state_;
-    if (data && len > 0) buf_.append(data, len);
+    if (!data) len = 0;
+    if (state_ == State::Done || state_ == State::Error) {
+        if (len > 0) extraBytes_ = true;  // more than the response: not a connection to reuse
+        return state_;
+    }
 
     if (state_ == State::Headers) {
-        while (buf_.size() >= 2 && buf_[0] == '\r' && buf_[1] == '\n') {
-            buf_.erase(0, 2);
-        }
-        const size_t hdrEnd = buf_.find("\r\n\r\n");
-        if (hdrEnd == std::string::npos) return state_;
-
-        const std::string hdrs = buf_.substr(0, hdrEnd);
-        buf_.erase(0, hdrEnd + 4);
-
-        size_t pos = 0;
-        bool firstLine = true;
-        bodyMode_ = BodyMode::UntilEof;
-        while (pos < hdrs.size()) {
-            size_t eol = hdrs.find("\r\n", pos);
-            if (eol == std::string::npos) eol = hdrs.size();
-            const std::string line = hdrs.substr(pos, eol - pos);
-            pos = eol + 2;
-
-            if (firstLine) {
-                firstLine = false;
-                const size_t sp = line.find(' ');
-                if (sp != std::string::npos) {
-                    statusCode_ = std::atoi(line.c_str() + sp + 1);
-                }
+        // Up to the blank line that ends the headers, which may be split across reads.
+        static constexpr char kEnd[] = "\r\n\r\n";
+        size_t i = 0;
+        for (;;) {
+            const size_t from = i;
+            while (i < len && headerEndMatch_ < 4) {
+                const char c = data[i++];
+                if (c == kEnd[headerEndMatch_]) ++headerEndMatch_;
+                else headerEndMatch_ = (c == '\r') ? 1 : 0;
+            }
+            if (buf_.size() + (i - from) > kMaxHeaderBytes) {
+                state_ = State::Error;
+                return state_;
+            }
+            buf_.append(data + from, i - from);
+            if (headerEndMatch_ < 4) return state_;
+            // Only line ends so far (left after an earlier response): not the headers yet.
+            if (buf_.find_first_not_of("\r\n") == std::string::npos) {
+                buf_.clear();
+                headerEndMatch_ = 0;
                 continue;
             }
-
-            const size_t colon = line.find(':');
-            if (colon == std::string::npos) continue;
-            const std::string key = lowerAscii(line.substr(0, colon));
-            std::string val = line.substr(colon + 1);
-            size_t a = 0;
-            while (a < val.size() && (val[a] == ' ' || val[a] == '\t')) ++a;
-            val = lowerAscii(val.substr(a));
-
-            if (key == "transfer-encoding" && val.find("chunked") != std::string::npos) {
-                bodyMode_ = BodyMode::Chunked;
-            } else if (key == "content-length" && bodyMode_ != BodyMode::Chunked) {
-                bodyMode_ = BodyMode::ContentLength;
-                contentLength_ = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
-            } else if (key == "content-encoding" && val.find("gzip") != std::string::npos) {
-                gzipEncoded_ = true;
-            } else if (key == "connection" && val.find("close") != std::string::npos) {
-                connectionClose_ = true;
-            }
+            break;
         }
-
+        parseHeaders();
+        buf_.clear();
+        data += i;
+        len -= i;
         state_ = State::Body;
         if (bodyMode_ == BodyMode::ContentLength && contentLength_ == 0) {
             state_ = State::Done;
+            if (len > 0) extraBytes_ = true;
             return state_;
         }
     }
 
-    if (state_ == State::Body) {
-        if (bodyMode_ == BodyMode::UntilEof) {
-            if (!buf_.empty()) {
-                emitBody(buf_.data(), buf_.size(), onBodyChunk);
-                buf_.clear();
-            }
-        } else if (bodyMode_ == BodyMode::ContentLength) {
-            const size_t need = contentLength_ - bodyReceived_;
-            const size_t take = std::min(need, buf_.size());
-            if (take > 0) {
-                emitBody(buf_.data(), take, onBodyChunk);
-                buf_.erase(0, take);
-                bodyReceived_ += take;
-            }
-            if (state_ != State::Error && bodyReceived_ >= contentLength_) {
-                finishBody(onBodyChunk);
-            }
-        } else if (bodyMode_ == BodyMode::Chunked) {
-            while (!buf_.empty() && state_ == State::Body) {
-                if (chunkState_ == ChunkState::SizeLine) {
-                    const size_t eol = buf_.find("\r\n");
-                    if (eol == std::string::npos) break;
-                    std::string line = buf_.substr(0, eol);
-                    buf_.erase(0, eol + 2);
-                    const size_t semi = line.find(';');
-                    if (semi != std::string::npos) line.resize(semi);
-                    chunkRemaining_ = static_cast<size_t>(std::strtoull(line.c_str(), nullptr, 16));
-                    if (chunkRemaining_ == 0) {
-                        chunkState_ = ChunkState::Trailer;
-                    } else {
-                        chunkState_ = ChunkState::Data;
-                    }
-                } else if (chunkState_ == ChunkState::Data) {
-                    const size_t take = std::min(chunkRemaining_, buf_.size());
-                    if (take == 0) break;
-                    emitBody(buf_.data(), take, onBodyChunk);
-                    buf_.erase(0, take);
-                    chunkRemaining_ -= take;
-                    if (chunkRemaining_ == 0) {
-                        chunkState_ = ChunkState::CrLfAfterData;
-                    }
-                } else if (chunkState_ == ChunkState::CrLfAfterData) {
-                    if (buf_.size() < 2) break;
-                    buf_.erase(0, 2);
-                    chunkState_ = ChunkState::SizeLine;
-                } else if (chunkState_ == ChunkState::Trailer) {
-                    const size_t eol = buf_.find("\r\n");
-                    if (eol == std::string::npos) break;
-                    buf_.erase(0, eol + 2);
-                    if (eol == 0) {
-                        finishBody(onBodyChunk);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    if (state_ == State::Body) consumeBody(data, len, onBodyChunk);
     return state_;
 }
 

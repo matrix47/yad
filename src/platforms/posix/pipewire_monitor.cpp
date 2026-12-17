@@ -45,46 +45,58 @@ static uint64_t steadyNowMs() {
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-static std::string toLowerTrim(const std::string &s) {
-    size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-    std::string out = s.substr(a, b - a);
-    for (char &c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
+static std::string_view trimView(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
 }
 
-static bool matchesNodeFilter(const std::string &nodeName,
-                              const std::string &mediaClass,
+static bool equalsNoCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return true;
+}
+
+static bool containsNoCase(std::string_view hay, std::string_view needle) {
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        if (equalsNoCase(hay.substr(i, needle.size()), needle)) return true;
+    }
+    return false;
+}
+
+// Case-insensitive, on views: it runs for every node on every frame.
+static bool matchesNodeFilter(std::string_view nodeName,
+                              std::string_view mediaClass,
                               std::string_view rawFilter,
                               bool isInput) {
-    std::string filter = toLowerTrim(std::string(rawFilter));
+    std::string_view filter = trimView(rawFilter);
     if (filter.empty()) {
         filter = isInput ? "alsa_input." : "alsa_output.";
     }
 
-    const std::string lowerName = toLowerTrim(nodeName);
-    const std::string lowerClass = toLowerTrim(mediaClass);
+    const std::string_view name = trimView(nodeName);
+    const std::string_view cls = trimView(mediaClass);
 
-    if (filter == "*" || filter == "all") {
-        if (!lowerClass.empty()) {
-            const char *want = isInput ? "audio/source" : "audio/sink";
-            return lowerClass.rfind(want, 0) == 0;
+    if (equalsNoCase(filter, "*") || equalsNoCase(filter, "all")) {
+        if (!cls.empty()) {
+            const std::string_view want = isInput ? "audio/source" : "audio/sink";
+            return equalsNoCase(cls.substr(0, want.size()), want);
         }
-        return lowerName.find(isInput ? "alsa_input." : "alsa_output.") != std::string::npos;
+        return containsNoCase(name, isInput ? "alsa_input." : "alsa_output.");
     }
 
     // Support '+' or ',' separated substring patterns (matching net_activity / disk_activity syntax).
     size_t pos = 0;
     while (pos <= filter.size()) {
         const size_t sep = filter.find_first_of("+,", pos);
-        const std::string pat =
-            toLowerTrim(filter.substr(pos, sep == std::string::npos ? std::string::npos : sep - pos));
-        if (!pat.empty() && lowerName.find(pat) != std::string::npos) {
+        const std::string_view pat =
+            trimView(filter.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos));
+        if (!pat.empty() && containsNoCase(name, pat)) {
             return true;
         }
-        if (sep == std::string::npos) break;
+        if (sep == std::string_view::npos) break;
         pos = sep + 1;
     }
     return false;

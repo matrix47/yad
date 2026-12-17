@@ -21,6 +21,8 @@ struct ParsedUrl {
 };
 
 // Pure C++ streaming HTTP/1.1 response parser (supports Content-Length, Transfer-Encoding: chunked, EOF, and optional gzip).
+// The body is handed on from the bytes fed, not copied; only the headers are buffered. Its
+// buffers keep their capacity across responses.
 class HttpResponseParser {
 public:
     enum class State { Headers, Body, Done, Error };
@@ -31,8 +33,9 @@ public:
     HttpResponseParser &operator=(const HttpResponseParser &) = delete;
 
     void reset();
-    // reset() plus freeing the header/line buffer it keeps for reuse (for an idle connection).
-    void releaseBuffers();
+    // Readies gzip bodies now (the inflater's state and window, and room for `compressedBytes` of
+    // a body where it is inflated whole), so the responses that come need no memory for it.
+    void prepareGzip(size_t compressedBytes);
     State feed(const char *data, size_t len, FunctionRef<void(const char *, size_t)> onBodyChunk);
     void finishEof(FunctionRef<void(const char *, size_t)> onBodyChunk = {});
 
@@ -42,13 +45,15 @@ public:
     // Declared body size once headers are parsed; 0 when unknown (chunked / until EOF).
     size_t contentLength() const { return bodyMode_ == BodyMode::ContentLength ? contentLength_ : 0; }
     bool canKeepAlive() const {
-        return state_ == State::Done && bodyMode_ != BodyMode::UntilEof && !connectionClose_ && buf_.empty();
+        return state_ == State::Done && bodyMode_ != BodyMode::UntilEof && !connectionClose_ && !extraBytes_;
     }
 
 private:
     enum class BodyMode { Unknown, ContentLength, Chunked, UntilEof };
     struct GzipCtx;
 
+    bool parseHeaders();
+    void consumeBody(const char *data, size_t len, FunctionRef<void(const char *, size_t)> onBodyChunk);
     void emitBody(const char *data, size_t len, FunctionRef<void(const char *, size_t)> onBodyChunk);
     void finishBody(FunctionRef<void(const char *, size_t)> onBodyChunk);
 
@@ -60,19 +65,33 @@ private:
     size_t wireBytes_ = 0;
     bool gzipEncoded_ = false;
     bool connectionClose_ = false;
+    bool extraBytes_ = false;  // bytes past the end of the response
     GzipCtx *gzipCtx_ = nullptr;
-    std::string buf_;
+    std::string buf_;  // the headers, until their blank line
+    uint8_t headerEndMatch_ = 0;  // how much of "\r\n\r\n" the last bytes were
     std::string gzRawBuf_;
 
     // Chunked decoder state
     enum class ChunkState { SizeLine, Data, CrLfAfterData, Trailer };
     ChunkState chunkState_ = ChunkState::SizeLine;
     size_t chunkRemaining_ = 0;
+    char chunkLine_[24] = {};  // the size line (extensions cut)
+    uint8_t chunkLineLen_ = 0;
+    uint8_t crlfLeft_ = 0;
+    size_t trailerLineLen_ = 0;
 };
 
-std::string buildHttpGetRequest(const ParsedUrl &url, bool acceptGzip = false, bool keepAlive = true);
-// Generic request; extraHeaders are zero or more "Name: value\r\n" lines. A non-empty body gets a
-// Content-Length (and Content-Type when given).
+// Appends a request to `out`; extraHeaders are zero or more "Name: value\r\n" lines. A non-empty
+// body (or a POST) gets a Content-Length, and a Content-Type when given.
+void appendHttpRequest(std::string &out,
+                       std::string_view method,
+                       const ParsedUrl &url,
+                       bool acceptGzip,
+                       bool keepAlive,
+                       std::string_view extraHeaders = {},
+                       std::string_view body = {},
+                       const char *contentType = nullptr);
+// The same as a new string.
 std::string buildHttpRequest(const char *method,
                              const ParsedUrl &url,
                              bool acceptGzip,
