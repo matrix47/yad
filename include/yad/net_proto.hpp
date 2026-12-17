@@ -4,6 +4,7 @@
 #include <cstdint>
 #include "yad/function_ref.hpp"
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace yad {
@@ -85,28 +86,31 @@ class WebSocketFramer {
 public:
     enum class State { Handshake, Open, Closed, Error };
 
+    // Back to the handshake; the buffers keep their capacity.
     void reset();
-    std::string buildUpgradeRequest(const ParsedUrl &url, const uint8_t random16[16]);
+    // Room for messages of `bytes` before the first one arrives (the buffers grow past it if a
+    // bigger one comes, and keep that size).
+    void reserve(size_t bytes);
+    void appendUpgradeRequest(std::string &out, const ParsedUrl &url, const uint8_t random16[16]) const;
 
-    // Feeds incoming bytes. Calls onText(msg) for complete text frames and appends any auto-responses (e.g. Pong) to outTx.
-    void feed(const char *data,
-              size_t len,
-              FunctionRef<void(const std::string &)> onText,
-              std::string &outTx);
+    // Feeds incoming bytes. Calls onText(msg) for each complete text message (a view into the
+    // receive buffer, valid during the call) and appends any auto-responses (e.g. Pong) to outTx.
+    void feed(const char *data, size_t len, FunctionRef<void(std::string_view)> onText, std::string &outTx);
 
-    std::string encodeTextFrame(const std::string &payload, const uint8_t maskKey[4]) const;
-    std::string encodePongFrame(const std::string &payload, const uint8_t maskKey[4]) const;
-    std::string encodePingFrame(const uint8_t maskKey[4]) const;
+    void appendTextFrame(std::string &out, std::string_view payload, const uint8_t maskKey[4]) const;
+    void appendPingFrame(std::string &out, const uint8_t maskKey[4]) const;
 
     State state() const { return state_; }
+    size_t largestMessage() const { return largest_; }  // bytes, since the framer was made
 
 private:
-    std::string encodeFrame(uint8_t opcode, const std::string &payload, const uint8_t maskKey[4]) const;
+    void appendFrame(std::string &out, uint8_t opcode, std::string_view payload, const uint8_t maskKey[4]) const;
 
     State state_ = State::Handshake;
     std::string rxBuf_;
     std::string fragBuf_;
     uint8_t fragOpcode_ = 0;
+    size_t largest_ = 0;
 };
 
 }  // namespace yad

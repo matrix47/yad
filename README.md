@@ -173,7 +173,9 @@ heap fragmentation. `yad_preview --alloc-stats <seconds>` runs the device loop h
 per refresh interval, drawn in strips, engine steps in between), visits every page once as a
 warm-up, then switches pages every `--switch-ms` (default 5000) and counts the heap allocations
 of each phase: engine step (exporters, Home Assistant), frame preparation, strip rendering, page
-switches, and the desktop-only local sensors and PipeWire. `--alloc-sites <N>` adds the N source
+switches, and the desktop-only local sensors and PipeWire. Both `operator new` and (with glibc,
+outside sanitizer builds) `malloc` are counted, so C libraries and libc show up too.
+`--alloc-sites <N>` adds the N source
 lines allocating most per phase; it needs debug info:
 
 ```bash
@@ -193,8 +195,11 @@ a value never allocates.
 Network streams are made when the config is set and reused for every connection; host names,
 DNS answers (a fixed table) and error texts live in fixed buffers, and callbacks are passed as
 non-owning references. The desktop local sensors read files into stack buffers, list directories
-with `getdents64` and keep per-interface and per-disk state in fixed tables. What still allocates
-at runtime is the HTTP and node_exporter parsing and the Home Assistant messages.
+with `getdents64` and keep per-interface and per-disk state in fixed tables (NVIDIA's NVML still
+allocates inside the driver). Home Assistant messages are read in place by a small JSON reader
+(`json_view.hpp`, no tree), and replies are built in buffers sized when the config is set; the
+receive buffer grows once if a message is bigger than any before, and keeps its size. What still
+allocates at runtime is the HTTP and node_exporter parsing.
 
 ## WeAct Studio USB display (`yad_weact`)
 

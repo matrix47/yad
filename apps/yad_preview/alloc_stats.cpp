@@ -12,6 +12,23 @@
 #include <string>
 #include <vector>
 
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#define YAD_HOOK_MALLOC 1
+// glibc's own allocator, under the malloc family this file replaces (see the end).
+extern "C" {
+void *__libc_malloc(size_t);
+void *__libc_calloc(size_t, size_t);
+void *__libc_realloc(void *, size_t);
+void *__libc_memalign(size_t, size_t);
+void __libc_free(void *);
+}
+#define YAD_RAW_MALLOC(n) __libc_malloc(n)
+#define YAD_RAW_MEMALIGN(a, n) __libc_memalign((a), (n))
+#else
+// Without glibc, or under AddressSanitizer (which owns malloc): operator new only.
+#define YAD_RAW_MALLOC(n) std::malloc(n)
+#endif
+
 namespace allocstats {
 
 namespace {
@@ -75,21 +92,28 @@ void count(size_t n) {
     t_inHook = false;
 }
 
+}  // namespace
+
 void *allocate(size_t n) {
     count(n);
-    if (void *p = std::malloc(n ? n : 1)) return p;
+    if (void *p = YAD_RAW_MALLOC(n ? n : 1)) return p;
     throw std::bad_alloc();
 }
 
 void *allocateAligned(size_t n, std::align_val_t al) {
     count(n);
     const size_t a = std::max(sizeof(void *), static_cast<size_t>(al));
+#if defined(YAD_HOOK_MALLOC)
+    if (void *p = YAD_RAW_MEMALIGN(a, n ? n : 1)) return p;
+    throw std::bad_alloc();
+#else
     void *p = nullptr;
     if (::posix_memalign(&p, a, n ? n : 1) != 0) throw std::bad_alloc();
     return p;
+#endif
 }
 
-}  // namespace
+void countRaw(size_t n) { count(n); }
 
 const char *phaseName(Phase p) {
     switch (p) {
@@ -318,3 +342,38 @@ void operator delete(void *p, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void *p, std::align_val_t) noexcept { std::free(p); }
 void operator delete(void *p, size_t, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void *p, size_t, std::align_val_t) noexcept { std::free(p); }
+
+#if defined(YAD_HOOK_MALLOC)
+// The C allocation functions too: C libraries (cJSON, zlib) and libc itself (getaddrinfo,
+// opendir, ...) allocate with malloc, not operator new.
+extern "C" {
+void *malloc(size_t n) {
+    allocstats::countRaw(n);
+    return __libc_malloc(n);
+}
+void *calloc(size_t count, size_t size) {
+    allocstats::countRaw(count * size);
+    return __libc_calloc(count, size);
+}
+void *realloc(void *p, size_t n) {
+    if (n) allocstats::countRaw(n);
+    return __libc_realloc(p, n);
+}
+void free(void *p) { __libc_free(p); }
+int posix_memalign(void **out, size_t align, size_t n) {
+    allocstats::countRaw(n);
+    void *p = __libc_memalign(align, n);
+    if (!p) return 12;  // ENOMEM
+    *out = p;
+    return 0;
+}
+void *aligned_alloc(size_t align, size_t n) {
+    allocstats::countRaw(n);
+    return __libc_memalign(align, n);
+}
+void *memalign(size_t align, size_t n) {
+    allocstats::countRaw(n);
+    return __libc_memalign(align, n);
+}
+}
+#endif

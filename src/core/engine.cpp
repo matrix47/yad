@@ -640,6 +640,11 @@ void YadEngine::setupHa() {
     haDownSinceMs_ = 0;
     haStatesCleared_ = false;
     haStatus_ = "connecting...";
+    // Buffers for the link, sized now: the upgrade request or a reply (with its frame header),
+    // and the messages coming in. The first one is the watched entities' states, a few hundred
+    // bytes each; a bigger message grows the buffer once, and it keeps that size.
+    haTxPending_.reserve(1024 + haUrl_.host.size() + haUrl_.path.size() + haProto_.replyCapacity());
+    haWs_.reserve(std::max<size_t>(4096, 512 * haProto_.watchedCount()));
 }
 
 void YadEngine::setupPipeWire() {
@@ -1011,7 +1016,8 @@ void YadEngine::stepHa(uint64_t nowMs) {
         haWs_.reset();
         uint8_t rnd[16];
         platform_.fillRandom(rnd, sizeof(rnd));
-        haTxPending_ = haWs_.buildUpgradeRequest(haUrl_, rnd);
+        haTxPending_.clear();
+        haWs_.appendUpgradeRequest(haTxPending_, haUrl_, rnd);
         haProto_.onConnected();
         haConnectDeadlineMs_ = nowMs + kHaConnectTimeoutMs;
     }
@@ -1039,7 +1045,7 @@ void YadEngine::stepHa(uint64_t nowMs) {
     if (haProto_.isConnected() && nowMs >= haNextPingMs_) {
         uint8_t mask[4];
         platform_.fillRandom(mask, sizeof(mask));
-        haTxPending_ += haWs_.encodePingFrame(mask);
+        haWs_.appendPingFrame(haTxPending_, mask);
         haNextPingMs_ = nowMs + 30000;
         if (haPingSentMs_ == 0) haPingSentMs_ = nowMs;
     }
@@ -1061,9 +1067,12 @@ void YadEngine::stepHa(uint64_t nowMs) {
             haWs_.feed(
                 buf,
                 static_cast<size_t>(nr),
-                [&](const std::string &textMsg) {
-                    std::vector<std::string> outMsgs;
-                    haProto_.onTextMessage(textMsg, outMsgs);
+                [&](std::string_view textMsg) {
+                    haProto_.onTextMessage(textMsg, [&](std::string_view reply) {
+                        uint8_t mask[4];
+                        platform_.fillRandom(mask, sizeof(mask));
+                        haWs_.appendTextFrame(haTxPending_, reply, mask);
+                    });
                     if (haProto_.isConnected()) {
                         haStatus_ = "connected";
                         haReconnectDelayMs_ = 2000;
@@ -1073,11 +1082,6 @@ void YadEngine::stepHa(uint64_t nowMs) {
                         if (haNextPingMs_ == 0) haNextPingMs_ = nowMs + 30000;
                     } else if (haProto_.authFailed()) {
                         haStatus_ = haProto_.lastError();
-                    }
-                    for (const auto &m : outMsgs) {
-                        uint8_t mask[4];
-                        platform_.fillRandom(mask, sizeof(mask));
-                        haTxPending_ += haWs_.encodeTextFrame(m, mask);
                     }
                 },
                 haTxPending_);

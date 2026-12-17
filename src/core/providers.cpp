@@ -1,11 +1,7 @@
 #include "yad/providers.hpp"
 #include "yad/ha_values.hpp"
+#include "yad/json_view.hpp"
 
-#if __has_include(<cjson/cJSON.h>)
-#include <cjson/cJSON.h>
-#else
-#include <cJSON.h>
-#endif
 
 #include <algorithm>
 #include <cctype>
@@ -894,8 +890,16 @@ void HaProtocol::configure(const std::string &token, const std::vector<std::stri
     token_ = token;
     watched_.clear();
     for (const auto &e : watchedEntities) {
-        if (!e.empty()) watched_.insert(e);
+        if (!e.empty()) watched_.push_back(e);
     }
+    std::sort(watched_.begin(), watched_.end());
+    watched_.erase(std::unique(watched_.begin(), watched_.end()), watched_.end());
+    // The biggest reply: auth (the token) or subscribe_entities (every entity id), each
+    // character escaped at worst.
+    size_t ids = 0;
+    for (const auto &e : watched_) ids += 6 * e.size() + 3;
+    out_.clear();
+    out_.reserve(128 + std::max(6 * token_.size(), ids));
     authFailed_ = false;
     connected_ = false;
     authenticated_ = false;
@@ -913,9 +917,15 @@ void HaProtocol::onDisconnected() {
     authenticated_ = false;
 }
 
+bool HaProtocol::isWatched(std::string_view entityId) const {
+    if (watched_.empty()) return true;
+    auto it = std::lower_bound(watched_.begin(), watched_.end(), entityId,
+                               [](const std::string &a, std::string_view b) { return std::string_view(a) < b; });
+    return it != watched_.end() && std::string_view(*it) == entityId;
+}
+
 // A state as a number or bool; text ("unavailable", "home", "sunny") is an empty value.
-static SnapshotValue haStateValue(const char *text) {
-    std::string_view t = text;
+static SnapshotValue haStateValue(std::string_view t) {
     while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.remove_prefix(1);
     while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.remove_suffix(1);
     if (t == "on" || t == "true") return SnapshotValue::fromBool(true);
@@ -931,103 +941,113 @@ static SnapshotValue haStateValue(const char *text) {
     return SnapshotValue{};
 }
 
-static bool applyHaStateAndAttrs(const std::string &entityId,
-                                 const cJSON *st,
-                                 const cJSON *attrs,
+namespace {
+
+// "ha.<entity>" and "ha.<entity>.<name>" in a stack buffer; an empty view when too long.
+class HaKey {
+public:
+    explicit HaKey(std::string_view entityId) {
+        ok_ = 3 + entityId.size() + 1 < sizeof(buf_);
+        if (!ok_) return;
+        std::memcpy(buf_, "ha.", 3);
+        entityId.copy(buf_ + 3, entityId.size());
+        base_ = 3 + entityId.size();
+    }
+    std::string_view base() const { return ok_ ? std::string_view(buf_, base_) : std::string_view(); }
+    std::string_view with(std::string_view name) {
+        if (!ok_ || base_ + 1 + name.size() > sizeof(buf_)) return {};
+        buf_[base_] = '.';
+        name.copy(buf_ + base_ + 1, name.size());
+        return std::string_view(buf_, base_ + 1 + name.size());
+    }
+
+private:
+    char buf_[256];
+    size_t base_ = 0;
+    bool ok_ = false;
+};
+
+}  // namespace
+
+static bool applyHaStateAndAttrs(std::string_view entityId,
+                                 const json::Value &st,
+                                 const json::Value &attrs,
                                  Snapshot &states) {
+    HaKey key(entityId);
+    if (key.base().empty()) return false;
     bool changed = false;
-    const std::string baseKey = "ha." + entityId;
-    if (cJSON_IsString(st) && st->valuestring) {
-        changed |= states.setIfChanged(baseKey, haStateValue(st->valuestring));
-        const WeatherCondition cond = weatherConditionFromText(st->valuestring);
-        const std::string condKey = baseKey + ".condition";
+    if (st.isString()) {
+        char text[64];
+        const std::string_view t = st.text(text);
+        changed |= states.setIfChanged(key.base(), haStateValue(t));
+        const WeatherCondition cond = weatherConditionFromText(t);
+        const std::string_view condKey = key.with("condition");
         if (cond != WeatherCondition::None) {
             changed |= states.setIfChanged(condKey, SnapshotValue::fromDouble(static_cast<double>(cond)));
         } else if (states.contains(condKey)) {
             states.erase(condKey);
             changed = true;
         }
-    } else if (cJSON_IsNumber(st)) {
-        changed |= states.setIfChanged(baseKey, SnapshotValue::fromDouble(st->valuedouble));
-    } else if (cJSON_IsBool(st)) {
-        changed |= states.setIfChanged(baseKey, SnapshotValue::fromBool(cJSON_IsTrue(st)));
+    } else if (st.isNumber()) {
+        changed |= states.setIfChanged(key.base(), SnapshotValue::fromDouble(st.number()));
+    } else if (st.isBool()) {
+        changed |= states.setIfChanged(key.base(), SnapshotValue::fromBool(st.isTrue()));
     }
 
-    if (cJSON_IsObject(attrs)) {
-        for (const cJSON *a = attrs->child; a != nullptr; a = a->next) {
-            if (!a->string) continue;
-            if (cJSON_IsString(a) && a->valuestring) {
-                if (!isHaUnitAttribute(a->string)) continue;  // friendly_name, icon, attribution, ...
-                const int unit = haUnitCode(a->valuestring);
-                if (unit == 0) continue;
-                changed |= states.setIfChanged(baseKey + "." + a->string, SnapshotValue::fromDouble(unit));
-            } else if (cJSON_IsNumber(a)) {
-                changed |= states.setIfChanged(baseKey + "." + a->string, SnapshotValue::fromDouble(a->valuedouble));
-            } else if (cJSON_IsBool(a)) {
-                changed |= states.setIfChanged(baseKey + "." + a->string, SnapshotValue::fromBool(cJSON_IsTrue(a)));
-            }
+    attrs.forEachMember([&](const json::Value &k, const json::Value &a) {
+        char name[96];
+        const std::string_view attrName = k.text(name);
+        if (a.isString()) {
+            if (!isHaUnitAttribute(attrName)) return;  // friendly_name, icon, attribution, ...
+            char unitText[32];
+            const int unit = haUnitCode(a.text(unitText));
+            if (unit == 0) return;
+            changed |= states.setIfChanged(key.with(attrName), SnapshotValue::fromDouble(unit));
+        } else if (a.isNumber()) {
+            changed |= states.setIfChanged(key.with(attrName), SnapshotValue::fromDouble(a.number()));
+        } else if (a.isBool()) {
+            changed |= states.setIfChanged(key.with(attrName), SnapshotValue::fromBool(a.isTrue()));
         }
-    }
+    });
     return changed;
 }
 
-static bool applyHaEntity(const cJSON *stateObj,
-                          const std::unordered_set<std::string> &watched,
-                          Snapshot &states) {
-    if (!cJSON_IsObject(stateObj)) return false;
-    const cJSON *entItem = cJSON_GetObjectItemCaseSensitive(stateObj, "entity_id");
-    if (!cJSON_IsString(entItem) || !entItem->valuestring) return false;
-    const std::string entityId = entItem->valuestring;
-    if (!watched.empty() && watched.find(entityId) == watched.end()) return false;
-
-    return applyHaStateAndAttrs(entityId,
-                                cJSON_GetObjectItemCaseSensitive(stateObj, "state"),
-                                cJSON_GetObjectItemCaseSensitive(stateObj, "attributes"),
-                                states);
+void HaProtocol::sendGetStatesAndSubscribe(FunctionRef<void(std::string_view)> send) {
+    char msg[96];
+    getStatesId_ = nextId_++;
+    send(std::string_view(msg, static_cast<size_t>(std::snprintf(msg, sizeof(msg),
+                                                                   R"({"id":%d,"type":"get_states"})", getStatesId_))));
+    const int subId = nextId_++;
+    send(std::string_view(msg, static_cast<size_t>(std::snprintf(
+                                   msg, sizeof(msg), R"({"id":%d,"type":"subscribe_events","event_type":"state_changed"})",
+                                   subId))));
 }
 
-bool HaProtocol::onTextMessage(const std::string &msg, std::vector<std::string> &outMessages) {
-    cJSON *obj = cJSON_Parse(msg.c_str());
-    if (!obj || !cJSON_IsObject(obj)) {
-        cJSON_Delete(obj);
+bool HaProtocol::onTextMessage(std::string_view msg, FunctionRef<void(std::string_view)> send) {
+    const json::Value obj = json::parse(msg);
+    if (!obj.isObject()) return false;
+    const json::Value type = obj.get("type");
+
+    // A state object of get_states or a state_changed event (the legacy API).
+    auto applyEntity = [&](const json::Value &stateObj) {
+        if (!stateObj.isObject()) return false;
+        char id[160];
+        const json::Value ent = stateObj.get("entity_id");
+        if (!ent.isString()) return false;
+        const std::string_view entityId = ent.text(id);
+        if (!isWatched(entityId)) return false;
+        return applyHaStateAndAttrs(entityId, stateObj.get("state"), stateObj.get("attributes"), states_);
+    };
+
+    if (type.equals("auth_required")) {
+        out_.assign(R"({"type":"auth","access_token":)");
+        json::appendString(out_, token_);
+        out_.push_back('}');
+        send(out_);
         return false;
     }
 
-    const cJSON *typeItem = cJSON_GetObjectItemCaseSensitive(obj, "type");
-    const std::string type = (cJSON_IsString(typeItem) && typeItem->valuestring) ? typeItem->valuestring : "";
-
-    auto emitJson = [&](cJSON *root) {
-        if (char *printed = cJSON_PrintUnformatted(root)) {
-            outMessages.emplace_back(printed);
-            cJSON_free(printed);
-        }
-        cJSON_Delete(root);
-    };
-
-    auto sendLegacyGetStatesAndSubscribe = [&]() {
-        getStatesId_ = nextId_++;
-        cJSON *gs = cJSON_CreateObject();
-        cJSON_AddNumberToObject(gs, "id", getStatesId_);
-        cJSON_AddStringToObject(gs, "type", "get_states");
-        emitJson(gs);
-
-        cJSON *sub = cJSON_CreateObject();
-        cJSON_AddNumberToObject(sub, "id", nextId_++);
-        cJSON_AddStringToObject(sub, "type", "subscribe_events");
-        cJSON_AddStringToObject(sub, "event_type", "state_changed");
-        emitJson(sub);
-    };
-
-    if (type == "auth_required") {
-        cJSON *auth = cJSON_CreateObject();
-        cJSON_AddStringToObject(auth, "type", "auth");
-        cJSON_AddStringToObject(auth, "access_token", token_.c_str());
-        emitJson(auth);
-        cJSON_Delete(obj);
-        return false;
-    }
-
-    if (type == "auth_ok") {
+    if (type.equals("auth_ok")) {
         authenticated_ = true;
         connected_ = true;
         getStatesId_ = -1;
@@ -1037,141 +1057,81 @@ bool HaProtocol::onTextMessage(const std::string &msg, std::vector<std::string> 
             // Use subscribe_entities filtered strictly to watched_ (~1-2 KB initial snapshot
             // instead of a 500 KB - 2 MB full get_states dump + house-wide event firehose).
             subEntitiesId_ = nextId_++;
-            cJSON *sub = cJSON_CreateObject();
-            cJSON_AddNumberToObject(sub, "id", subEntitiesId_);
-            cJSON_AddStringToObject(sub, "type", "subscribe_entities");
-            cJSON *arr = cJSON_CreateArray();
-            for (const auto &ent : watched_) {
-                cJSON_AddItemToArray(arr, cJSON_CreateString(ent.c_str()));
+            char head[64];
+            std::snprintf(head, sizeof(head), R"({"id":%d,"type":"subscribe_entities","entity_ids":[)", subEntitiesId_);
+            out_.assign(head);
+            for (size_t i = 0; i < watched_.size(); ++i) {
+                if (i > 0) out_.push_back(',');
+                json::appendString(out_, watched_[i]);
             }
-            cJSON_AddItemToObject(sub, "entity_ids", arr);
-            emitJson(sub);
+            out_.append("]}");
+            send(out_);
         } else {
-            sendLegacyGetStatesAndSubscribe();
+            sendGetStatesAndSubscribe(send);
         }
-
-        cJSON_Delete(obj);
         return true;
     }
 
-    if (type == "auth_invalid") {
+    if (type.equals("auth_invalid")) {
         authFailed_ = true;
         connected_ = false;
-        const cJSON *m = cJSON_GetObjectItemCaseSensitive(obj, "message");
-        lastError_ = (cJSON_IsString(m) && m->valuestring) ? m->valuestring : "Authentication invalid";
-        cJSON_Delete(obj);
+        char text[96];
+        const json::Value m = obj.get("message");
+        lastError_ = m.isString() ? m.text(text) : std::string_view("Authentication invalid");
         return false;
     }
 
-    if (type == "result") {
-        const cJSON *idItem = cJSON_GetObjectItemCaseSensitive(obj, "id");
-        const cJSON *okItem = cJSON_GetObjectItemCaseSensitive(obj, "success");
-        const int respId = cJSON_IsNumber(idItem) ? static_cast<int>(idItem->valuedouble) : -1;
-        if (respId == subEntitiesId_ && !cJSON_IsTrue(okItem)) {
+    if (type.equals("result")) {
+        const json::Value idItem = obj.get("id");
+        const bool ok = obj.get("success").isTrue();
+        const int respId = idItem.isNumber() ? static_cast<int>(idItem.number()) : -1;
+        if (respId == subEntitiesId_ && !ok) {
             // Fallback for very old Home Assistant (< 2022.4) without subscribe_entities
             subEntitiesId_ = -1;
-            sendLegacyGetStatesAndSubscribe();
-            cJSON_Delete(obj);
+            sendGetStatesAndSubscribe(send);
             return false;
         }
-        if (respId == getStatesId_ && cJSON_IsTrue(okItem)) {
+        if (respId == getStatesId_ && ok) {
             bool changed = false;
-            const cJSON *res = cJSON_GetObjectItemCaseSensitive(obj, "result");
-            if (cJSON_IsArray(res)) {
-                const int n = cJSON_GetArraySize(res);
-                for (int i = 0; i < n; ++i) {
-                    changed |= applyHaEntity(cJSON_GetArrayItem(res, i), watched_, states_);
-                }
-            }
-            cJSON_Delete(obj);
+            obj.get("result").forEachItem([&](const json::Value &st) { changed |= applyEntity(st); });
             return changed;
         }
-        cJSON_Delete(obj);
         return false;
     }
 
-    if (type == "event") {
-        const cJSON *idItem = cJSON_GetObjectItemCaseSensitive(obj, "id");
-        const int evId = cJSON_IsNumber(idItem) ? static_cast<int>(idItem->valuedouble) : -1;
-        const cJSON *ev = cJSON_GetObjectItemCaseSensitive(obj, "event");
+    if (type.equals("event")) {
+        const json::Value idItem = obj.get("id");
+        const int evId = idItem.isNumber() ? static_cast<int>(idItem.number()) : -1;
+        const json::Value ev = obj.get("event");
 
         // Compact subscribe_entities payload ("a" = added initial states, "c" = delta changes)
-        if (cJSON_IsObject(ev) && (evId == subEntitiesId_ || !cJSON_HasObjectItem(ev, "event_type"))) {
+        if (ev.isObject() && (evId == subEntitiesId_ || !ev.get("event_type").valid())) {
             bool changed = false;
-            const cJSON *added = cJSON_GetObjectItemCaseSensitive(ev, "a");
-            if (cJSON_IsObject(added)) {
-                for (const cJSON *ent = added->child; ent != nullptr; ent = ent->next) {
-                    if (!ent->string || !cJSON_IsObject(ent)) continue;
-                    if (!watched_.empty() && watched_.find(ent->string) == watched_.end()) continue;
-                    changed |= applyHaStateAndAttrs(
-                        ent->string,
-                        cJSON_GetObjectItemCaseSensitive(ent, "s"),
-                        cJSON_GetObjectItemCaseSensitive(ent, "a"),
-                        states_);
-                }
-            }
-            const cJSON *changes = cJSON_GetObjectItemCaseSensitive(ev, "c");
-            if (cJSON_IsObject(changes)) {
-                for (const cJSON *ent = changes->child; ent != nullptr; ent = ent->next) {
-                    if (!ent->string || !cJSON_IsObject(ent)) continue;
-                    if (!watched_.empty() && watched_.find(ent->string) == watched_.end()) continue;
-                    const cJSON *plus = cJSON_GetObjectItemCaseSensitive(ent, "+");
-                    const cJSON *src = cJSON_IsObject(plus) ? plus : ent;
-                    changed |= applyHaStateAndAttrs(
-                        ent->string,
-                        cJSON_GetObjectItemCaseSensitive(src, "s"),
-                        cJSON_GetObjectItemCaseSensitive(src, "a"),
-                        states_);
-                }
-            }
-            cJSON_Delete(obj);
+            char id[160];
+            ev.get("a").forEachMember([&](const json::Value &k, const json::Value &ent) {
+                if (!ent.isObject()) return;
+                const std::string_view entityId = k.text(id);
+                if (!isWatched(entityId)) return;
+                changed |= applyHaStateAndAttrs(entityId, ent.get("s"), ent.get("a"), states_);
+            });
+            ev.get("c").forEachMember([&](const json::Value &k, const json::Value &ent) {
+                if (!ent.isObject()) return;
+                const std::string_view entityId = k.text(id);
+                if (!isWatched(entityId)) return;
+                const json::Value plus = ent.get("+");
+                const json::Value &src = plus.isObject() ? plus : ent;
+                changed |= applyHaStateAndAttrs(entityId, src.get("s"), src.get("a"), states_);
+            });
             return changed;
         }
 
-        const cJSON *evType = ev ? cJSON_GetObjectItemCaseSensitive(ev, "event_type") : nullptr;
-        if (cJSON_IsString(evType) && evType->valuestring &&
-            std::string(evType->valuestring) == "state_changed") {
-            const cJSON *data = cJSON_GetObjectItemCaseSensitive(ev, "data");
-            const cJSON *newState = data ? cJSON_GetObjectItemCaseSensitive(data, "new_state") : nullptr;
-            if (cJSON_IsObject(newState)) {
-                const bool changed = applyHaEntity(newState, watched_, states_);
-                cJSON_Delete(obj);
-                return changed;
-            }
+        if (ev.isObject() && ev.get("event_type").equals("state_changed")) {
+            const json::Value newState = ev.get("data").get("new_state");
+            if (newState.isObject()) return applyEntity(newState);
         }
     }
 
-    cJSON_Delete(obj);
     return false;
-}
-
-std::string HaProtocol::buildCallService(const std::string &domain,
-                                         const std::string &service,
-                                         const std::string &entityId,
-                                         const std::string &serviceDataJson) {
-    if (!connected_ || !authenticated_) return {};
-    cJSON *msg = cJSON_CreateObject();
-    cJSON_AddNumberToObject(msg, "id", nextId_++);
-    cJSON_AddStringToObject(msg, "type", "call_service");
-    cJSON_AddStringToObject(msg, "domain", domain.c_str());
-    cJSON_AddStringToObject(msg, "service", service.c_str());
-    if (!entityId.empty()) {
-        cJSON *target = cJSON_CreateObject();
-        cJSON_AddStringToObject(target, "entity_id", entityId.c_str());
-        cJSON_AddItemToObject(msg, "target", target);
-    }
-    if (!serviceDataJson.empty() && serviceDataJson != "{}") {
-        if (cJSON *sd = cJSON_Parse(serviceDataJson.c_str())) {
-            cJSON_AddItemToObject(msg, "service_data", sd);
-        }
-    }
-    std::string out;
-    if (char *printed = cJSON_PrintUnformatted(msg)) {
-        out = printed;
-        cJSON_free(printed);
-    }
-    cJSON_Delete(msg);
-    return out;
 }
 
 void HaProtocol::mergeIntoSnapshot(Snapshot &out) const {

@@ -92,6 +92,7 @@ public:
     int height() const override { return view_.height(); }
 
     bool haConnected() const { return haProto_.isConnected(); }
+    size_t haLargestMessage() const { return haWs_.largestMessage(); }  // bytes
     const char *haError() const { return haStatus_.c_str(); }  // "" for none
     size_t exporterCount() const { return exporters_.size(); }
     bool hasLocalProvider() const { return localSys_ != nullptr; }

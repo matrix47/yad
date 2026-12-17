@@ -144,8 +144,10 @@ public:
                  apInfo.bssid[0], apInfo.bssid[1], apInfo.bssid[2], apInfo.bssid[3], apInfo.bssid[4], apInfo.bssid[5]);
         // stack_free: lowest free main-task stack seen so far (bytes); deep scrape/inflate paths
         // run from engine.step(), also mid-frame, so keep an eye on it.
-        ESP_LOGI(tag_, "[diag p%d] render=%llu ms ha=%d sram=%u/%u stack_free=%u |%s", engine_.currentPage() + 1,
+        // ha_msg: the largest Home Assistant message so far (its receive buffer holds one).
+        ESP_LOGI(tag_, "[diag p%d] render=%llu ms ha=%d ha_msg=%u sram=%u/%u stack_free=%u |%s", engine_.currentPage() + 1,
                  static_cast<unsigned long long>(renderMs), engine_.haConnected() ? 1 : 0,
+                 static_cast<unsigned>(engine_.haLargestMessage()),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), summary.c_str());

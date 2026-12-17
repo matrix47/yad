@@ -1,7 +1,8 @@
 #pragma once
 
 // Heap allocation counting for yad_preview --alloc-stats: replaces the global operator new and
-// delete of this executable, and counts what the main thread allocates, per phase of the
+// delete of this executable (and, with glibc, malloc and friends, which C libraries and libc
+// use), and counts what the main thread allocates, per phase of the
 // device loop. The goal is a yad that allocates nothing after initialization; this measures how
 // far it is from that, and (with call sites on) where the allocations come from.
 
