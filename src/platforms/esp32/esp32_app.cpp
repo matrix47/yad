@@ -1,6 +1,7 @@
 #include "esp32_app.hpp"
 
 #ifdef ESP_PLATFORM
+#include "esp32_alloc_watch.hpp"
 #include "esp32_platform.hpp"
 
 #include "esp_heap_caps.h"
@@ -137,11 +138,11 @@ public:
         }
         // Live link quality: if a stall coincides with rssi dropping (or ch/bssid changing),
         // it's the radio, not the code or the hosts.
-        wifi_ap_record_t apInfo = {};
-        const bool haveAp = (esp_wifi_sta_get_ap_info(&apInfo) == ESP_OK);
+        esp32wifi::Link link;
+        esp32wifi::link(link);
         ESP_LOGI(tag_, "[wifi] ssid=%s rssi=%d ch=%d bssid=%02x:%02x:%02x:%02x:%02x:%02x",
-                 esp32wifi::currentSsid(), haveAp ? static_cast<int>(apInfo.rssi) : 0, haveAp ? apInfo.primary : 0,
-                 apInfo.bssid[0], apInfo.bssid[1], apInfo.bssid[2], apInfo.bssid[3], apInfo.bssid[4], apInfo.bssid[5]);
+                 esp32wifi::currentSsid(), link.rssi, link.channel, link.bssid[0], link.bssid[1], link.bssid[2],
+                 link.bssid[3], link.bssid[4], link.bssid[5]);
         // stack_free: lowest free main-task stack seen so far (bytes); deep scrape/inflate paths
         // run from engine.step(), also mid-frame, so keep an eye on it.
         // ha_msg: the largest Home Assistant message so far (its receive buffer holds one).
@@ -151,6 +152,7 @@ public:
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), summary.c_str());
+        esp32allocwatch::report(tag_);
         // Where the scrape time goes: conn (0 = keep-alive), ttfb = request->first byte,
         // srv = slowest collector on the host itself. ttfb >> srv => network/ESP, not the host.
         for (size_t i = 0; i < count; ++i) {
@@ -286,6 +288,34 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
     int touchErrStreak = 0;
     int lastPage = engine.currentPage();
 
+    // A tap on the screen (true when the screen should be drawn again).
+    const auto tap = [&](int x, int y) {
+        if (app) {
+            if (app->onTap(x, y)) leaveApp();
+            return true;
+        }
+        if (engine.handleTap(x, y)) {
+            if (const TextBuf<32> req = engine.takeAppRequest(); !req.empty()) enterApp(req.view());
+            return true;
+        }
+        if (!engine.hasPageSwitcher() && engine.pageCount() > 1) {
+            if (x < b.renderW / 2) engine.prevPage();
+            else engine.nextPage();
+            return true;
+        }
+        return false;
+    };
+#ifdef CONFIG_YAD_AUTO_TAP
+    // Test: taps a grid over the screen, a point at a time, each sweep shifted a little, and
+    // between those the top and bottom edges.
+    constexpr int kTapCols = 8, kTapRows = 6;
+    int autoTaps = 0;
+    uint64_t nextAutoTapMs = platform.nowMs() + 20000;  // after the first scrapes
+#endif
+
+    // From here on this task should allocate nothing (connecting aside): count what it does.
+    platform.prepareLoopTask();
+    esp32allocwatch::start();
     while (true) {
         const uint64_t nowMs = platform.nowMs();
         if (esp32wifi::hasIp()) {
@@ -294,6 +324,29 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
         }
 
         bool forceRender = false;
+
+#ifdef CONFIG_YAD_AUTO_TAP
+        if (esp32wifi::hasIp() && nowMs >= nextAutoTapMs) {
+            // Every other tap runs along the top and bottom edges, where page switchers sit.
+            const int cellW = b.renderW / kTapCols, cellH = b.renderH / kTapRows;
+            int x = 0, y = 0;
+            if (autoTaps % 2 == 1) {
+                const int edge = (autoTaps / 2) % (2 * kTapCols);
+                x = (edge % kTapCols) * cellW + cellW / 2;
+                y = (edge < kTapCols) ? b.renderH - 12 : 12;
+            } else {
+                const int cell = (autoTaps / 2) % (kTapCols * kTapRows);
+                const int sweep = (autoTaps / 2) / (kTapCols * kTapRows);
+                x = (cell % kTapCols) * cellW + (cellW / 2 + sweep * 7) % cellW;
+                y = (cell / kTapCols) * cellH + (cellH / 2 + sweep * 5) % cellH;
+            }
+            ++autoTaps;
+            ESP_LOGI(TAG, "[autotap] #%d at (%d, %d)%s%s", autoTaps, x, y, app ? " in app " : "", app ? appName : "");
+            if (tap(x, y)) forceRender = true;
+            // Stay in an app long enough for it to load and show something.
+            nextAutoTapMs = nowMs + (app ? CONFIG_YAD_AUTO_TAP_APP_MS : CONFIG_YAD_AUTO_TAP_MS);
+        }
+#endif
 
         if (hasInput && b.readTouch && nowMs >= nextTouchPollMs) {
             bool pressed = false;
@@ -304,17 +357,7 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
                 if (pressed && (nowMs - lastTouchMs) >= 260) {
                     lastTouchMs = nowMs;
                     ESP_LOGI(TAG, "Touch tap at (%d, %d)", x, y);
-                    if (app) {
-                        if (app->onTap(x, y)) leaveApp();
-                        forceRender = true;
-                    } else if (engine.handleTap(x, y)) {
-                        forceRender = true;
-                        if (const std::string req = engine.takeAppRequest(); !req.empty()) enterApp(req);
-                    } else if (!engine.hasPageSwitcher() && engine.pageCount() > 1) {
-                        if (x < b.renderW / 2) engine.prevPage();
-                        else engine.nextPage();
-                        forceRender = true;
-                    }
+                    if (tap(x, y)) forceRender = true;
                 }
             } else {
                 ++touchErrStreak;
@@ -369,6 +412,7 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
                              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
                              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
                              appDiag.c_str());
+                    esp32allocwatch::report(TAG);
                 }
             }
         }

@@ -1014,7 +1014,7 @@ int DashboardView::hitTestPageSwitcher(int x, int y) const {
     return -1;
 }
 
-std::string DashboardView::hitTestPageSwitcherLink(int x, int y) const {
+std::string_view DashboardView::hitTestPageSwitcherLink(int x, int y) const {
     const size_t n = config().pages.size();
     for (const CardState *st : cards()) {
         if (st->kind != Kind::PageSwitcher || !st->col) continue;
@@ -1023,30 +1023,30 @@ std::string DashboardView::hitTestPageSwitcherLink(int x, int y) const {
         const auto &c = static_cast<const PageSwitcherCard &>(*st);
         for (size_t i = 0; i < c.linkCount && n + i < c.tabCount; ++i) {
             const Rect &tr = c.tabs[n + i];
-            if (x >= tr.x && x <= tr.right()) return std::string(c.links[i].action);
+            if (x >= tr.x && x <= tr.right()) return c.links[i].action;
         }
     }
     return {};
 }
 
-std::string DashboardView::hitTestTapAction(int x, int y) const {
+std::string_view DashboardView::hitTestTapAction(int x, int y) const {
     for (const CardState *st : cards()) {
         if (!st->col) continue;
         const Rect &r = st->frameRect;
         if (x < r.x || x > r.right() || y < r.y || y > r.bottom()) continue;
-        return st->col->cardParams.getString("tap_action");
+        return st->col->cardParams.getText("tap_action");
     }
     return {};
 }
 
-bool DashboardView::hitTestPipeWireErrors(int x, int y, std::string &outMatch, std::string &inMatch) const {
+bool DashboardView::hitTestPipeWireErrors(int x, int y, std::string_view &outMatch, std::string_view &inMatch) const {
     for (const CardState *st : cards()) {
         if (st->kind != Kind::PipeWireErrors || !st->col) continue;
         const Rect &r = st->frameRect;
         if (x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()) {
             const auto &c = static_cast<const PipeWireCard &>(*st);
-            outMatch = std::string(c.outMatch);
-            inMatch = std::string(c.inMatch);
+            outMatch = c.outMatch;
+            inMatch = c.inMatch;
             return true;
         }
     }

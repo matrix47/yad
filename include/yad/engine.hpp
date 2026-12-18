@@ -41,10 +41,10 @@ public:
     bool hasPageSwitcher() const;
     bool handleTap(int x, int y);
     // "home", "next", "prev", "page:<name|index>" or "app:<name>"; false when it does nothing.
-    bool runTapAction(const std::string &action);
+    bool runTapAction(std::string_view action);
     // The app an "app:<name>" tap action asked for ("" = none), and clears the request. The device
     // decides what that app is (see IScreenApp); yad itself only passes the name on.
-    std::string takeAppRequest();
+    TextBuf<32> takeAppRequest();
     // While suspended (another app is on screen) the engine keeps its data, its page state and the
     // Home Assistant link, and polls no node_exporter.
     void setSuspended(bool suspended);
@@ -243,7 +243,7 @@ private:
     uint32_t haReconnectDelayMs_ = 2000;
 
     bool suspended_ = false;
-    std::string appRequest_;
+    TextBuf<32> appRequest_;
 
     uint64_t localSeq_ = 0;
     uint64_t pageFrameSeq_ = 0;

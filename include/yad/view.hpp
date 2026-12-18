@@ -49,10 +49,10 @@ public:
     void setPipeWireProvider(IPipeWireProvider *pw) { pipeWire_ = pw; }
     int hitTestPageSwitcher(int x, int y) const;
     // The tap action of a page switcher "links" tab under (x, y), or "".
-    std::string hitTestPageSwitcherLink(int x, int y) const;
+    std::string_view hitTestPageSwitcherLink(int x, int y) const;
     // The "tap_action" of the card under (x, y), or "" when it has none.
-    std::string hitTestTapAction(int x, int y) const;
-    bool hitTestPipeWireErrors(int x, int y, std::string &outMatch, std::string &inMatch) const;
+    std::string_view hitTestTapAction(int x, int y) const;
+    bool hitTestPipeWireErrors(int x, int y, std::string_view &outMatch, std::string_view &inMatch) const;
 
     // Full-frame render (requires stripHeight == 0 or >= height).
     void render(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec = 0);

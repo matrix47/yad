@@ -13,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <numeric>
 
@@ -98,7 +99,7 @@ bool YadEngine::handleTap(int x, int y) {
         return true;
     }
     if (runTapAction(view_.hitTestPageSwitcherLink(x, y))) return true;
-    std::string pwOutMatch, pwInMatch;
+    std::string_view pwOutMatch, pwInMatch;
     if (view_.hitTestPipeWireErrors(x, y, pwOutMatch, pwInMatch)) {
         if (pipeWire_) pipeWire_->resetErrors(pwOutMatch, pwInMatch);
         return true;
@@ -106,36 +107,42 @@ bool YadEngine::handleTap(int x, int y) {
     if (runTapAction(view_.hitTestTapAction(x, y))) return true;
     if (config_.pages.empty()) return false;
     const int idx = std::clamp(view_.currentPage(), 0, static_cast<int>(config_.pages.size()) - 1);
-    return runTapAction(std::string(config_.pages[idx].tapAction));
+    return runTapAction(config_.pages[idx].tapAction);
 }
 
-bool YadEngine::runTapAction(const std::string &action) {
+bool YadEngine::runTapAction(std::string_view action) {
     if (action.empty()) return false;
     if (action == "home") setPage(0);
     else if (action == "next") nextPage();
     else if (action == "prev") prevPage();
-    else if (action.rfind("page:", 0) == 0) {
+    else if (action.substr(0, 5) == "page:") {
         // "page:<name>" (case-insensitive) or "page:<index>"
-        const std::string target = trimLower(action.substr(5));
+        const std::string_view target = trimView(action.substr(5));
+        size_t index = config_.pages.size();
+        const auto [end, err] = std::from_chars(target.data(), target.data() + target.size(), index);
+        if (err != std::errc() || end != target.data() + target.size()) index = config_.pages.size();
         for (size_t i = 0; i < config_.pages.size(); ++i) {
-            if (trimLower(config_.pages[i].name) == target || std::to_string(i) == target) {
+            if (i == index || equalsNoCase(trimView(config_.pages[i].name), target)) {
                 setPage(static_cast<int>(i));
                 return true;
             }
         }
         return false;
-    } else if (action.rfind("app:", 0) == 0) {
-        appRequest_ = trimLower(action.substr(4));
-        return !appRequest_.empty();
+    } else if (action.substr(0, 4) == "app:") {
+        // App names are lower case; a longer name than any app's matches none.
+        const std::string_view name = trimView(action.substr(4));
+        if (name.empty() || !appRequest_.trySet(name)) return false;
+        for (size_t i = 0; appRequest_.s[i] != '\0'; ++i) appRequest_.s[i] = lowerAscii(appRequest_.s[i]);
+        return true;
     } else {
         return false;
     }
     return true;
 }
 
-std::string YadEngine::takeAppRequest() {
-    std::string out;
-    out.swap(appRequest_);
+TextBuf<32> YadEngine::takeAppRequest() {
+    TextBuf<32> out = appRequest_;
+    appRequest_.clear();
     return out;
 }
 
@@ -223,33 +230,32 @@ static std::string trimLower(std::string_view sv) {
     return s;
 }
 
-// The host a card reads from ("node_exporter", else "source_host"), trimmed and lowercased; "" or
-// "local" for this machine.
-static std::string columnHost(const ColumnConfig &col) {
+// The host a card reads from ("node_exporter", else "source_host"), trimmed, as written (compare it
+// with equalsNoCase); "" or "local" for this machine.
+static std::string_view columnHost(const ColumnConfig &col) {
     const ParamMap &p = col.cardParams;
-    return trimLower(p.contains("node_exporter") ? p.getText("node_exporter") : p.getText("source_host"));
+    return trimView(p.contains("node_exporter") ? p.getText("node_exporter") : p.getText("source_host"));
 }
 
+// Runs for every card on a page switch: compares in place.
 static bool columnTargetsExporter(const ColumnConfig &col,
-                                  const std::string &exporterName,
+                                  std::string_view exporterName,
                                   bool isDefaultFallback,
                                   bool hasLocalSys) {
-    const std::string ct = trimLower(col.cardType);
-    if (ct != "btop_bar" && ct != "net_activity" && ct != "disk_activity" && ct != "ha_binary" &&
-        ct != "sensor_dot") {
+    const std::string_view ct = trimView(col.cardType);
+    const bool haCard = equalsNoCase(ct, "ha_binary") || equalsNoCase(ct, "sensor_dot");
+    if (!haCard && !equalsNoCase(ct, "btop_bar") && !equalsNoCase(ct, "net_activity") &&
+        !equalsNoCase(ct, "disk_activity")) {
         return false;
     }
     const ParamMap &p = col.cardParams;
-    if ((ct == "ha_binary" || ct == "sensor_dot") &&
-        !p.contains("node_exporter") && !p.contains("source_host") && p.getString("source").empty()) {
+    if (haCard && !p.contains("node_exporter") && !p.contains("source_host") && p.getText("source").empty()) {
         return false;
     }
-    const std::string host = columnHost(col);
-    const std::string nameLower = trimLower(exporterName);
-    if (!host.empty() && host != "local") {
-        return host == nameLower;
-    }
-    return isDefaultFallback || (!hasLocalSys && nameLower == "default");
+    const std::string_view host = columnHost(col);
+    const std::string_view name = trimView(exporterName);
+    if (!host.empty() && !equalsNoCase(host, "local")) return equalsNoCase(host, name);
+    return isDefaultFallback || (!hasLocalSys && equalsNoCase(name, "default"));
 }
 
 static std::string buildCollectSuffix(const DashboardConfig &cfg,
@@ -413,8 +419,8 @@ void YadEngine::setupExporters() {
 
     if (localSys_) {
         localSys_->setDiskSums(collectDiskSums(config_, std::string(), [](const ColumnConfig &col) {
-            const std::string host = columnHost(col);
-            return host.empty() || host == "local";
+            const std::string_view host = columnHost(col);
+            return host.empty() || equalsNoCase(host, "local");
         }));
     }
 

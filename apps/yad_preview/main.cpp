@@ -1,5 +1,6 @@
 #include "alloc_stats.hpp"
 #include "yad/engine.hpp"
+#include "yad/function_ref.hpp"
 #include "yad/posix_platform.hpp"
 
 #include <SDL3/SDL.h>
@@ -111,22 +112,49 @@ static void printUsage(const char *argv0) {
                  argv0);
 }
 
+// Taps a grid over the screen, drawing a frame after each tap that did something, and goes back to
+// the page it started on. Returns the taps made.
+static int tapSweep(yad::YadEngine &engine, yad::FunctionRef<void()> drawStrips) {
+    constexpr int kCols = 8, kRows = 6;
+    const int page = engine.currentPage();
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            const int x = (2 * c + 1) * engine.width() / (2 * kCols);
+            const int y = (2 * r + 1) * engine.height() / (2 * kRows);
+            if (engine.handleTap(x, y)) {
+                (void)engine.takeAppRequest();  // the preview runs no apps
+                engine.beginFrame(false);
+                drawStrips();
+            }
+        }
+    }
+    engine.setPage(page);
+    return kCols * kRows;
+}
+
 // The device loop (a frame every refresh interval, drawn strip by strip; engine steps in between),
-// switching to the next page every switchMs, for durationMs. Counts frames and page switches.
+// switching to the next page every switchMs, for durationMs, and tapping all over the screen halfway
+// between switches. Counts frames, page switches and taps.
 static void runDeviceLoop(yad::YadEngine &engine, yad::IPlatform &platform, uint64_t durationMs,
-                          uint64_t switchMs, int &frames, int &switches) {
+                          uint64_t switchMs, int &frames, int &switches, int &taps) {
     using allocstats::Phase;
     using allocstats::Scope;
     const int stepH = std::max(1, engine.stripHeight());
     auto drawStrips = [&]() {
         for (int y0 = 0; y0 < engine.height(); y0 += stepH) engine.renderStrip(y0, stepH);
     };
-    frames = switches = 0;
+    frames = switches = taps = 0;
     const uint64_t t0 = platform.nowMs();
-    uint64_t nextFrame = t0, nextSwitch = t0 + switchMs;
+    uint64_t nextFrame = t0, nextSwitch = t0 + switchMs, nextTaps = t0 + switchMs / 2;
     while (platform.nowMs() - t0 < durationMs) {
         const uint64_t now = platform.nowMs();
-        if (now >= nextSwitch) {
+        if (now >= nextTaps) {
+            {
+                Scope s(Phase::Tap);
+                taps += tapSweep(engine, drawStrips);
+            }
+            nextTaps += switchMs;
+        } else if (now >= nextSwitch) {
             {
                 Scope s(Phase::PageSwitch);
                 engine.nextPage();
@@ -161,26 +189,26 @@ static int runAllocStats(yad::YadEngine &engine, yad::IPlatform &platform, int s
     using allocstats::Phase;
     allocstats::start(sites > 0);
     const int pages = std::max(1, engine.pageCount());
-    int frames = 0, switches = 0;
+    int frames = 0, switches = 0, taps = 0;
     std::printf("warm-up: %d page(s), %d ms each...\n", pages, switchMs);
     std::fflush(stdout);
-    runDeviceLoop(engine, platform, static_cast<uint64_t>(pages) * switchMs, switchMs, frames, switches);
+    runDeviceLoop(engine, platform, static_cast<uint64_t>(pages) * switchMs, switchMs, frames, switches, taps);
 
     allocstats::resetWindow();
-    runDeviceLoop(engine, platform, static_cast<uint64_t>(seconds) * 1000, switchMs, frames, switches);
+    runDeviceLoop(engine, platform, static_cast<uint64_t>(seconds) * 1000, switchMs, frames, switches, taps);
     allocstats::stop();
 
-    std::printf("\n%d s: %d frames, %d page switches, Home Assistant %s\n\n", seconds, frames, switches,
+    std::printf("\n%d s: %d frames, %d page switches, %d taps, Home Assistant %s\n\n", seconds, frames, switches, taps,
                 engine.haConnected() ? "connected" : (engine.haError()[0] == '\0' ? "not connected" : engine.haError()));
     std::printf("  %-26s %9s %11s %12s %10s\n", "phase", "allocs", "bytes", "allocs/each", "bytes/each");
     uint64_t total = 0, totalBytes = 0;
-    for (Phase p : {Phase::Step, Phase::Frame, Phase::Render, Phase::PageSwitch, Phase::LocalSensors,
+    for (Phase p : {Phase::Step, Phase::Frame, Phase::Render, Phase::PageSwitch, Phase::Tap, Phase::LocalSensors,
                     Phase::PipeWire, Phase::Idle}) {
         const auto t = allocstats::totals(p);
         total += t.allocs;
         totalBytes += t.bytes;
-        const int each = (p == Phase::PageSwitch) ? switches : frames;
-        const char *unit = (p == Phase::PageSwitch) ? "switch" : "frame";
+        const int each = (p == Phase::PageSwitch) ? switches : (p == Phase::Tap) ? taps : frames;
+        const char *unit = (p == Phase::PageSwitch) ? "switch" : (p == Phase::Tap) ? "tap" : "frame";
         std::printf("  %-26s %9llu %11llu %8llu/%-6s %7llu\n", allocstats::phaseName(p),
                     static_cast<unsigned long long>(t.allocs), static_cast<unsigned long long>(t.bytes),
                     static_cast<unsigned long long>(each ? t.allocs / each : 0), unit,

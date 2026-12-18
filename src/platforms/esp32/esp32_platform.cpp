@@ -7,6 +7,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <sys/time.h>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <esp_timer.h>
@@ -453,6 +456,38 @@ std::string Esp32Platform::readFileText(const std::string &path) const {
     std::ostringstream ss;
     ss << ifs.rdbuf();
     return ss.str();
+}
+
+void Esp32Platform::prepareLoopTask() {
+    ensureDnsResolver();
+
+    // newlib: the locks behind gettimeofday()/time() and the TZ rules, made on first use.
+    struct timeval tv {};
+    gettimeofday(&tv, nullptr);
+    const std::time_t t = std::time(nullptr);
+    std::tm tm {};
+    localtime_r(&t, &tm);
+    // newlib's strtod and printf("%f") work in big numbers it keeps per task, by size, once
+    // made: make them now for the sizes a dashboard's numbers need, exporter values from 1e-9 (ns
+    // timings) to 2^64 (counters) and a margin. (Extreme doubles would pin buckets never used.)
+    static const char *const kNumbers[] = {"0.1", "3.3e-5", "1e-9", "0.000123456789012345", "123456789.123456789",
+                                           "9007199254740993", "1.8446744073709551615e19", "6.02214076e23",
+                                           "9.87654321098765432e29", "1.2345678901234567e-05",
+                                           "9.8765432109876543e+15"};
+    char buf[64];  // room for "%.6f" of the largest of them
+    for (const char *n : kNumbers) {
+        const double v = std::strtod(n, nullptr);
+        std::snprintf(buf, sizeof(buf), "%.17g", v);
+        std::snprintf(buf, sizeof(buf), "%.6f", v);
+        std::snprintf(buf, sizeof(buf), "%.1f", v);
+        std::snprintf(buf, sizeof(buf), "%.0f", v);
+        std::snprintf(buf, sizeof(buf), "%e", v);
+        asm volatile("" : : "r"(buf) : "memory");  // the formatting is the point: keep it
+    }
+
+    // lwIP: the per-thread semaphore its socket calls use, made on this task's first one.
+    const int sock = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock >= 0) lwip_close(sock);
 }
 
 size_t Esp32Platform::largestFreeBlock() const {

@@ -1,0 +1,33 @@
+menu "yad"
+
+    config YAD_ALLOC_WATCH
+        bool "Count the allocations the dashboard task makes"
+        default y if SPIRAM
+        select HEAP_USE_HOOKS
+        help
+            Counts every heap allocation the dashboard task makes once its loop runs (the
+            dashboard, exporters, Home Assistant and full-screen apps all run there), by call
+            site, in a fixed table. The diagnostics log shows the totals every 10 s and each call
+            site whose count changed, as return addresses for addr2line. Other tasks (Wi-Fi,
+            lwIP, the DNS worker) are not counted. Costs a check on every allocation and a 4 KB
+            table, in PSRAM where there is some: on by default only on boards with PSRAM.
+
+    config YAD_AUTO_TAP
+        bool "Tap the screen automatically (test)"
+        default n
+        help
+            For testing: taps the screen as a finger would (page switcher, tap actions,
+            full-screen apps), one point at a time: a grid over the screen, each sweep shifted a
+            little, and between its points the top and bottom edges, where switchers sit.
+
+    config YAD_AUTO_TAP_MS
+        int "Time between automatic taps (ms)"
+        depends on YAD_AUTO_TAP
+        default 2000
+
+    config YAD_AUTO_TAP_APP_MS
+        int "Time in a full-screen app before the next automatic tap (ms)"
+        depends on YAD_AUTO_TAP
+        default 15000
+
+endmenu

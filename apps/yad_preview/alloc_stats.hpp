@@ -20,6 +20,7 @@ enum class Phase : uint8_t {
     Frame,         // YadEngine::beginFrame: snapshot commits, card values (prepareFrame)
     Render,        // YadEngine::renderStrip for every strip of a frame
     PageSwitch,    // nextPage() and the frame drawn right after it
+    Tap,           // taps on a grid over the screen (page switcher, tap actions, app requests)
     LocalSensors,  // the desktop-only local provider (inside Frame; counted apart)
     PipeWire,      // the desktop-only PipeWire provider (inside Frame or Render)
     Count

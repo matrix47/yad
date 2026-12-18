@@ -23,6 +23,12 @@ int s_net = 0;
 int s_fails = 0;
 bool s_sntpStarted = false;
 std::atomic<bool> s_hasIp{false};
+// The access point of the current connection, from its connect and channel-change events (asking
+// the driver for the AP record allocates). Written by the event task, read by link(): under
+// s_linkLock.
+portMUX_TYPE s_linkLock = portMUX_INITIALIZER_UNLOCKED;
+uint8_t s_bssid[6] = {};
+uint8_t s_channel = 0;
 
 const char *tag() { return s_opts.logTag.c_str(); }
 
@@ -42,6 +48,22 @@ void applyNetwork(int idx) {
 void onEvent(void * /*arg*/, esp_event_base_t base, int32_t id, void *data) {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        const auto *ev = static_cast<const wifi_event_sta_connected_t *>(data);
+        if (ev) {
+            portENTER_CRITICAL(&s_linkLock);
+            std::memcpy(s_bssid, ev->bssid, sizeof(s_bssid));
+            s_channel = ev->channel;
+            portEXIT_CRITICAL(&s_linkLock);
+        }
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_HOME_CHANNEL_CHANGE) {
+        // The AP moved and the driver followed it (channel switch announcement): still connected.
+        const auto *ev = static_cast<const wifi_event_home_channel_change_t *>(data);
+        if (ev) {
+            portENTER_CRITICAL(&s_linkLock);
+            s_channel = ev->new_chan;
+            portEXIT_CRITICAL(&s_linkLock);
+        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         s_hasIp = false;
         const auto *dc = static_cast<const wifi_event_sta_disconnected_t *>(data);
@@ -121,6 +143,18 @@ void start(const Options &opts) {
 bool hasIp() { return s_hasIp; }
 
 const char *currentSsid() { return s_nets.empty() ? "" : s_nets[s_net].ssid.c_str(); }
+
+bool link(Link &out) {
+    out = Link{};
+    if (!s_hasIp) return false;
+    int rssi = 0;
+    if (esp_wifi_sta_get_rssi(&rssi) == ESP_OK) out.rssi = rssi;
+    portENTER_CRITICAL(&s_linkLock);
+    out.channel = s_channel;
+    std::memcpy(out.bssid, s_bssid, sizeof(out.bssid));
+    portEXIT_CRITICAL(&s_linkLock);
+    return true;
+}
 
 }  // namespace esp32wifi
 }  // namespace yad

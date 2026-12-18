@@ -4,6 +4,7 @@
 // all-channel scan, power save off, automatic reconnect, and failover between up to two networks
 // (after `failsBeforeSwitch` failed attempts on one network, switch to the other and alternate).
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,14 @@ void start(const Options &opts);
 bool hasIp();
 // SSID currently being used / tried ("" before start()).
 const char *currentSsid();
+
+// The connection's signal and access point, for diagnostics; false while not connected.
+struct Link {
+    int rssi = 0;
+    uint8_t channel = 0;
+    uint8_t bssid[6] = {};
+};
+bool link(Link &out);
 
 }  // namespace esp32wifi
 }  // namespace yad

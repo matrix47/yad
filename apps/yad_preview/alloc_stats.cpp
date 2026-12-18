@@ -128,6 +128,7 @@ const char *phaseName(Phase p) {
         case Phase::Frame: return "frame (snapshot, cards)";
         case Phase::Render: return "render (strips)";
         case Phase::PageSwitch: return "page switch";
+        case Phase::Tap: return "tap";
         case Phase::LocalSensors: return "local sensors (desktop)";
         case Phase::PipeWire: return "PipeWire (desktop)";
         case Phase::Count: break;

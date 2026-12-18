@@ -10,6 +10,11 @@ public:
     Esp32Platform() = default;
     ~Esp32Platform() override = default;
 
+    // Makes, in the calling task, what would otherwise be made on first use in it: the DNS
+    // resolver, newlib's time locks and big-number cache (strtod, printf("%f")), lwIP's
+    // per-thread semaphore. Called before the loop that should allocate nothing.
+    void prepareLoopTask();
+
     // What resolveEnv() returns for `name` (there is no process environment on the device).
     void setEnv(const std::string &name, const std::string &value) { env_[name] = value; }
     void setToken(const std::string &token) { setEnv("HA_TOKEN", token); }
