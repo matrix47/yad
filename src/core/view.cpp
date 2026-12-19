@@ -35,6 +35,18 @@ std::string_view resolveMetricKey(const ParamMap &p, std::string_view rawKey, Ke
     return out.view();
 }
 
+// rawKey without the card's exporter prefix, if it was written with one ("tank.cpu.detail").
+std::string_view stripExporterPrefix(const ParamMap &p, std::string_view rawKey) {
+    rawKey = trimView(rawKey);
+    const std::string_view host =
+        trimView(p.contains("node_exporter") ? p.getText("node_exporter") : p.getText("source_host"));
+    if (!host.empty() && rawKey.size() > host.size() && rawKey.compare(0, host.size(), host) == 0 &&
+        rawKey[host.size()] == '.') {
+        rawKey.remove_prefix(host.size() + 1);
+    }
+    return rawKey;
+}
+
 // A disk spec with two or more items ("/+/mnt/data", "sda, sdb"): its name, the items joined by
 // '+', appended to out (as parseDiskSum names it). False for one item.
 bool appendDiskSumName(std::string_view spec, KeyName &out) {
@@ -738,9 +750,17 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             // A detail line ("cpu.detail") is no key of its own: only its inputs are.
             if (DetailLine line; prepareDetail(detailKey.view(), line)) {
                 c.detailKind = line.kind;
+                // "temp_exporter": the temperature from another exporter (a slower one, when reading
+                // the sensors is what makes a scrape slow); it may change out of step with the rest.
+                const std::string_view tempExporter = trimView(p.getText("temp_exporter"));
+                DetailLine bare;  // the line without the card's exporter: "cpu." + "temp"
+                const bool tempElsewhere = !tempExporter.empty() &&
+                                           prepareDetail(stripExporterPrefix(p, p.getText("detail_source")), bare) &&
+                                           bare.count == line.count;
                 for (int i = 0; i < line.count; ++i) {
-                    KeyName in(line.head[i]);
-                    in << line.tail[i];
+                    KeyName in;
+                    if (tempElsewhere && line.tail[i] == "temp") in << tempExporter << "." << bare.head[i] << bare.tail[i];
+                    else in << line.head[i] << line.tail[i];
                     c.detailInputs[i] = keys(in.view());
                 }
             } else {

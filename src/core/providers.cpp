@@ -642,10 +642,10 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
     using S = NodeExporterScratch;
     KeyBuf k(pfx);
     out.set(k("_seq"), static_cast<double>(pollSeq_));
-    if (sawCpu_) {
-        out.set(k("cpu.total"), cpuPct);
-        if (cpuTempC_ >= 0.0) out.set(k("cpu.temp"), cpuTempC_);
-    }
+    if (sawCpu_) out.set(k("cpu.total"), cpuPct);
+    // From the sensors (hwmon, thermal_zone), so also from a scrape without the cpu collector: an
+    // exporter that only reads sensors for another one's cpu card ("temp_exporter").
+    if (cpuTempC_ >= 0.0) out.set(k("cpu.temp"), cpuTempC_);
 
     if (sawLoad_) {
         const int nCpu = std::max(1, cpuIdleCount_);

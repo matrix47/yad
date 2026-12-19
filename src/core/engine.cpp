@@ -39,9 +39,16 @@ static constexpr uint64_t kHaPongTimeoutMs = 10000;
 // After this long disconnected, entity states are dropped so cards show "unknown" instead of
 // stale values. Long enough that a quick reconnect doesn't flicker.
 static constexpr uint64_t kHaStaleAfterMs = 30000;
-// node_exporter: with no successful poll for this long, the exporter's values are removed so its
-// cards show "--" instead of frozen numbers. Failed polls retry after 0.5 s, doubling up to 30 s.
+// node_exporter: with no successful poll for this long, and two failed polls in a row, the
+// exporter's values are removed so its cards show "--" instead of frozen numbers. A slow exporter's
+// last success is always this old when a poll fails, so one late scrape alone isn't an outage.
+// Failed polls retry after 0.5 s, doubling up to 30 s.
 static constexpr uint64_t kExporterStaleAfterMs = 15000;
+// A scrape's deadline: half its poll interval, within these. A slow exporter (health collectors
+// every 30 s) gets time to answer on a busy host; one in flight per exporter, so it never piles up.
+static constexpr uint64_t kExporterTimeoutMs = 4500;
+static constexpr uint64_t kExporterFirstOrTlsTimeoutMs = 5500;  // first poll (connect, warm-up) and TLS
+static constexpr uint64_t kExporterTimeoutMaxMs = 15000;
 static constexpr uint64_t kExporterRetryMinMs = 500;
 static constexpr uint64_t kExporterRetryMaxMs = 30000;
 
@@ -258,6 +265,22 @@ static bool columnTargetsExporter(const ColumnConfig &col,
     return isDefaultFallback || (!hasLocalSys && equalsNoCase(name, "default"));
 }
 
+// The exporter a cpu card reads its temperature from ("temp_exporter"), trimmed; "" for its own.
+static std::string_view columnTempExporter(const ColumnConfig &col) {
+    if (!equalsNoCase(trimView(col.cardType), "btop_bar")) return {};
+    return trimView(col.cardParams.getText("temp_exporter"));
+}
+
+// A card polls this exporter: its own, or the one it takes its temperature from.
+static bool columnUsesExporter(const ColumnConfig &col,
+                               std::string_view exporterName,
+                               bool isDefaultFallback,
+                               bool hasLocalSys) {
+    const std::string_view tempEx = columnTempExporter(col);
+    if (!tempEx.empty() && equalsNoCase(tempEx, trimView(exporterName))) return true;
+    return columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys);
+}
+
 static std::string buildCollectSuffix(const DashboardConfig &cfg,
                                       const std::string &exporterName,
                                       bool isDefaultFallback,
@@ -280,7 +303,13 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
     for (const auto &page : cfg.pages) {
         for (const auto &row : page.rows) {
             for (const auto &col : row.columns) {
-                if (!columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys)) continue;
+                const std::string_view tempEx = columnTempExporter(col);
+                const bool tempHere = !tempEx.empty() && equalsNoCase(tempEx, trimView(exporterName));
+                if (!columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys)) {
+                    // Only its temperature comes from here: the sensors, nothing else.
+                    if (tempHere) needHwmon = true;
+                    continue;
+                }
                 const std::string ct = trimLower(col.cardType);
                 if (ct == "net_activity") {
                     needNet = true;
@@ -295,7 +324,7 @@ static std::string buildCollectSuffix(const DashboardConfig &cfg,
                     const std::string d = trimLower(col.cardParams.getString("detail_source"));
                     if (s.rfind("cpu.", 0) == 0 || d.rfind("cpu.", 0) == 0) {
                         needCpu = true;
-                        needHwmon = true;
+                        if (tempEx.empty() || tempHere) needHwmon = true;  // the temperature
                     }
                     if (s.rfind("load.", 0) == 0 || d.rfind("load.", 0) == 0) {
                         needLoad = true;
@@ -512,7 +541,7 @@ void YadEngine::updateExporterUsageForCurrentPage(uint64_t nowMs) {
         // Suspended: no page is on screen, so no exporter is in use.
         for (const auto &row : suspended_ ? Span<RowConfig>() : page.rows) {
             for (const auto &col : row.columns) {
-                if (columnTargetsExporter(col, ex.target.name, isDefaultFallback, localSys_ != nullptr)) {
+                if (columnUsesExporter(col, ex.target.name, isDefaultFallback, localSys_ != nullptr)) {
                     used = true;
                     break;
                 }
@@ -786,7 +815,8 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             ++ex.failStreak;
             // Stale values: drop everything this exporter published (the last poll's staged keys,
             // which include unprefixed fallback copies, plus its prefix) so cards show "--".
-            if (!ex.staleCleared && ex.lastSuccessMs != 0 && doneMs - ex.lastSuccessMs >= kExporterStaleAfterMs) {
+            if (!ex.staleCleared && ex.lastSuccessMs != 0 && ex.failStreak >= 2 &&
+                doneMs - ex.lastSuccessMs >= kExporterStaleAfterMs) {
                 snapshot_.eraseKeysOf(ex.staged);
                 if (!ex.parser.prefix().empty()) snapshot_.erasePrefix(ex.parser.prefix());
                 ex.staged.clear();
@@ -883,7 +913,10 @@ void YadEngine::stepExporters(uint64_t nowMs) {
             appendHttpRequest(ex.slot->txPending, "GET", *ex.currentUrl, kScrapeGzip, true);
             ex.reqSentMs = 0;
             ex.firstByteMs = 0;
-            const uint64_t timeoutMs = !ex.hasWarmedDelta ? 5500ULL : (ex.currentUrl->isTls ? 5500ULL : 4500ULL);
+            const uint64_t pollMs = static_cast<uint64_t>(std::max(getIntervalMs(), ex.target.pollMs));
+            const uint64_t timeoutMs =
+                std::max((!ex.hasWarmedDelta || ex.currentUrl->isTls) ? kExporterFirstOrTlsTimeoutMs : kExporterTimeoutMs,
+                         std::min(pollMs / 2, kExporterTimeoutMaxMs));
             if (ex.keepAliveStream && ex.keepAliveUrl == ex.currentUrl) {
                 ex.stream = std::move(ex.keepAliveStream);
                 ex.reusedKeepAlive = true;
