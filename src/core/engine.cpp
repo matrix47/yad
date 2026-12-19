@@ -1189,6 +1189,11 @@ void YadEngine::beginFrame(uint64_t nowMs, std::time_t nowWallSec, bool sampleSe
                 ex.hasPendingResult = false;
                 ++ex.pollCount;
             }
+            // Every step frame, result or not: graphs move on at the poll rate and hold their last
+            // column while a scrape is late ("_seq" moves only with a result).
+            ++ex.stepTicks;
+            snapshot_.set(KeyBuf(ex.parser.prefix(), "_tick").view(), static_cast<double>(ex.stepTicks));
+            if (!localSys_ && i == 0) snapshot_.set("_tick", static_cast<double>(ex.stepTicks));
             if (!ex.active && !ex.scheduled) {
                 // Safety net: (re)start the fetch pipeline if it went idle (e.g. after a page switch).
                 ex.scheduled = true;

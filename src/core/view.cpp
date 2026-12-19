@@ -112,6 +112,10 @@ public:
         if (size_ < cap_) ++size_;
         else head_ = (head_ + 1) % cap_;
     }
+    // Overwrites the newest n samples (fewer if it holds fewer).
+    void setLast(size_t n, T v) {
+        for (size_t i = size_ - std::min(n, size_); i < size_; ++i) buf_[(head_ + i) % cap_] = v;
+    }
     const T &operator[](size_t i) const { return buf_[(head_ + i) % cap_]; }
     const T &back() const { return (*this)[size_ - 1]; }
 
@@ -337,6 +341,50 @@ bool consumeMetricSample(const KeyReader &rd, KeyId seqKey, KeyId presenceKey, b
     return presenceKey < 0 || rd.has(presenceKey);
 }
 
+// A graph's columns, one per step of its source: a step with no result yet (a late scrape) holds
+// the last value in a pending column, and the result that comes later fills the steps it missed.
+// Its rates and percentages are averages over the whole time since the previous result, so they
+// are right for those columns too.
+struct GraphSteps {
+    KeyId tickKey = -1;  // the exporter's "_tick": moves on every step frame; none for local sources
+    double lastTick = -1.0;
+    bool hasTick = false;
+    uint32_t pending = 0;  // held columns the next result overwrites
+
+    enum class Step { None, Result, Hold };
+
+    void reset() {
+        hasTick = false;
+        pending = 0;
+    }
+    // What this frame adds: a column for a new result (`fresh`), a held one when the source stepped
+    // without one. Call it every frame, so it sees each step.
+    Step next(const KeyReader &rd, bool fresh, bool hasColumns) {
+        bool stepped = false;
+        if (tickKey >= 0 && rd.has(tickKey)) {
+            const double t = rd.num(tickKey, -1.0);
+            stepped = hasTick && t != lastTick;
+            lastTick = t;
+            hasTick = true;
+        }
+        if (fresh) return Step::Result;
+        return (stepped && hasColumns) ? Step::Hold : Step::None;
+    }
+    template <typename R, typename T>
+    void apply(R &ring, Step s, T value) const {
+        if (s == Step::Result) {
+            ring.setLast(pending, value);
+            ring.push(value);
+        } else if (s == Step::Hold && !ring.empty()) {
+            ring.push(ring.back());
+        }
+    }
+    void finish(Step s) {
+        if (s == Step::Result) pending = 0;
+        else if (s == Step::Hold) ++pending;
+    }
+};
+
 // count tab rects across r into out (none when r is empty); returns how many.
 int computePageTabRects(const Rect &r, int count, int gap, Rect *out) {
     if (count <= 0 || r.empty()) return 0;
@@ -454,6 +502,7 @@ struct BtopBarCard : CardState {
     BarStyle barStyle = BarStyle::Segments;
 
     Ring<uint16_t> history;  // permille [0..1000]
+    GraphSteps steps;
     double lastSeq = -1.0;
     bool hasSeq = false;
     int pct10 = 0;
@@ -485,7 +534,8 @@ struct ActivityCard : CardState {
     Scale scale = Scale::Log;
     double logMinBps = 1000.0;
 
-    Ring<float> rxHist, txHist;  // raw bytes/s per poll
+    Ring<float> rxHist, txHist;  // raw bytes/s per poll step
+    GraphSteps steps;
     double autoPeakBps = 128.0 * 1024.0;
     double scaleMaxBps = 125e6;               // top of the linear/log graph scale
     double barsScaleMaxBps = 128.0 * 1024.0;  // "bars" style: fixed max or decaying auto peak
@@ -682,6 +732,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
                 c.valueKey = keys(resolveMetricKey(p, rawSource, k));
             }
             c.seqKey = keys(resolveMetricKey(p, "_seq", k));
+            c.steps.tickKey = keys(resolveMetricKey(p, "_tick", k));
             KeyName detailKey;
             resolveMetricKey(p, p.getText("detail_source"), detailKey);
             // A detail line ("cpu.detail") is no key of its own: only its inputs are.
@@ -764,6 +815,7 @@ void setupCard(CardState &st, const DashboardConfig &cfg, const Framebuffer &fb,
             }
             KeyName seq;
             c.seqKey = keys(resolveMetricKey(p, "_seq", seq));
+            c.steps.tickKey = keys(resolveMetricKey(p, "_tick", seq));
             // Scale top: net "max_mbps" is Mbit/s; disk "max_mbs" is MB/s, else the provider's
             // per-device hint (HDD / SATA SSD / NVMe), else 1 Gbit/s.
             if (c.diskMode) {
@@ -1228,6 +1280,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     c.text.set("--");
                     c.history.clear();
                     c.hasSeq = false;
+                    c.steps.reset();
                     break;
                 }
 
@@ -1250,9 +1303,10 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 } else {
                     formatFixed(c.text, raw, 1, c.unit);
                 }
-                if (consumeMetricSample(rd, c.seqKey, c.valueKey, c.hasSeq, c.lastSeq)) {
-                    c.history.push(static_cast<uint16_t>(pct10));
-                }
+                const bool fresh = consumeMetricSample(rd, c.seqKey, c.valueKey, c.hasSeq, c.lastSeq);
+                const GraphSteps::Step step = c.steps.next(rd, fresh, !c.history.empty());
+                c.steps.apply(c.history, step, static_cast<uint16_t>(pct10));
+                c.steps.finish(step);
                 break;
             }
 
@@ -1292,6 +1346,7 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                     c.rxHist.clear();
                     c.txHist.clear();
                     c.hasSeq = false;
+                    c.steps.reset();
                     break;
                 }
                 formatRate(c.rxRate, rxBps);
@@ -1305,12 +1360,15 @@ void DashboardView::prepareFrame(const Snapshot &snapshot, uint64_t nowMs, std::
                 } else {
                     c.extraText.clear();
                 }
-                if (consumeMetricSample(rd, c.seqKey, firstRxKey, c.hasSeq, c.lastSeq)) {
+                const bool fresh = consumeMetricSample(rd, c.seqKey, firstRxKey, c.hasSeq, c.lastSeq);
+                if (fresh) {
                     const double curMax = std::max(rxBps, txBps);
                     c.autoPeakBps = std::max(128.0 * 1024.0, std::max(curMax, c.autoPeakBps * 0.92));
-                    c.rxHist.push(static_cast<float>(std::max(0.0, rxBps)));
-                    c.txHist.push(static_cast<float>(std::max(0.0, txBps)));
                 }
+                const GraphSteps::Step step = c.steps.next(rd, fresh, !c.rxHist.empty());
+                c.steps.apply(c.rxHist, step, static_cast<float>(std::max(0.0, rxBps)));
+                c.steps.apply(c.txHist, step, static_cast<float>(std::max(0.0, txBps)));
+                c.steps.finish(step);
                 const double scaleMax = (maxBps > 0.0) ? maxBps : c.autoPeakBps;
                 c.barsScaleMaxBps = scaleMax;
                 c.rxPermille = std::clamp(static_cast<int>((rxBps / scaleMax) * 1000.0 + 0.5), 0, 1000);

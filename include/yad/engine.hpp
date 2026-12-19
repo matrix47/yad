@@ -169,6 +169,7 @@ private:
         TextBuf<160> lastSlowPoll;
         bool lastReused = false;
         uint64_t pollCount = 0;
+        uint32_t stepTicks = 0;        // its step frames on this page, published as "_tick"
         uint64_t failCount = 0;
         uint32_t failStreak = 0;       // failed polls in a row; drives the retry backoff
         uint64_t lastSuccessMs = 0;    // 0 = no successful poll yet
