@@ -12,15 +12,14 @@
 
 namespace yad {
 
-void writeDiskUsage(Snapshot &out, std::string_view pfx, double usedBytes, double totalBytes) {
-    if (totalBytes <= 0.0 || pfx.empty()) return;  // empty: a name too long for a key
+void writeDiskUsage(Snapshot &out, KeyBuf<> &pfx, double usedBytes, double totalBytes) {
+    if (totalBytes <= 0.0) return;
     constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     const double usedGb = std::max(0.0, usedBytes) / kGiB;
     const double totalGb = totalBytes / kGiB;
-    KeyBuf key(pfx);
-    out.set(key("used_pct"), std::clamp((100.0 * usedBytes) / totalBytes, 0.0, 100.0));
-    out.set(key("used_gb"), usedGb);
-    out.set(key("total_gb"), totalGb);
+    out.set(pfx("used_pct"), std::clamp((100.0 * usedBytes) / totalBytes, 0.0, 100.0));
+    out.set(pfx("used_gb"), usedGb);
+    out.set(pfx("total_gb"), totalGb);
 }
 
 bool parseDiskSum(std::string_view spec, DiskSum &out) {
@@ -37,8 +36,8 @@ bool DiskSumTotals::Names::add(std::string_view s) {
     for (int i = 0; i < n; ++i) {
         if (name[i] == s) return false;
     }
-    if (n == kMax || !name[n].trySet(s)) return false;
-    ++n;
+    if (n == kMax) return false;
+    name[n++] = s;
     return true;
 }
 
@@ -55,13 +54,12 @@ void DiskSumTotals::addDisk(std::string_view disk, double rdBps, double wrBps, d
     max_ = std::max(max_, maxBps);
 }
 
-void DiskSumTotals::write(Snapshot &out, std::string_view pfx) const {
+void DiskSumTotals::write(Snapshot &out, KeyBuf<> &pfx) const {
     if (fs_.n > 0) writeDiskUsage(out, pfx, used_, total_);
-    if (disks_.n > 0 && !pfx.empty()) {
-        KeyBuf key(pfx);
-        out.set(key("rd_bps"), rd_);
-        out.set(key("wr_bps"), wr_);
-        out.set(key("max_bps"), max_);
+    if (disks_.n > 0) {
+        out.set(pfx("rd_bps"), rd_);
+        out.set(pfx("wr_bps"), wr_);
+        out.set(pfx("max_bps"), max_);
     }
 }
 
@@ -640,7 +638,9 @@ void NodeExporterParser::computeRates(double dtSec) {
 void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snapshot &out) const {
     const NodeExporterScratch &t = tables();
     using S = NodeExporterScratch;
-    KeyBuf k(pfx);
+    // Two buffers for every key: this runs deep in the stack, under the scrape's read buffer.
+    KeyBuf k(pfx);  // <pfx>...
+    KeyBuf sub;     // <pfx>disk.<name>. and the like, set anew for each
     out.set(k("_seq"), static_cast<double>(pollSeq_));
     if (sawCpu_) out.set(k("cpu.total"), cpuPct);
     // From the sensors (hwmon, thermal_zone), so also from a scrape without the cpu collector: an
@@ -682,7 +682,7 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
     }
 
     if (sawFsRootSize_ && sawFsRootAvail_ && fsRootSizeBytes_ > 0.0) {
-        writeDiskUsage(out, KeyBuf(pfx, "disk.").view(), fsRootSizeBytes_ - fsRootAvailBytes_, fsRootSizeBytes_);
+        writeDiskUsage(out, sub.set(pfx, "disk."), fsRootSizeBytes_ - fsRootAvailBytes_, fsRootSizeBytes_);
     }
 
     // Per whole disk, all mounted partitions summed: disk.<kernel name>.* and, when the
@@ -701,14 +701,14 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 total += t.fs[j].sizeBytes;
             }
         }
-        writeDiskUsage(out, KeyBuf(pfx, "disk.", disk, ".").view(), used, total);
+        writeDiskUsage(out, sub.set(pfx, "disk.", disk, "."), used, total);
         const S::Disk *d = findEntry(t.disks, &S::Disk::dev, disk);
-        if (d && !d->serial.empty()) writeDiskUsage(out, KeyBuf(pfx, "disk.", d->serial.view(), ".").view(), used, total);
+        if (d && !d->serial.empty()) writeDiskUsage(out, sub.set(pfx, "disk.", d->serial.view(), "."), used, total);
     }
 
     for (const auto &m : t.mounts) {
         if (m.sizeBytes > 0.0 && m.availBytes >= 0.0) {
-            writeDiskUsage(out, KeyBuf(pfx, "disk.", m.path.view(), ".").view(), m.sizeBytes - m.availBytes, m.sizeBytes);
+            writeDiskUsage(out, sub.set(pfx, "disk.", m.path.view(), "."), m.sizeBytes - m.availBytes, m.sizeBytes);
         }
     }
 
@@ -717,12 +717,12 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
     for (const auto &d : t.disks) {
         for (std::string_view name : {d.dev.view(), d.serial.view()}) {
             if (name.empty()) continue;
-            KeyBuf dk(pfx, "disk.", name, ".");
-            if (d.hasSpunDown) out.set(dk("spinning"), !d.spunDown);
+            sub.set(pfx, "disk.", name, ".");
+            if (d.hasSpunDown) out.set(sub("spinning"), !d.spunDown);
             if (d.hasIo) {
-                out.set(dk("rd_bps"), d.rdBps);
-                out.set(dk("wr_bps"), d.wrBps);
-                out.set(dk("max_bps"), d.maxBps);
+                out.set(sub("rd_bps"), d.rdBps);
+                out.set(sub("wr_bps"), d.wrBps);
+                out.set(sub("max_bps"), d.maxBps);
             }
         }
     }
@@ -756,7 +756,7 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 addDiskIo(disk);
             }
         }
-        tot.write(out, KeyBuf(pfx, "disk.", sum.name, ".").view());
+        tot.write(out, sub.set(pfx, "disk.", sum.name, "."));
     }
 
     if (sawVoltAlarm_) {
@@ -783,11 +783,11 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
     double allNetRxBps = 0.0, allNetTxBps = 0.0;
     bool allNetUp = false, sawPhysNet = false;
     for (const auto &n : t.nets) {
-        KeyBuf np(pfx, "net.", n.dev.view(), ".");
+        sub.set(pfx, "net.", n.dev.view(), ".");
         const bool isUp = n.hasUp ? n.up : true;
-        out.set(np("up"), isUp);
-        out.set(np("rx_bps"), n.rxBps);
-        out.set(np("tx_bps"), n.txBps);
+        out.set(sub("up"), isUp);
+        out.set(sub("rx_bps"), n.rxBps);
+        out.set(sub("tx_bps"), n.txBps);
         if (!isVirtualNetDevice(n.dev.view())) {
             sawPhysNet = true;
             allNetUp = allNetUp || isUp;
@@ -796,48 +796,48 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
         }
         if (n.dev == autoNetDev_.view()) {
             // "auto" alias: the host's main physical interface, for cards that don't know its name.
-            KeyBuf ap(pfx, "net.auto.");
-            out.set(ap("up"), isUp);
-            out.set(ap("rx_bps"), n.rxBps);
-            out.set(ap("tx_bps"), n.txBps);
+            sub.set(pfx, "net.auto.");
+            out.set(sub("up"), isUp);
+            out.set(sub("rx_bps"), n.rxBps);
+            out.set(sub("tx_bps"), n.txBps);
         }
     }
     if (sawPhysNet) {
-        KeyBuf ap(pfx, "net.all.");
-        out.set(ap("up"), allNetUp);
-        out.set(ap("rx_bps"), allNetRxBps);
-        out.set(ap("tx_bps"), allNetTxBps);
+        sub.set(pfx, "net.all.");
+        out.set(sub("up"), allNetUp);
+        out.set(sub("rx_bps"), allNetRxBps);
+        out.set(sub("tx_bps"), allNetTxBps);
     }
 
     if (!t.gpus.empty()) {
         for (const auto &g : t.gpus) {
-            KeyBuf gp(pfx, "gpu.", g.idx.view(), ".");
+            sub.set(pfx, "gpu.", g.idx.view(), ".");
             double memPct = -1.0;
-            out.set(gp("suspended"), g.suspended != 0);
+            out.set(sub("suspended"), g.suspended != 0);
             if (g.utilPct >= 0.0) {
-                out.set(gp("util"), g.utilPct);
-                if (g.tempC >= 0.0) out.set(gp("temp"), g.tempC);
+                out.set(sub("util"), g.utilPct);
+                if (g.tempC >= 0.0) out.set(sub("temp"), g.tempC);
             }
             if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {
                 const double pct = (100.0 * g.memUsedBytes) / g.memTotalBytes;
                 const double usedGb = g.memUsedBytes / (1024.0 * 1024.0 * 1024.0);
                 const double totalGb = g.memTotalBytes / (1024.0 * 1024.0 * 1024.0);
                 memPct = pct;
-                out.set(gp("mem_pct"), pct);
-                out.set(gp("mem_used_gb"), usedGb);
-                out.set(gp("mem_total_gb"), totalGb);
+                out.set(sub("mem_pct"), pct);
+                out.set(sub("mem_used_gb"), usedGb);
+                out.set(sub("mem_total_gb"), totalGb);
             }
             if (g.powerW >= 0.0) {
-                out.set(gp("power_w"), g.powerW);
+                out.set(sub("power_w"), g.powerW);
                 if (g.powerLimitW > 0.0) {
-                    out.set(gp("power_limit_w"), g.powerLimitW);
-                    out.set(gp("power_pct"), (100.0 * g.powerW) / g.powerLimitW);
+                    out.set(sub("power_limit_w"), g.powerLimitW);
+                    out.set(sub("power_pct"), (100.0 * g.powerW) / g.powerLimitW);
                 }
             }
-            if (g.memUtilPct >= 0.0) out.set(gp("mem_util"), g.memUtilPct);
-            if (g.encPct >= 0.0) out.set(gp("enc_pct"), g.encPct);
-            if (g.decPct >= 0.0) out.set(gp("dec_pct"), g.decPct);
-            if (g.fanPct >= 0.0) out.set(gp("fan_pct"), g.fanPct);
+            if (g.memUtilPct >= 0.0) out.set(sub("mem_util"), g.memUtilPct);
+            if (g.encPct >= 0.0) out.set(sub("enc_pct"), g.encPct);
+            if (g.decPct >= 0.0) out.set(sub("dec_pct"), g.decPct);
+            if (g.fanPct >= 0.0) out.set(sub("fan_pct"), g.fanPct);
 
             if (g.idx == "0") {
                 if (g.utilPct >= 0.0) out.set(k("gpu.util"), g.utilPct);

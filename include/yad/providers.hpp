@@ -15,25 +15,27 @@ namespace yad {
 
 // Disk usage keys shared by the local and node_exporter providers:
 // <pfx>used_pct, used_gb and total_gb (the "<pfx>detail" line shows them: "152/447G", "1.6/14.5T").
-void writeDiskUsage(Snapshot &out, std::string_view pfx, double usedBytes, double totalBytes);
+// pfx is the caller's buffer, so the keys need no other one; it is left as it was.
+void writeDiskUsage(Snapshot &out, KeyBuf<> &pfx, double usedBytes, double totalBytes);
 
 // A disk spec with two or more items ("/+/mnt/data", "sda, sdb") as a DiskSum; false for one item.
 bool parseDiskSum(std::string_view spec, DiskSum &out);
 
-// Adds up one DiskSum: a filesystem or disk already added is skipped.
+// Adds up one DiskSum: a filesystem or disk already added is skipped. Keeps views of the names it
+// is given, which must outlive it.
 class DiskSumTotals {
 public:
     void addFs(std::string_view fsId, double usedBytes, double totalBytes);
     void addDisk(std::string_view disk, double rdBps, double wrBps, double maxBps);
     // <pfx>{used_pct,used_gb,total_gb} once a filesystem was added, <pfx>{rd_bps,wr_bps,max_bps}
     // once a disk was; max_bps is the largest of the disks' hints.
-    void write(Snapshot &out, std::string_view pfx) const;
+    void write(Snapshot &out, KeyBuf<> &pfx) const;
 
 private:
-    // The names counted so far, in fixed slots (a sum names a handful of items).
+    // The names counted so far (a sum names a handful of items).
     static constexpr int kMax = 16;
     struct Names {
-        TextBuf<64> name[kMax];
+        std::string_view name[kMax];
         int n = 0;
         bool add(std::string_view s);  // false when it is already there (or no slot is left)
     };

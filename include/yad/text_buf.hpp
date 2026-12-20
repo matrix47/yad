@@ -116,9 +116,9 @@ public:
         return *this;
     }
     // The parts alone, after clearing.
-    KeyBuf &set(std::string_view a, std::string_view b = {}, std::string_view c = {}) {
+    KeyBuf &set(std::string_view a, std::string_view b = {}, std::string_view c = {}, std::string_view d = {}) {
         n_ = 0;
-        return *this << a << b << c;
+        return *this << a << b << c << d;
     }
     std::string_view view() const { return n_ <= N ? std::string_view(buf_, n_) : std::string_view(); }
     size_t size() const { return n_; }

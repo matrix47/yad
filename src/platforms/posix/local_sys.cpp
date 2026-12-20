@@ -680,15 +680,15 @@ private:
 
     void writeDiskUsageKeys(Snapshot &out) const {
         KeyBuf<> key;
-        if (hasRoot_) writeDiskUsage(out, "disk.", rootUsed_, rootTotal_);
+        if (hasRoot_) writeDiskUsage(out, key.set("disk."), rootUsed_, rootTotal_);
         for (int i = 0; i < mountCount_; ++i) {
-            writeDiskUsage(out, key.set("disk.", mounts_[i].mp, ".").view(), mounts_[i].used, mounts_[i].total);
+            writeDiskUsage(out, key.set("disk.", mounts_[i].mp, "."), mounts_[i].used, mounts_[i].total);
         }
         // A disk's sum under its kernel name and its serial (two disks with one serial: summed).
         for (int i = 0; i < diskCount_; ++i) {
             const Disk &d = disks_[i];
             if (!d.hasUsage) continue;
-            writeDiskUsage(out, key.set("disk.", d.name, ".").view(), d.used, d.total);
+            writeDiskUsage(out, key.set("disk.", d.name, "."), d.used, d.total);
             if (d.serial[0] == '\0') continue;
             bool first = true;
             double used = 0.0, total = 0.0;
@@ -698,7 +698,7 @@ private:
                 used += disks_[j].used;
                 total += disks_[j].total;
             }
-            if (first) writeDiskUsage(out, key.set("disk.", d.serial, ".").view(), used, total);
+            if (first) writeDiskUsage(out, key.set("disk.", d.serial, "."), used, total);
         }
     }
 
@@ -733,7 +733,7 @@ private:
                     addDisk(di);
                 }
             }
-            t.write(out, key.set("disk.", sum.name, ".").view());
+            t.write(out, key.set("disk.", sum.name, "."));
         }
     }
 
