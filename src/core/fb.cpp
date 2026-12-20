@@ -3,40 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#ifdef ESP_PLATFORM
-#include <esp_heap_caps.h>
-#endif
 
 namespace yad {
-
-namespace {
-
-static void *allocPixelBuf(size_t bytes) {
-    if (bytes == 0) return nullptr;
-#ifdef ESP_PLATFORM
-    // Keep scanline/strip buffers (<= 24 KB) in fast 1-cycle internal SRAM regardless of
-    // CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL, while large full-frame buffers use PSRAM.
-    if (bytes <= 24576u) {
-        if (void *p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) {
-            return p;
-        }
-    }
-    return heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
-#else
-    return std::malloc(bytes);
-#endif
-}
-
-static void freePixelBuf(void *p) {
-    if (!p) return;
-#ifdef ESP_PLATFORM
-    heap_caps_free(p);
-#else
-    std::free(p);
-#endif
-}
-
-}  // namespace
 
 static inline uint16_t pack565(uint8_t r, uint8_t g, uint8_t b) {
     return static_cast<uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -122,8 +90,19 @@ static const FontGlyph *findGlyph(const BitmapFont &font, uint32_t cp) {
     return font.glyphCount > 0 ? &font.glyphs[0] : nullptr;
 }
 
-Framebuffer::Framebuffer(int width, int height, PixelFormat format, int stripHeight)
-    : configuredStripH_(std::max(0, stripHeight)), format_(format) {
+void *Framebuffer::allocPixels(size_t bytes) const {
+    if (bytes == 0) return nullptr;
+    return alloc_.alloc ? alloc_.alloc(bytes) : std::malloc(bytes);
+}
+
+void Framebuffer::freePixels(void *p) const {
+    if (!p) return;
+    if (alloc_.free) alloc_.free(p);
+    else std::free(p);
+}
+
+Framebuffer::Framebuffer(int width, int height, PixelFormat format, int stripHeight, PixelAllocator alloc)
+    : alloc_(alloc), configuredStripH_(std::max(0, stripHeight)), format_(format) {
     resize(width, height, configuredStripH_);
 }
 
@@ -132,7 +111,8 @@ Framebuffer::~Framebuffer() {
 }
 
 Framebuffer::Framebuffer(Framebuffer &&other) noexcept
-    : width_(other.width_),
+    : alloc_(other.alloc_),
+      width_(other.width_),
       height_(other.height_),
       configuredStripH_(other.configuredStripH_),
       bufHeight_(other.bufHeight_),
@@ -153,6 +133,7 @@ Framebuffer::Framebuffer(Framebuffer &&other) noexcept
 Framebuffer &Framebuffer::operator=(Framebuffer &&other) noexcept {
     if (this != &other) {
         freeBuffers();
+        alloc_ = other.alloc_;
         width_ = other.width_;
         height_ = other.height_;
         configuredStripH_ = other.configuredStripH_;
@@ -174,8 +155,8 @@ Framebuffer &Framebuffer::operator=(Framebuffer &&other) noexcept {
 }
 
 void Framebuffer::freeBuffers() {
-    freePixelBuf(pixels565_);
-    freePixelBuf(pixels32_);
+    freePixels(pixels565_);
+    freePixels(pixels32_);
     pixels565_ = nullptr;
     pixels32_ = nullptr;
     cap565_ = 0;
@@ -211,22 +192,22 @@ void Framebuffer::resize(int width, int height, int stripHeight) {
     stripH_ = bufHeight_;
     const size_t count = static_cast<size_t>(width_) * static_cast<size_t>(bufHeight_);
     if (format_ == PixelFormat::RGB32) {
-        freePixelBuf(pixels565_);
+        freePixels(pixels565_);
         pixels565_ = nullptr;
         cap565_ = 0;
         if (count > cap32_ || cap32_ > count * 2) {
-            freePixelBuf(pixels32_);
-            pixels32_ = static_cast<uint32_t *>(allocPixelBuf(count * sizeof(uint32_t)));
+            freePixels(pixels32_);
+            pixels32_ = static_cast<uint32_t *>(allocPixels(count * sizeof(uint32_t)));
             cap32_ = pixels32_ ? count : 0;
         }
         if (pixels32_) std::fill_n(pixels32_, count, 0xFF000000u);
     } else {
-        freePixelBuf(pixels32_);
+        freePixels(pixels32_);
         pixels32_ = nullptr;
         cap32_ = 0;
         if (count > cap565_ || cap565_ > count * 2) {
-            freePixelBuf(pixels565_);
-            pixels565_ = static_cast<uint16_t *>(allocPixelBuf(count * sizeof(uint16_t)));
+            freePixels(pixels565_);
+            pixels565_ = static_cast<uint16_t *>(allocPixels(count * sizeof(uint16_t)));
             cap565_ = pixels565_ ? count : 0;
         }
         if (pixels565_) std::fill_n(pixels565_, count, uint16_t{0});

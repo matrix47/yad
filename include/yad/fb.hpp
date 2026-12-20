@@ -22,7 +22,8 @@ public:
     Framebuffer(int width = 320,
                 int height = 240,
                 PixelFormat format = PixelFormat::RGB32,
-                int stripHeight = 0);
+                int stripHeight = 0,
+                PixelAllocator alloc = {});
     ~Framebuffer();
     Framebuffer(const Framebuffer &) = delete;
     Framebuffer &operator=(const Framebuffer &) = delete;
@@ -81,7 +82,11 @@ public:
 
 private:
     void blendUnchecked(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+    void *allocPixels(size_t bytes) const;
+    void freePixels(void *p) const;
     void freeBuffers();
+
+    PixelAllocator alloc_;
 
     int width_ = 0;
     int height_ = 0;

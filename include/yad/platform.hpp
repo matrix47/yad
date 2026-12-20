@@ -71,6 +71,11 @@ public:
     virtual void fillRandom(uint8_t *buf, size_t len) = 0;
     virtual std::string resolveEnv(const std::string &name) const = 0;
     virtual std::string readFileText(const std::string &path) const = 0;
+
+    // Platform memory/network policies (defaults suit desktop/hosted targets).
+    virtual PixelAllocator pixelAllocator() const { return {}; }
+    virtual bool preferScrapeGzip() const { return true; }
+    virtual size_t gzipBufferReserve() const { return 20480u; }
 };
 
 }  // namespace yad

@@ -11,6 +11,12 @@
 
 namespace yad {
 
+// Optional allocator hooks for Framebuffer pixel storage (defaults to std::malloc / std::free).
+struct PixelAllocator {
+    void *(*alloc)(size_t) = nullptr;
+    void (*free)(void *) = nullptr;
+};
+
 struct Color {
     uint8_t r = 0;
     uint8_t g = 0;

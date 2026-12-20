@@ -29,6 +29,10 @@ public:
     std::string resolveEnv(const std::string &name) const override;
     std::string readFileText(const std::string &path) const override;
 
+    PixelAllocator pixelAllocator() const override;
+    bool preferScrapeGzip() const override;
+    size_t gzipBufferReserve() const override;
+
 private:
     std::unordered_map<std::string, std::string> env_;
     std::unordered_map<std::string, std::string> files_;

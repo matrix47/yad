@@ -457,6 +457,46 @@ std::string Esp32Platform::readFileText(const std::string &path) const {
     return ss.str();
 }
 
+static void *espAllocPixelBuf(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    // Keep scanline/strip buffers (<= 24 KB) in fast 1-cycle internal SRAM regardless of
+    // CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL, while large full-frame buffers use PSRAM.
+    if (bytes <= 24576u) {
+        if (void *p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)) {
+            return p;
+        }
+    }
+    return heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+}
+
+static void espFreePixelBuf(void *p) {
+    if (p) heap_caps_free(p);
+}
+
+PixelAllocator Esp32Platform::pixelAllocator() const {
+    return {espAllocPixelBuf, espFreePixelBuf};
+}
+
+bool Esp32Platform::preferScrapeGzip() const {
+    // gzip shrinks ~50-60 KB Prometheus scrapes to ~7 KB, but the ESP inflater buffers each
+    // compressed body and keeps a 32 KB window + 9 KB of tables. Without PSRAM (plain ESP32) that
+    // SRAM is worth more than the bandwidth: plain-text bodies stream through the parser unbuffered.
+#ifdef CONFIG_SPIRAM
+    return true;
+#else
+    return false;
+#endif
+}
+
+size_t Esp32Platform::gzipBufferReserve() const {
+#ifdef CONFIG_SPIRAM
+    // Reserve >16 KB so ESP32-S3 allocates gzRawBuf_ in PSRAM rather than internal SRAM.
+    return 20480u;
+#else
+    return 0u;
+#endif
+}
+
 void Esp32Platform::prepareLoopTask() {
     ensureDnsResolver();
 
