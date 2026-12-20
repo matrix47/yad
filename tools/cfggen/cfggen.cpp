@@ -9,12 +9,7 @@
 // at boot by DashboardConfig::loadGenerated.
 
 #include "yad/config.hpp"
-
-#if __has_include(<cjson/cJSON.h>)
-#include <cjson/cJSON.h>
-#else
-#include <cJSON.h>
-#endif
+#include "yad/json_view.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -178,6 +173,32 @@ std::string emit(const DashboardConfig &cfg, const std::string &settingsJson, co
     return o.str();
 }
 
+void appendCompact(std::string &out, const json::Value &v) {
+    if (v.isObject()) {
+        out += '{';
+        bool first = true;
+        v.forEachMember([&](const json::Value &k, const json::Value &val) {
+            if (!first) out += ',';
+            first = false;
+            out.append(k.raw());
+            out += ':';
+            appendCompact(out, val);
+        });
+        out += '}';
+    } else if (v.isArray()) {
+        out += '[';
+        bool first = true;
+        v.forEachItem([&](const json::Value &it) {
+            if (!first) out += ',';
+            first = false;
+            appendCompact(out, it);
+        });
+        out += ']';
+    } else {
+        out.append(v.raw());
+    }
+}
+
 bool readFile(const std::string &path, std::string &out) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
@@ -212,14 +233,18 @@ int main(int argc, char **argv) {
     }
 
     // Everything but the page tree, re-serialized compactly for loadGenerated.
-    cJSON *root = cJSON_ParseWithLength(json.data(), json.size());
-    // Delete every copy: a duplicated key would otherwise be parsed (and dropped) at boot.
-    while (cJSON_GetObjectItemCaseSensitive(root, "pages")) cJSON_DeleteItemFromObjectCaseSensitive(root, "pages");
-    while (cJSON_GetObjectItemCaseSensitive(root, "rows")) cJSON_DeleteItemFromObjectCaseSensitive(root, "rows");
-    char *settings = cJSON_PrintUnformatted(root);
-    const std::string settingsJson = settings ? settings : "{}";
-    cJSON_free(settings);
-    cJSON_Delete(root);
+    const json::Value root = json::parse(json);
+    std::string settingsJson = "{";
+    bool first = true;
+    root.forEachMember([&](const json::Value &k, const json::Value &v) {
+        if (k.equals("pages") || k.equals("rows")) return;
+        if (!first) settingsJson += ',';
+        first = false;
+        settingsJson.append(k.raw());
+        settingsJson += ':';
+        appendCompact(settingsJson, v);
+    });
+    settingsJson += '}';
 
     const size_t slash = inPath.find_last_of("/\\");
     const std::string base = slash == std::string::npos ? inPath : inPath.substr(slash + 1);

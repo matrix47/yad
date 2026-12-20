@@ -2,7 +2,7 @@
 // field by field. Built with one generated source: by the root CMakeLists.txt (one ctest per
 // committed config), or by hand:
 //   cfggen dashboard.json gen.cpp &&
-//     c++ -std=c++17 -Iinclude tests/cfggen_roundtrip.cpp gen.cpp src/core/config.cpp -lcjson
+//     c++ -std=c++17 -Iinclude tests/cfggen_roundtrip.cpp gen.cpp src/core/config.cpp src/core/json_view.cpp
 //   ./a.out dashboard.json
 
 #include "yad/config.hpp"

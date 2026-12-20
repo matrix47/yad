@@ -1,13 +1,9 @@
 #include "yad/config.hpp"
-
-#if __has_include(<cjson/cJSON.h>)
-#include <cjson/cJSON.h>
-#else
-#include <cJSON.h>
-#endif
+#include "yad/json_view.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <sstream>
@@ -52,10 +48,26 @@ SizeSpec parseSizeSpecString(const std::string &raw, const SizeSpec &fallback) {
     return fallback;
 }
 
-static SizeSpec parseSizeSpecJson(const cJSON *item, const SizeSpec &fallback) {
-    if (!item || cJSON_IsNull(item)) return fallback;
-    if (cJSON_IsNumber(item)) return (item->valuedouble > 0) ? SizeSpec{SizeSpec::Mode::FixedPx, item->valuedouble} : fallback;
-    if (cJSON_IsString(item) && item->valuestring) return parseSizeSpecString(item->valuestring, fallback);
+static std::string jsonUnescape(const json::Value &v) {
+    if (!v.isString()) return {};
+    const std::string_view raw = v.raw();
+    if (raw.size() < 2) return {};
+    const std::string_view inner = raw.substr(1, raw.size() - 2);
+    if (inner.find('\\') == std::string_view::npos) return std::string(inner);
+    // Unescaped UTF-8 is always <= raw.size() - 2 bytes, so raw.size() always fits + NUL.
+    std::string buf(raw.size(), '\0');
+    const std::string_view decoded = v.text(buf.data(), buf.size());
+    buf.resize(decoded.size());
+    return buf;
+}
+
+static SizeSpec parseSizeSpecJson(const json::Value &item, const SizeSpec &fallback) {
+    if (!item.valid() || item.type() == json::Type::Null) return fallback;
+    if (item.isNumber()) {
+        const double v = item.number();
+        return (v > 0) ? SizeSpec{SizeSpec::Mode::FixedPx, v} : fallback;
+    }
+    if (item.isString()) return parseSizeSpecString(jsonUnescape(item), fallback);
     return fallback;
 }
 
@@ -93,46 +105,49 @@ uint8_t parseAlignment(std::string_view text) {
     return align;
 }
 
-static Margins parseMarginsJson(const cJSON *val) {
-    if (!val) return {};
-    if (cJSON_IsNumber(val)) {
-        const int m = static_cast<int>(val->valuedouble);
+static Margins parseMarginsJson(const json::Value &val) {
+    if (!val.valid()) return {};
+    if (val.isNumber()) {
+        const int m = static_cast<int>(val.number());
         return {m, m, m, m};
     }
-    if (cJSON_IsArray(val)) {
-        const int n = cJSON_GetArraySize(val);
+    if (val.isArray()) {
+        double items[4] = {};
+        int n = 0;
+        val.forEachItem([&](const json::Value &it) {
+            if (n < 4) items[n] = it.number();
+            ++n;
+        });
         if (n == 4) {
             return {
-                static_cast<int>(cJSON_GetArrayItem(val, 3)->valuedouble),
-                static_cast<int>(cJSON_GetArrayItem(val, 0)->valuedouble),
-                static_cast<int>(cJSON_GetArrayItem(val, 1)->valuedouble),
-                static_cast<int>(cJSON_GetArrayItem(val, 2)->valuedouble)
+                static_cast<int>(items[3]),
+                static_cast<int>(items[0]),
+                static_cast<int>(items[1]),
+                static_cast<int>(items[2])
             };
         }
         if (n == 2) {
-            const int v = static_cast<int>(cJSON_GetArrayItem(val, 0)->valuedouble);
-            const int h = static_cast<int>(cJSON_GetArrayItem(val, 1)->valuedouble);
+            const int v = static_cast<int>(items[0]);
+            const int h = static_cast<int>(items[1]);
             return {h, v, h, v};
         }
     }
     return {};
 }
 
-static std::string jsonStr(const cJSON *obj, const char *key, const std::string &fallback = {}) {
-    const cJSON *v = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : nullptr;
-    return (v && cJSON_IsString(v) && v->valuestring) ? std::string(v->valuestring) : fallback;
+static std::string jsonStr(const json::Value &obj, std::string_view key, const std::string &fallback = {}) {
+    const json::Value v = obj.get(key);
+    return v.isString() ? jsonUnescape(v) : fallback;
 }
 
-static int jsonInt(const cJSON *obj, const char *key, int fallback = 0) {
-    const cJSON *v = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : nullptr;
-    return (v && cJSON_IsNumber(v)) ? static_cast<int>(v->valuedouble) : fallback;
+static int jsonInt(const json::Value &obj, std::string_view key, int fallback = 0) {
+    const json::Value v = obj.get(key);
+    return v.isNumber() ? static_cast<int>(v.number()) : fallback;
 }
 
-static bool jsonBool(const cJSON *obj, const char *key, bool fallback = false) {
-    const cJSON *v = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : nullptr;
-    if (!v) return fallback;
-    if (cJSON_IsBool(v)) return cJSON_IsTrue(v);
-    return fallback;
+static bool jsonBool(const json::Value &obj, std::string_view key, bool fallback = false) {
+    const json::Value v = obj.get(key);
+    return v.isBool() ? v.isTrue() : fallback;
 }
 
 namespace {
@@ -161,125 +176,127 @@ struct PageParser {
     ConfigStorage &store;
     std::unordered_set<std::string_view> stringIndex;
     // Identical card_params objects (same keys and values in the same order) share one array.
-    std::vector<std::pair<std::string, ParamMap>> paramCache;
+    std::vector<ParamMap> paramCache;
 
-    std::string_view str(const char *s) {
-        const std::string_view v(s ? s : "");
+    std::string_view str(std::string_view v) {
         if (auto it = stringIndex.find(v); it != stringIndex.end()) return *it;
         store.strings.emplace_back(v);
         const std::string_view stored(store.strings.back());
         stringIndex.insert(stored);
         return stored;
     }
+
+    std::string_view jsonString(const json::Value &v) {
+        const std::string_view raw = v.raw();
+        if (raw.size() < 2) return str({});
+        const std::string_view inner = raw.substr(1, raw.size() - 2);
+        if (inner.find('\\') == std::string_view::npos) return str(inner);
+        const std::string decoded = jsonUnescape(v);
+        return str(decoded);
+    }
 };
 
 }  // namespace
 
-static std::string_view jsonSv(PageParser &st, const cJSON *obj, const char *key, const char *fallback = "") {
-    const cJSON *v = obj ? cJSON_GetObjectItemCaseSensitive(obj, key) : nullptr;
-    return st.str((v && cJSON_IsString(v) && v->valuestring) ? v->valuestring : fallback);
+static std::string_view jsonSv(PageParser &st, const json::Value &obj, std::string_view key,
+                               std::string_view fallback = {}) {
+    const json::Value v = obj.get(key);
+    return v.isString() ? st.jsonString(v) : st.str(fallback);
 }
 
-static ParamMap parseParamMap(PageParser &st, const cJSON *obj) {
-    if (!obj || !cJSON_IsObject(obj)) return {};
+static bool sameParamEntries(const std::vector<ParamEntry> &a, Span<ParamEntry> b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].key != b[i].key) return false;
+        const ParamValue &va = a[i].value;
+        const ParamValue &vb = b[i].value;
+        if (va.type != vb.type || va.bVal != vb.bVal || va.dVal != vb.dVal || va.sVal != vb.sVal) return false;
+    }
+    return true;
+}
+
+static ParamMap internParams(PageParser &st, const json::Value &obj) {
+    if (!obj.isObject()) return {};
     std::vector<ParamEntry> entries;
-    for (const cJSON *child = obj->child; child != nullptr; child = child->next) {
-        if (!child->string) continue;
+    obj.forEachMember([&](const json::Value &k, const json::Value &child) {
         ParamValue pv;
-        if (cJSON_IsBool(child)) {
+        if (child.isBool()) {
             pv.type = ParamValue::Type::Bool;
-            pv.bVal = static_cast<bool>(cJSON_IsTrue(child));
+            pv.bVal = child.isTrue();
             pv.sVal = pv.bVal ? "true" : "false";
-        } else if (cJSON_IsNumber(child)) {
+        } else if (child.isNumber()) {
             pv.type = ParamValue::Type::Double;
-            pv.dVal = child->valuedouble;
-            pv.sVal = st.str(ParamValue::numberText(pv.dVal).c_str());
-        } else if (cJSON_IsString(child) && child->valuestring) {
+            pv.dVal = child.number();
+            pv.sVal = st.str(ParamValue::numberText(pv.dVal));
+        } else if (child.isString()) {
             pv.type = ParamValue::Type::String;
-            pv.sVal = st.str(child->valuestring);
+            pv.sVal = st.jsonString(child);
         }
-        const std::string_view key = st.str(child->string);
+        const std::string_view key = st.jsonString(k);
         // A repeated key keeps its first position and its last value, as JSON objects do.
         auto it = std::find_if(entries.begin(), entries.end(), [&](const ParamEntry &e) { return e.key == key; });
         if (it != entries.end()) it->value = pv;
         else entries.push_back({key, pv});
+    });
+    if (entries.empty()) return {};
+    for (const ParamMap &existing : st.paramCache) {
+        if (sameParamEntries(entries, existing.entries())) return existing;
     }
-    return ParamMap(ConfigStorage::keep(st.store.params, std::move(entries)));
-}
-
-static ParamMap internParams(PageParser &st, const cJSON *obj) {
-    std::string keyText;
-    if (obj) {
-        if (char *txt = cJSON_PrintUnformatted(obj)) {
-            keyText = txt;
-            cJSON_free(txt);
-        }
-    }
-    for (const auto &kv : st.paramCache) {
-        if (kv.first == keyText) return kv.second;
-    }
-    ParamMap pm = parseParamMap(st, obj);
-    st.paramCache.emplace_back(std::move(keyText), pm);
+    ParamMap pm(ConfigStorage::keep(st.store.params, std::move(entries)));
+    st.paramCache.push_back(pm);
     return pm;
 }
 
-static Span<RowConfig> parseRows(PageParser &st, const cJSON *rowsArr) {
+static Span<RowConfig> parseRows(PageParser &st, const json::Value &rowsArr) {
+    if (!rowsArr.isArray()) return {};
     std::vector<RowConfig> rows;
-    if (!rowsArr || !cJSON_IsArray(rowsArr)) return {};
-    const int rowCount = cJSON_GetArraySize(rowsArr);
-    rows.reserve(rowCount);
-    for (int i = 0; i < rowCount; ++i) {
-        const cJSON *ro = cJSON_GetArrayItem(rowsArr, i);
-        if (!cJSON_IsObject(ro)) continue;
+    rowsArr.forEachItem([&](const json::Value &ro) {
+        if (!ro.isObject()) return;
         RowConfig row;
-        row.height = parseSizeSpecJson(cJSON_GetObjectItemCaseSensitive(ro, "height"), {SizeSpec::Mode::Stretch, 1.0});
+        row.height = parseSizeSpecJson(ro.get("height"), {SizeSpec::Mode::Stretch, 1.0});
         row.gap = jsonInt(ro, "gap", 4);
 
-        const cJSON *colsArr = cJSON_GetObjectItemCaseSensitive(ro, "columns");
-        if (colsArr && cJSON_IsArray(colsArr)) {
-            const int colCount = cJSON_GetArraySize(colsArr);
+        const json::Value colsArr = ro.get("columns");
+        if (colsArr.isArray()) {
             std::vector<ColumnConfig> columns;
-            columns.reserve(colCount);
-            for (int j = 0; j < colCount; ++j) {
-                const cJSON *co = cJSON_GetArrayItem(colsArr, j);
-                if (!cJSON_IsObject(co)) continue;
+            colsArr.forEachItem([&](const json::Value &co) {
+                if (!co.isObject()) return;
                 ColumnConfig col;
-                col.width = parseSizeSpecJson(cJSON_GetObjectItemCaseSensitive(co, "width"), {SizeSpec::Mode::Stretch, 1.0});
-                col.cardWidth = parseSizeSpecJson(cJSON_GetObjectItemCaseSensitive(co, "card_width"), {SizeSpec::Mode::Stretch, 0.0});
-                col.cardHeight = parseSizeSpecJson(cJSON_GetObjectItemCaseSensitive(co, "card_height"), {SizeSpec::Mode::Stretch, 0.0});
-                const cJSON *al = cJSON_GetObjectItemCaseSensitive(co, "alignment");
-                if (al && cJSON_IsString(al) && al->valuestring) {
+                col.width = parseSizeSpecJson(co.get("width"), {SizeSpec::Mode::Stretch, 1.0});
+                col.cardWidth = parseSizeSpecJson(co.get("card_width"), {SizeSpec::Mode::Stretch, 0.0});
+                col.cardHeight = parseSizeSpecJson(co.get("card_height"), {SizeSpec::Mode::Stretch, 0.0});
+                const json::Value al = co.get("alignment");
+                if (al.isString()) {
                     col.hasAlignment = true;
-                    col.alignment = parseAlignment(al->valuestring);
+                    col.alignment = parseAlignment(jsonUnescape(al));
                 }
                 col.ninePatch = jsonSv(st, co, "ninepatch");
-                col.padding = parseMarginsJson(cJSON_GetObjectItemCaseSensitive(co, "padding"));
+                col.padding = parseMarginsJson(co.get("padding"));
                 const std::string bgHex = jsonStr(co, "background", "");
                 if (!bgHex.empty()) col.background = Color::fromHex(bgHex);
                 col.cardType = jsonSv(st, co, "card_type", "spacer");
-                col.cardParams = internParams(st, cJSON_GetObjectItemCaseSensitive(co, "card_params"));
+                col.cardParams = internParams(st, co.get("card_params"));
                 columns.push_back(col);
-            }
+            });
             row.columns = ConfigStorage::keep(st.store.columns, std::move(columns));
         }
         rows.push_back(row);
-    }
+    });
     return ConfigStorage::keep(st.store.rows, std::move(rows));
 }
 
-static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> &out) {
-    if (!ne) return;
-    auto pushUrlArray = [](const cJSON *arr, std::vector<std::string> &dst) {
-        const int n = cJSON_GetArraySize(arr);
-        for (int i = 0; i < n; ++i) {
-            const cJSON *it = cJSON_GetArrayItem(arr, i);
-            if (cJSON_IsString(it) && it->valuestring && it->valuestring[0] != '\0') {
-                dst.emplace_back(it->valuestring);
+static void parseNodeExporters(const json::Value &ne, std::vector<NodeExporterTarget> &out) {
+    if (!ne.valid()) return;
+    auto pushUrlArray = [](const json::Value &arr, std::vector<std::string> &dst) {
+        arr.forEachItem([&](const json::Value &it) {
+            if (it.isString()) {
+                std::string s = jsonUnescape(it);
+                if (!s.empty()) dst.push_back(std::move(s));
             }
-        }
+        });
     };
 
-    if (cJSON_IsArray(ne)) {
+    if (ne.isArray()) {
         NodeExporterTarget t;
         t.name = "default";
         pushUrlArray(ne, t.urls);
@@ -287,25 +304,25 @@ static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> 
         return;
     }
 
-    if (!cJSON_IsObject(ne)) return;
+    if (!ne.isObject()) return;
 
-    auto parseTargetOpts = [](const cJSON *obj, NodeExporterTarget &t) {
+    auto parseTargetOpts = [](const json::Value &obj, NodeExporterTarget &t) {
         t.pollMs = std::max(250, jsonInt(obj, "poll_ms", 2000));
         const int inact = jsonInt(obj, "inactive_poll_ms", 0);
         t.inactivePollMs = (inact <= 0) ? 0 : std::max(250, inact);
         t.collectFilter = jsonBool(obj, "collect_filter", true);
         t.tlsVerify = jsonBool(obj, "tls_verify", true);
-        if (const cJSON *f = cJSON_GetObjectItemCaseSensitive(obj, "cpu_freq_ghz"); cJSON_IsNumber(f) && f->valuedouble > 0.0) {
-            t.cpuFreqGhz = f->valuedouble;
+        if (const json::Value f = obj.get("cpu_freq_ghz"); f.isNumber() && f.number() > 0.0) {
+            t.cpuFreqGhz = f.number();
         }
-        if (const cJSON *b = cJSON_GetObjectItemCaseSensitive(obj, "load_baseline"); cJSON_IsNumber(b) && b->valuedouble > 0.0) {
-            t.loadBaseline = b->valuedouble;
+        if (const json::Value b = obj.get("load_baseline"); b.isNumber() && b.number() > 0.0) {
+            t.loadBaseline = b.number();
         }
     };
 
     // Legacy object form: { "poll_ms": 2000, "urls": [...] }
-    const cJSON *legacyUrls = cJSON_GetObjectItemCaseSensitive(ne, "urls");
-    if (cJSON_IsArray(legacyUrls)) {
+    const json::Value legacyUrls = ne.get("urls");
+    if (legacyUrls.isArray()) {
         NodeExporterTarget t;
         t.name = "default";
         parseTargetOpts(ne, t);
@@ -315,40 +332,35 @@ static void parseNodeExporters(const cJSON *ne, std::vector<NodeExporterTarget> 
     }
 
     // Named map form: { "pc": "http://...", "nas": { "urls": [...], "poll_ms": 2000 } }
-    for (const cJSON *child = ne->child; child != nullptr; child = child->next) {
-        if (!child->string) continue;
+    ne.forEachMember([&](const json::Value &k, const json::Value &child) {
         NodeExporterTarget t;
-        t.name = child->string;
-        if (cJSON_IsString(child) && child->valuestring && child->valuestring[0] != '\0') {
-            t.urls.emplace_back(child->valuestring);
-        } else if (cJSON_IsArray(child)) {
+        t.name = jsonUnescape(k);
+        if (child.isString()) {
+            std::string s = jsonUnescape(child);
+            if (!s.empty()) t.urls.push_back(std::move(s));
+        } else if (child.isArray()) {
             pushUrlArray(child, t.urls);
-        } else if (cJSON_IsObject(child)) {
+        } else if (child.isObject()) {
             parseTargetOpts(child, t);
             const std::string singleUrl = jsonStr(child, "url");
             if (!singleUrl.empty()) t.urls.push_back(singleUrl);
-            const cJSON *arr = cJSON_GetObjectItemCaseSensitive(child, "urls");
-            if (cJSON_IsArray(arr)) pushUrlArray(arr, t.urls);
+            const json::Value arr = child.get("urls");
+            if (arr.isArray()) pushUrlArray(arr, t.urls);
         }
         if (!t.urls.empty()) out.push_back(std::move(t));
-    }
+    });
 }
 
 bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, DashboardConfig &out, std::string *error) {
-    cJSON *root = (jsonData && jsonLen > 0) ? cJSON_ParseWithLength(jsonData, jsonLen) : nullptr;
-    if (!root || !cJSON_IsObject(root)) {
-        if (error) {
-            const char *errPtr = cJSON_GetErrorPtr();
-            *error = errPtr ? std::string("JSON parse error near: ") + std::string(errPtr).substr(0, 32)
-                            : std::string("Invalid JSON root object");
-        }
-        cJSON_Delete(root);
+    const json::Value root = (jsonData && jsonLen > 0) ? json::parse(std::string_view(jsonData, jsonLen)) : json::Value{};
+    if (!root.isObject()) {
+        if (error) *error = "Invalid JSON root object";
         return false;
     }
 
     DashboardConfig cfg;
-    const cJSON *po = cJSON_GetObjectItemCaseSensitive(root, "plugin");
-    if (cJSON_IsObject(po)) {
+    const json::Value po = root.get("plugin");
+    if (po.isObject()) {
         cfg.pluginId = jsonStr(po, "id", cfg.pluginId);
         cfg.pluginName = jsonStr(po, "name", cfg.pluginName);
     }
@@ -356,8 +368,8 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
     cfg.hostname = jsonStr(root, "hostname");
     cfg.refreshMs = std::max(100, jsonInt(root, "refresh_ms", 1000));
 
-    const cJSON *to = cJSON_GetObjectItemCaseSensitive(root, "theme");
-    if (cJSON_IsObject(to)) {
+    const json::Value to = root.get("theme");
+    if (to.isObject()) {
         if (auto s = jsonStr(to, "background"); !s.empty()) cfg.theme.background = Color::fromHex(s, cfg.theme.background);
         if (auto s = jsonStr(to, "foreground"); !s.empty()) cfg.theme.foreground = Color::fromHex(s, cfg.theme.foreground);
         if (auto s = jsonStr(to, "muted"); !s.empty()) cfg.theme.muted = Color::fromHex(s, cfg.theme.muted);
@@ -371,8 +383,8 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
         cfg.theme.barHeight = jsonInt(to, "bar_height", cfg.theme.barHeight);
     }
 
-    const cJSON *ha = cJSON_GetObjectItemCaseSensitive(root, "home_assistant");
-    if (cJSON_IsObject(ha)) {
+    const json::Value ha = root.get("home_assistant");
+    if (ha.isObject()) {
         cfg.homeAssistant.url = jsonStr(ha, "url");
         cfg.homeAssistant.tlsVerify = jsonBool(ha, "tls_verify", true);
         cfg.homeAssistant.token = jsonStr(ha, "token");
@@ -380,28 +392,26 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
         cfg.homeAssistant.tokenFile = jsonStr(ha, "token_file", cfg.homeAssistant.tokenFile);
     }
 
-    parseNodeExporters(cJSON_GetObjectItemCaseSensitive(root, "node_exporters"), cfg.nodeExporters);
+    parseNodeExporters(root.get("node_exporters"), cfg.nodeExporters);
 
     // Only a config with a page tree gets storage: a generated config's settings JSON has none.
-    const cJSON *pagesArr = cJSON_GetObjectItemCaseSensitive(root, "pages");
-    const cJSON *rowsArr = cJSON_IsArray(pagesArr) ? nullptr : cJSON_GetObjectItemCaseSensitive(root, "rows");
-    if (cJSON_IsArray(pagesArr) || cJSON_IsArray(rowsArr)) {
+    const json::Value pagesArr = root.get("pages");
+    const json::Value rowsArr = pagesArr.isArray() ? json::Value{} : root.get("rows");
+    if (pagesArr.isArray() || rowsArr.isArray()) {
         auto store = std::make_shared<ConfigStorage>();
         PageParser st{*store, {}, {}};
-        if (cJSON_IsArray(pagesArr)) {
-            const int n = cJSON_GetArraySize(pagesArr);
-            for (int i = 0; i < n; ++i) {
-                const cJSON *pObj = cJSON_GetArrayItem(pagesArr, i);
-                if (!cJSON_IsObject(pObj)) continue;
+        if (pagesArr.isArray()) {
+            pagesArr.forEachItem([&](const json::Value &pObj) {
+                if (!pObj.isObject()) return;
                 PageConfig page;
                 page.name = jsonSv(st, pObj, "name", "Page");
                 const int pr = jsonInt(pObj, "refresh_ms", 0);
                 page.refreshMs = (pr > 0) ? std::max(100, pr) : 0;
                 page.tapAction = jsonSv(st, pObj, "tap_action");
                 page.fullscreen = jsonBool(pObj, "fullscreen", false);
-                page.rows = parseRows(st, cJSON_GetObjectItemCaseSensitive(pObj, "rows"));
+                page.rows = parseRows(st, pObj.get("rows"));
                 store->pages.push_back(page);
-            }
+            });
         } else {
             PageConfig page;
             page.name = "Main";
@@ -413,7 +423,6 @@ bool DashboardConfig::loadFromJson(const char *jsonData, size_t jsonLen, Dashboa
         cfg.storage = std::move(store);
     }
 
-    cJSON_Delete(root);
     out = std::move(cfg);
     return true;
 }
