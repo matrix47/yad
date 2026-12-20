@@ -577,7 +577,7 @@ void buildBtopBar(CardState &st, const CardBuildCtx &ctx) {
         k.resize(base);
         k << "total_gb";
         c.totalGbKey = ctx.keys(k.view());
-    } else {
+    } else if (!rawSource.empty() && !equalsNoCase(trimView(rawSource), "none")) {
         c.valueKey = ctx.keys(resolveMetricKey(p, rawSource, k));
     }
     c.seqKey = ctx.keys(resolveMetricKey(p, "_seq", k));
@@ -667,6 +667,9 @@ void prepareBtopBar(CardState &st, const CardPrepareCtx &ctx) {
         else c.text.clear();
     } else if (!synthDetail.empty()) {
         c.text.set(synthDetail.view());
+    } else if (c.valueKey < 0) {
+        // Detail-only card (e.g. "source": "none", "detail_source": "sys.uptime") with no data yet.
+        c.text.set("--");
     } else if (c.unitIsPct) {
         c.text.format("%d%%", (pct10 + 5) / 10);
     } else {
