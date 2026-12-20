@@ -273,4 +273,8 @@ if(YAD_BUILD_TESTS)
     add_executable(snapshot_test tests/snapshot_test.cpp)
     target_link_libraries(snapshot_test PRIVATE yad)
     add_test(NAME snapshot COMMAND snapshot_test)
+
+    add_executable(param_value_test tests/param_value_test.cpp)
+    target_link_libraries(param_value_test PRIVATE yad)
+    add_test(NAME param_value COMMAND param_value_test)
 endif()

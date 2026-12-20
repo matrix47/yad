@@ -10,7 +10,6 @@
 #include <cstdlib>
 #include <ctime>
 #include <sys/time.h>
-#include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_tls.h>
@@ -488,10 +487,6 @@ void Esp32Platform::prepareLoopTask() {
     // lwIP: the per-thread semaphore its socket calls use, made on this task's first one.
     const int sock = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock >= 0) lwip_close(sock);
-}
-
-size_t Esp32Platform::largestFreeBlock() const {
-    return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
 }
 
 }  // namespace yad

@@ -28,7 +28,6 @@ public:
     void fillRandom(uint8_t *buf, size_t len) override;
     std::string resolveEnv(const std::string &name) const override;
     std::string readFileText(const std::string &path) const override;
-    size_t largestFreeBlock() const override;
 
 private:
     std::unordered_map<std::string, std::string> env_;

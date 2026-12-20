@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -44,6 +45,16 @@ struct ParamValue {
     // when the config is loaded), so a card can hold any text param as a view.
     std::string_view sVal;
 
+    // The text NUL-terminated in buf, to parse a quoted number ("60") from; false when it is empty
+    // or too long to be one.
+    template <size_t N>
+    bool quotedNumber(char (&buf)[N]) const {
+        if (sVal.empty() || sVal.size() >= N) return false;
+        std::memcpy(buf, sVal.data(), sVal.size());
+        buf[sVal.size()] = '\0';
+        return true;
+    }
+
     static std::string numberText(double v) {
         char buf[48];
         std::snprintf(buf, sizeof(buf), "%.6g", v);
@@ -68,11 +79,10 @@ struct ParamValue {
     double asDouble(double fallback = 0.0) const {
         if (type == Type::Double) return dVal;
         if (type == Type::Bool) return bVal ? 1.0 : 0.0;
-        if (type == Type::String && !sVal.empty()) {
-            const std::string s(sVal);
+        if (char buf[64]; type == Type::String && quotedNumber(buf)) {
             char *end = nullptr;
-            double v = std::strtod(s.c_str(), &end);
-            if (end && end != s.c_str()) return v;
+            const double v = std::strtod(buf, &end);
+            if (end != buf) return v;
         }
         return fallback;
     }
@@ -80,7 +90,7 @@ struct ParamValue {
     int asInt(int fallback = 0) const {
         if (type == Type::Double) return static_cast<int>(dVal >= 0 ? dVal + 0.5 : dVal - 0.5);
         if (type == Type::Bool) return bVal ? 1 : 0;
-        if (type == Type::String && !sVal.empty()) return std::atoi(std::string(sVal).c_str());
+        if (char buf[64]; type == Type::String && quotedNumber(buf)) return std::atoi(buf);
         return fallback;
     }
 

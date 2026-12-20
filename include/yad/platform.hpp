@@ -71,10 +71,6 @@ public:
     virtual void fillRandom(uint8_t *buf, size_t len) = 0;
     virtual std::string resolveEnv(const std::string &name) const = 0;
     virtual std::string readFileText(const std::string &path) const = 0;
-
-    // Largest single block a general (malloc/operator new) allocation can get right now. Big,
-    // data-sized buffers check it first: with exceptions disabled a failed operator new aborts.
-    virtual size_t largestFreeBlock() const { return SIZE_MAX; }
 };
 
 }  // namespace yad
