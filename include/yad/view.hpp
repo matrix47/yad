@@ -6,6 +6,7 @@
 #include "yad/types.hpp"
 #include <ctime>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace yad {
@@ -18,7 +19,9 @@ public:
     DashboardView(int width = 320,
                   int height = 240,
                   PixelFormat format = PixelFormat::RGB32,
-                  int stripHeight = 0);
+                  int stripHeight = 0,
+                  PixelAllocator alloc = {});
+    explicit DashboardView(Framebuffer &externalFb);
     ~DashboardView();
 
     void resize(int width, int height);
@@ -45,14 +48,17 @@ public:
     void prevPage();
     bool hasPageSwitcher() const;
 
+    struct TapResult {
+        enum class Kind { None, Page, Action, PipeWireReset };
+        Kind kind = Kind::None;
+        int page = -1;
+        std::string_view action;        // views into config/arena
+        std::string_view pwOut, pwIn;
+    };
+
     // Live PipeWire profiler error monitor for "pipewire_errors" cards (owned by the caller).
     void setPipeWireProvider(IPipeWireProvider *pw) { pipeWire_ = pw; }
-    int hitTestPageSwitcher(int x, int y) const;
-    // The tap action of a page switcher "links" tab under (x, y), or "".
-    std::string_view hitTestPageSwitcherLink(int x, int y) const;
-    // The "tap_action" of the card under (x, y), or "" when it has none.
-    std::string_view hitTestTapAction(int x, int y) const;
-    bool hitTestPipeWireErrors(int x, int y, std::string_view &outMatch, std::string_view &inMatch) const;
+    TapResult hitTest(int x, int y) const;
 
     // Full-frame render (requires stripHeight == 0 or >= height).
     void render(const Snapshot &snapshot, uint64_t nowMs, std::time_t nowWallSec = 0);
@@ -80,7 +86,8 @@ private:
     const DashboardConfig *activeConfig_ = &ownedConfig_;
     int currentPage_ = 0;
     std::tm frameTm_{};
-    Framebuffer fb_;
+    std::optional<Framebuffer> ownedFb_;
+    Framebuffer &fb_;
     std::shared_ptr<KeyTable> keys_;
     // The current page's cards and everything they hold, rebuilt on a page switch. Sized when the
     // config is set, so building a page allocates nothing.

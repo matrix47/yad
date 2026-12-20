@@ -7,6 +7,7 @@ if(DEFINED ESP_PLATFORM)
             src/core/config.cpp
             src/core/fb.cpp
             src/core/view.cpp
+            src/core/cards.cpp
             src/core/gzip.cpp
             src/core/http.cpp
             src/core/ws.cpp
@@ -113,6 +114,7 @@ add_library(yad STATIC
     src/core/config.cpp
     src/core/fb.cpp
     src/core/view.cpp
+    src/core/cards.cpp
     src/core/gzip.cpp
     src/core/http.cpp
     src/core/ws.cpp
