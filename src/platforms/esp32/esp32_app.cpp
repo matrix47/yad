@@ -202,9 +202,13 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
         if (!kv.second.empty()) platform.setEnv(kv.first, kv.second);
     }
 
+    // Shared strip buffer owned here and lent to both YadEngine and any IScreenApp.
+    static Framebuffer *fbPtr =
+        new Framebuffer(b.renderW, b.renderH, PixelFormat::RGB565, b.engineStripLines, platform.pixelAllocator());
+    Framebuffer &fb = *fbPtr;
+
     // Heap-allocated once: the engine is large and app_main's stack is small.
-    static YadEngine *enginePtr =
-        new YadEngine(platform, b.renderW, b.renderH, PixelFormat::RGB565, b.engineStripLines);
+    static YadEngine *enginePtr = new YadEngine(platform, fb);
     YadEngine &engine = *enginePtr;
     s_engine = enginePtr;
 
@@ -227,7 +231,7 @@ void run(Board &b, const GeneratedDashboard &dashboard) {
     std::vector<std::unique_ptr<IScreenApp>> apps;
     apps.reserve(b.apps.size());
     {
-        const ScreenAppContext ctx{platform, engine.appFramebuffer(),
+        const ScreenAppContext ctx{platform, fb,
                                    std::string_view(dashboard.settingsJson, dashboard.settingsLen)};
         for (const auto &f : b.apps) {
             apps.push_back(f.create ? f.create(ctx) : nullptr);

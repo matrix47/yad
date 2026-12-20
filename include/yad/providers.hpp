@@ -237,46 +237,4 @@ private:
     TextBuf<16> autoNetDev_;  // device aliased as "net.auto.*"
 };
 
-// Home Assistant's WebSocket API: authentication, the watched entities' states and changes.
-// Messages are read in place (json_view.hpp) and replies built in a buffer sized when it is
-// configured, so handling them allocates nothing.
-class HaProtocol {
-public:
-    void configure(const std::string &token, const std::vector<std::string> &watchedEntities);
-    void onConnected();
-    void onDisconnected();
-
-    bool isConnected() const { return connected_; }
-    bool authFailed() const { return authFailed_; }
-    const char *lastError() const { return lastError_.c_str(); }  // "" for none
-    size_t watchedCount() const { return watched_.size(); }
-    size_t replyCapacity() const { return out_.capacity(); }  // the biggest reply it sends
-
-    // Handles one message; send(text) is called for each reply, with text valid during the call.
-    // True when a watched entity's value changed.
-    bool onTextMessage(std::string_view msg, FunctionRef<void(std::string_view)> send);
-
-    // Keeps only the "ha." keys of `keys` (the ones cards read).
-    void useKeys(const std::shared_ptr<const KeyTable> &keys) { states_.useKeys(keySubset(keys, "ha.")); }
-    void mergeIntoSnapshot(Snapshot &out) const;
-    // Forgets every entity state, e.g. once the connection has been down too long to trust them.
-    void clearStates() { states_.clear(); }
-
-private:
-    bool isWatched(std::string_view entityId) const;
-    void sendGetStatesAndSubscribe(FunctionRef<void(std::string_view)> send);
-
-    std::string token_;
-    std::vector<std::string> watched_;  // sorted
-    std::string out_;                   // the reply being built; reserved for the biggest one
-    bool connected_ = false;
-    bool authenticated_ = false;
-    bool authFailed_ = false;
-    int nextId_ = 1;
-    int getStatesId_ = -1;
-    int subEntitiesId_ = -1;
-    TextBuf<96> lastError_;
-    Snapshot states_;
-};
-
 }  // namespace yad

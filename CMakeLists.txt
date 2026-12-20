@@ -16,6 +16,8 @@ if(DEFINED ESP_PLATFORM)
             src/core/ha_values.cpp
             src/core/snapshot.cpp
             src/core/json_view.cpp
+            src/core/ha_client.cpp
+            src/core/exporter_poller.cpp
             src/core/engine.cpp
             src/core/generated_assets.cpp
             src/platforms/esp32/esp32_platform.cpp
@@ -26,7 +28,6 @@ if(DEFINED ESP_PLATFORM)
             include
             src/platforms/esp32
         REQUIRES
-            json
             esp-tls
             lwip
             esp_timer
@@ -63,8 +64,7 @@ endif()
 option(YAD_BUILD_TESTS "Build cfggen and check its output against the runtime JSON parser (ctest)" ${_yad_tests_default})
 set(YAD_REGEN_ASSETS "AUTO" CACHE STRING "Regenerate C++ asset tables via tools/gen_assets.py (AUTO, ON, OFF)")
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(CJSON REQUIRED IMPORTED_TARGET libcjson)
+find_package(PkgConfig QUIET)
 find_package(ZLIB QUIET)
 
 set(YAD_ASSETS_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/core/generated_assets.cpp")
@@ -123,13 +123,14 @@ add_library(yad STATIC
     src/core/ha_values.cpp
     src/core/snapshot.cpp
     src/core/json_view.cpp
+    src/core/ha_client.cpp
+    src/core/exporter_poller.cpp
     src/core/engine.cpp
     "${YAD_ASSETS_CPP}"
 )
 set_target_properties(yad PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 add_library(yad::core ALIAS yad)
 target_include_directories(yad PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(yad PUBLIC PkgConfig::CJSON)
 if(ZLIB_FOUND)
     target_compile_definitions(yad PUBLIC YAD_HAS_ZLIB=1)
     target_link_libraries(yad PUBLIC ZLIB::ZLIB)

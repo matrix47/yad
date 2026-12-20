@@ -1,8 +1,8 @@
 // Home Assistant states become numbers, bools and codes at ingest (yad/ha_values.hpp): the
 // snapshot holds no text.
 
+#include "yad/ha_client.hpp"
 #include "yad/ha_values.hpp"
-#include "yad/providers.hpp"
 
 #include <cstdio>
 #include <string_view>
