@@ -1646,6 +1646,239 @@ void renderPipeWire(const CardState &st, const CardRenderCtx &ctx) {
     }
 }
 
+// ---------------- HostPie ----------------
+
+// Compact per-host overview: colored hostname on top (green OK, grey disconnected, red problem),
+// followed by a 2x3 grid of 5 pie charts (6th slot left empty):
+//   Row 0: CPU (yellow), GPU (green), Memory/Swap max (blue)
+//   Row 1: Disk max (magenta), Network max (cyan), (empty)
+// Each pie's wedge color scales linearly from grey at 0% to its component color at 100%.
+struct HostPieCard : CardState {
+    HostPieCard() : CardState(Kind::HostPie) {}
+
+    KeyId cpuId = -1;
+    KeyId memId = -1;
+    KeyId swapId = -1;
+    KeyId gpuMaxId = -1;
+    KeyId gpuUtilId = -1;
+    KeyId gpuMemId = -1;
+    KeyId diskPctId = -1;
+    KeyId diskBpsId = -1;
+    KeyId netPctId = -1;
+    KeyId netBpsId = -1;
+    KeyId systemdOkId = -1;
+    KeyId btrfsOkId = -1;
+    KeyId mdOkId = -1;
+    KeyId voltOkId = -1;
+
+    double diskMaxBpsOverride = 0.0;  // >0 when card_params.disk_max_mbps is set
+    double netMaxBpsOverride = 0.0;   // >0 when card_params.net_max_mbps is set
+
+    const BitmapFont *font = nullptr;
+    std::string_view title;
+
+    Color titleColor = Color::rgba(0x7d, 0x8f, 0xa3);
+    int pct10[5] = {-1, -1, -1, -1, -1};  // 0..1000, or -1 if unavailable
+};
+static_assert(std::is_trivially_destructible_v<HostPieCard>);
+
+void buildHostPie(CardState &st, const CardBuildCtx &ctx) {
+    auto &c = static_cast<HostPieCard &>(st);
+    const ParamMap &p = st.col->cardParams;
+    const Rect &r = st.contentRect;
+
+    KeyName k;
+    auto key = [&](std::string_view raw) { return ctx.keys(resolveMetricKey(p, raw, k)); };
+    c.cpuId = key("cpu.total");
+    c.memId = key("mem.used_pct");
+    c.swapId = key("swap.used_pct");
+    c.gpuMaxId = key("gpu.max_pct");
+    c.gpuUtilId = key("gpu.util");
+    c.gpuMemId = key("gpu.mem_pct");
+    c.diskPctId = key("disk.all_max_pct");
+    c.diskBpsId = key("disk.all_max_bps");
+    c.netPctId = key("net.all_max_pct");
+    c.netBpsId = key("net.all_max_bps");
+    auto healthKey = [&](std::string_view raw) {
+        const std::string_view hx = trimView(p.getText("health_exporter"));
+        if (hx.empty()) return key(raw);
+        k.resize(0);
+        if (!equalsNoCase(hx, "local")) k << hx << ".";
+        k << raw;
+        return ctx.keys(k.view());
+    };
+    const std::string_view checks = p.getText("health_checks", "systemd,btrfs,md,volt");
+    forEachSplit(checks, ",+", [&](std::string_view item) {
+        if (equalsNoCase(item, "systemd")) c.systemdOkId = healthKey("health.systemd_ok");
+        else if (equalsNoCase(item, "btrfs")) c.btrfsOkId = healthKey("health.btrfs_ok");
+        else if (equalsNoCase(item, "md") || equalsNoCase(item, "mdadm")) c.mdOkId = healthKey("health.md_ok");
+        else if (equalsNoCase(item, "volt") || equalsNoCase(item, "hwmon")) c.voltOkId = healthKey("health.volt_ok");
+    });
+
+    const double diskMaxMbps = p.getDouble("disk_max_mbps", 0.0);
+    if (diskMaxMbps > 0.0) c.diskMaxBpsOverride = diskMaxMbps * 1e6;
+    const double netMaxMbps = p.getDouble("net_max_mbps", 0.0);
+    if (netMaxMbps > 0.0) c.netMaxBpsOverride = (netMaxMbps * 1e6) / 8.0;
+
+    const std::string_view host = trimView(
+        p.contains("node_exporter") ? p.getText("node_exporter") : p.getText("source_host"));
+    const std::string_view rawTitle = p.contains("label")
+                                          ? p.getText("label")
+                                          : (host.empty() ? std::string_view("local") : host);
+    c.font = findBitmapFont(std::clamp(p.getInt("font_size", 12), 12, 24), false);
+    if (c.font && r.w > 0 && !rawTitle.empty()) {
+        c.title = elideInto(ctx.arena, ctx.fb, *c.font, rawTitle, r.w);
+    } else {
+        c.title = rawTitle;
+    }
+}
+
+void prepareHostPie(CardState &st, const CardPrepareCtx &ctx) {
+    auto &c = static_cast<HostPieCard &>(st);
+    const KeyReader &rd = ctx.rd;
+
+    auto toPct10 = [](double pct) {
+        return std::clamp(static_cast<int>(pct * 10.0 + 0.5), 0, 1000);
+    };
+    auto readPct = [&](KeyId id, bool &has) -> double {
+        bool ok = false;
+        const double v = rd.num(id, 0.0, &ok);
+        if (ok) has = true;
+        return v;
+    };
+
+    bool hasAny = false;
+
+    // 0: CPU
+    bool hasCpu = false;
+    const double cpuPct = readPct(c.cpuId, hasCpu);
+    c.pct10[0] = hasCpu ? toPct10(cpuPct) : -1;
+    hasAny = hasAny || hasCpu;
+
+    // 1: GPU (max of util / VRAM across non-suspended GPUs, falling back to primary gpu.*)
+    bool hasGpu = false;
+    double gpuPct = readPct(c.gpuMaxId, hasGpu);
+    if (!hasGpu) {
+        bool hasU = false, hasM = false;
+        const double u = readPct(c.gpuUtilId, hasU);
+        const double m = readPct(c.gpuMemId, hasM);
+        if (hasU || hasM) {
+            hasGpu = true;
+            gpuPct = hasU && hasM ? std::max(u, m) : (hasU ? u : m);
+        }
+    }
+    c.pct10[1] = hasGpu ? toPct10(gpuPct) : -1;
+    hasAny = hasAny || hasGpu;
+
+    // 2: Memory (max of RAM and swap)
+    bool hasMem = false, hasSwap = false;
+    const double memPct = readPct(c.memId, hasMem);
+    const double swapPct = readPct(c.swapId, hasSwap);
+    if (hasMem || hasSwap) {
+        const double m = hasMem && hasSwap ? std::max(memPct, swapPct) : (hasMem ? memPct : swapPct);
+        c.pct10[2] = toPct10(m);
+        hasAny = true;
+    } else {
+        c.pct10[2] = -1;
+    }
+
+    // 3: Disk (max activity across all whole drives)
+    bool hasDisk = false;
+    if (c.diskMaxBpsOverride > 0.0) {
+        const double bps = readPct(c.diskBpsId, hasDisk);
+        c.pct10[3] = hasDisk ? toPct10((100.0 * bps) / c.diskMaxBpsOverride) : -1;
+    } else {
+        const double pct = readPct(c.diskPctId, hasDisk);
+        c.pct10[3] = hasDisk ? toPct10(pct) : -1;
+    }
+    hasAny = hasAny || hasDisk;
+
+    // 4: Network (max activity across physical eth/wlan adapters)
+    bool hasNet = false;
+    if (c.netMaxBpsOverride > 0.0) {
+        const double bps = readPct(c.netBpsId, hasNet);
+        c.pct10[4] = hasNet ? toPct10((100.0 * bps) / c.netMaxBpsOverride) : -1;
+    } else {
+        const double pct = readPct(c.netPctId, hasNet);
+        c.pct10[4] = hasNet ? toPct10(pct) : -1;
+    }
+    hasAny = hasAny || hasNet;
+
+    // Title color: grey if disconnected, red if any health check reports a problem, green if OK.
+    if (!hasAny) {
+        c.titleColor = Color::rgba(0x7d, 0x8f, 0xa3);
+        return;
+    }
+    bool problem = false;
+    for (const KeyId hid : {c.systemdOkId, c.btrfsOkId, c.mdOkId, c.voltOkId}) {
+        if (const SnapshotValue *v = rd.find(hid)) {
+            if (!v->asBool(true)) problem = true;
+        }
+    }
+    c.titleColor = problem ? Color::rgba(0xff, 0x3b, 0x30) : Color::rgba(0x34, 0xc7, 0x59);
+}
+
+void renderHostPie(const CardState &st, const CardRenderCtx &ctx) {
+    const Rect &r = st.contentRect;
+    if (r.empty()) return;
+    const auto &c = static_cast<const HostPieCard &>(st);
+    Framebuffer &fb = ctx.fb;
+
+    int bodyY = r.y;
+    if (c.font && !c.title.empty()) {
+        const int th = std::max(1, c.font->lineHeight);
+        if (ctx.stripY1 > r.y && ctx.stripY0 < r.y + th) {
+            fb.drawText({r.x, r.y, r.w, th}, *c.font, c.title, c.titleColor, AlignHCenter | AlignVCenter);
+        }
+        bodyY = r.y + th + 1;
+    }
+
+    const int bodyH = r.bottom() - bodyY + 1;
+    if (bodyH < 6 || r.w < 10) return;
+
+    const int gap = (std::min(r.w / 3, bodyH / 2) >= 16) ? 2 : 1;
+    const float cellW = static_cast<float>(r.w - 2 * gap) / 3.0f;
+    const float cellH = static_cast<float>(bodyH - gap) / 2.0f;
+    const float diam = std::floor(std::min(cellW, cellH));
+    const float radius = diam * 0.5f;
+    if (radius < 2.0f) return;
+
+    const float gridW = 3.0f * diam + 2.0f * gap;
+    const float gridH = 2.0f * diam + static_cast<float>(gap);
+    const float startX = static_cast<float>(r.x) + (static_cast<float>(r.w) - gridW) * 0.5f;
+    const float startY = static_cast<float>(bodyY) + (static_cast<float>(bodyH) - gridH) * 0.5f;
+
+    constexpr Color kBaseGray = {0x7d, 0x86, 0x90, 255, true};
+    constexpr Color kTrack    = {0x2c, 0x35, 0x40, 255, true};
+    constexpr Color kMissing  = {0x1b, 0x22, 0x2c, 255, true};
+    constexpr Color kCompColors[5] = {
+        {0xff, 0xd6, 0x0a, 255, true},  // CPU: yellow
+        {0x34, 0xc7, 0x59, 255, true},  // GPU: green
+        {0x0a, 0x84, 0xff, 255, true},  // Memory: blue
+        {0xe8, 0x4f, 0xe0, 255, true},  // Disk: magenta
+        {0x32, 0xd4, 0xde, 255, true},  // Network: cyan
+    };
+
+    for (int i = 0; i < 5; ++i) {
+        const int col = i % 3;
+        const int row = i / 3;
+        const float cx = startX + col * (diam + gap) + radius;
+        const float cy = startY + row * (diam + gap) + radius;
+        if (static_cast<int>(std::ceil(cy + radius + 1.0f)) <= ctx.stripY0 ||
+            static_cast<int>(std::floor(cy - radius - 1.0f)) >= ctx.stripY1) {
+            continue;
+        }
+        const int p10 = c.pct10[i];
+        if (p10 < 0) {
+            fb.fillCircle(cx, cy, radius, kMissing);
+        } else {
+            const float frac = static_cast<float>(p10) / 1000.0f;
+            const Color fg = lerpColor1024(kBaseGray, kCompColors[i], (p10 * 1024) / 1000);
+            fb.fillPie(cx, cy, radius, frac, kTrack, fg);
+        }
+    }
+}
+
 // ---------------- Static dispatch table (indexed by CardState::Kind) ----------------
 
 constexpr CardOps kCardOps[static_cast<size_t>(Kind::Count)] = {
@@ -1660,6 +1893,7 @@ constexpr CardOps kCardOps[static_cast<size_t>(Kind::Count)] = {
     /* PageSwitcher   */ {buildPageSwitcher, noopPrepare,      renderPageSwitcher},
     /* PipeWireErrors */ {buildPipeWire,     preparePipeWire,  renderPipeWire},
     /* Button         */ {buildButton,       noopPrepare,      renderButton},
+    /* HostPie        */ {buildHostPie,      prepareHostPie,   renderHostPie},
 };
 
 }  // namespace
@@ -1681,6 +1915,7 @@ CardState *makeCard(std::string_view type, Arena &arena) {
     if (is("spacer")) return arena.make<CardState>(Kind::Spacer);
     if (is("pipewire_errors")) return arena.make<PipeWireCard>();
     if (is("button")) return arena.make<IconTextCard>(Kind::Button);
+    if (is("host_pie")) return arena.make<HostPieCard>();
     return arena.make<IconTextCard>(Kind::Placeholder);
 }
 

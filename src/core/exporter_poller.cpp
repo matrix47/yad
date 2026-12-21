@@ -47,7 +47,7 @@ bool columnTargetsExporter(const ColumnConfig &col,
     const std::string_view ct = trimView(col.cardType);
     const bool haCard = equalsNoCase(ct, "ha_binary") || equalsNoCase(ct, "sensor_dot");
     if (!haCard && !equalsNoCase(ct, "btop_bar") && !equalsNoCase(ct, "net_activity") &&
-        !equalsNoCase(ct, "disk_activity")) {
+        !equalsNoCase(ct, "disk_activity") && !equalsNoCase(ct, "host_pie")) {
         return false;
     }
     const ParamMap &p = col.cardParams;
@@ -66,13 +66,22 @@ std::string_view columnTempExporter(const ColumnConfig &col) {
     return trimView(col.cardParams.getText("temp_exporter"));
 }
 
-// A card polls this exporter: its own, or the one it takes its temperature from.
+// The exporter a host_pie card reads its health checks from ("health_exporter"), trimmed; "" for its own.
+std::string_view columnHealthExporter(const ColumnConfig &col) {
+    if (!equalsNoCase(trimView(col.cardType), "host_pie")) return {};
+    return trimView(col.cardParams.getText("health_exporter"));
+}
+
+// A card polls this exporter: its own, or the one it takes its temperature / health checks from.
 bool columnUsesExporter(const ColumnConfig &col,
                         std::string_view exporterName,
                         bool isDefaultFallback,
                         bool hasLocalSys) {
+    const std::string_view name = trimView(exporterName);
     const std::string_view tempEx = columnTempExporter(col);
-    if (!tempEx.empty() && equalsNoCase(tempEx, trimView(exporterName))) return true;
+    if (!tempEx.empty() && equalsNoCase(tempEx, name)) return true;
+    const std::string_view healthEx = columnHealthExporter(col);
+    if (!healthEx.empty() && equalsNoCase(healthEx, name)) return true;
     return columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys);
 }
 
@@ -100,9 +109,21 @@ std::string buildCollectSuffix(const DashboardConfig &cfg,
             for (const auto &col : row.columns) {
                 const std::string_view tempEx = columnTempExporter(col);
                 const bool tempHere = !tempEx.empty() && equalsNoCase(tempEx, trimView(exporterName));
+                const std::string_view healthEx = columnHealthExporter(col);
+                const bool healthHere = !healthEx.empty() && equalsNoCase(healthEx, trimView(exporterName));
+                auto applyHealthChecks = [&](const ParamMap &p) {
+                    const std::string checks = trimLower(p.getString("health_checks", "systemd,btrfs,md,volt"));
+                    forEachSplit(checks, ",+", [&](std::string_view item) {
+                        if (item == "systemd") needSystemd = true;
+                        else if (item == "btrfs") needBtrfs = true;
+                        else if (item == "md" || item == "mdadm") needMd = true;
+                        else if (item == "volt" || item == "hwmon") needHwmon = true;
+                    });
+                };
                 if (!columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys)) {
-                    // Only its temperature comes from here: the sensors, nothing else.
+                    // Only its temperature / health checks come from here.
                     if (tempHere) needHwmon = true;
+                    if (healthHere) applyHealthChecks(col.cardParams);
                     continue;
                 }
                 const std::string ct = trimLower(col.cardType);
@@ -114,6 +135,13 @@ std::string buildCollectSuffix(const DashboardConfig &cfg,
                     });
                 } else if (ct == "disk_activity") {
                     needDiskInfo = true;  // diskstats: byte counters + node_disk_info serial/rotational
+                } else if (ct == "host_pie") {
+                    needCpu = true;
+                    needMem = true;
+                    needDiskInfo = true;
+                    needNet = true;
+                    needTextfile = true;
+                    if (healthEx.empty() || healthHere) applyHealthChecks(col.cardParams);
                 } else if (ct == "btop_bar") {
                     const std::string s = trimLower(col.cardParams.getString("source"));
                     const std::string d = trimLower(col.cardParams.getString("detail_source"));

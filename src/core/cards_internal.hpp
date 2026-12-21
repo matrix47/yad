@@ -64,6 +64,7 @@ struct CardState {
         PageSwitcher,
         PipeWireErrors,
         Button,
+        HostPie,
         Count
     };
 

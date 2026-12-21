@@ -284,4 +284,8 @@ if(YAD_BUILD_TESTS)
     add_executable(param_value_test tests/param_value_test.cpp)
     target_link_libraries(param_value_test PRIVATE yad)
     add_test(NAME param_value COMMAND param_value_test)
+
+    add_executable(host_pie_test tests/host_pie_test.cpp)
+    target_link_libraries(host_pie_test PRIVATE yad)
+    add_test(NAME host_pie COMMAND host_pie_test)
 endif()
