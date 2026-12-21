@@ -531,14 +531,15 @@ void NodeExporterParser::processLine(std::string_view line) {
     if (name == "node_time_seconds") { scrapeTimeSec_ = val; return; }
 
     if (name == "node_network_up" || name == "node_network_receive_bytes_total" ||
-        name == "node_network_transmit_bytes_total") {
+        name == "node_network_transmit_bytes_total" || name == "node_network_speed_bytes") {
         std::string_view dev;
         if (!extractLabel(labels, "device", dev) || dev.empty() || dev == "lo") return;
         S::Net *ns = findOrAdd(t.nets, &S::Net::dev, dev);
         if (!ns) return;
         if (name == "node_network_up") { ns->up = (val > 0.5); ns->hasUp = true; }
         else if (name == "node_network_receive_bytes_total") { ns->rxBytes = val; ns->hasRx = true; }
-        else { ns->txBytes = val; ns->hasTx = true; }
+        else if (name == "node_network_transmit_bytes_total") { ns->txBytes = val; ns->hasTx = true; }
+        else if (val > 0.0) { ns->speedBytes = val; }
         return;
     }
 
@@ -711,7 +712,25 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
 
     // Drive power state, disk.<kernel name|serial>.spinning, and throughput,
     // disk.<kernel name|serial>.{rd_bps,wr_bps,max_bps}
+    bool sawWholeDiskIo = false;
+    double maxDiskBps = 0.0;
+    double maxDiskPct = 0.0;
     for (const auto &d : t.disks) {
+        if (d.hasIo) {
+            const std::string_view dev = d.dev.view();
+            const bool isVirtual = dev.substr(0, 4) == "loop" || dev.substr(0, 3) == "ram" ||
+                                   dev.substr(0, 4) == "zram" || dev.substr(0, 2) == "sr" ||
+                                   dev.substr(0, 3) == "nbd";
+            if (!isVirtual && diskOfPartition(dev) == dev) {
+                sawWholeDiskIo = true;
+                const double bps = d.rdBps + d.wrBps;
+                if (bps > maxDiskBps) maxDiskBps = bps;
+                if (d.maxBps > 0.0) {
+                    const double pct = std::clamp((100.0 * bps) / d.maxBps, 0.0, 100.0);
+                    if (pct > maxDiskPct) maxDiskPct = pct;
+                }
+            }
+        }
         for (std::string_view name : {d.dev.view(), d.serial.view()}) {
             if (name.empty()) continue;
             sub.set(pfx, "disk.", name, ".");
@@ -722,6 +741,10 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 out.set(sub("max_bps"), d.maxBps);
             }
         }
+    }
+    if (sawWholeDiskIo) {
+        out.set(k("disk.all_max_bps"), maxDiskBps);
+        out.set(k("disk.all_max_pct"), maxDiskPct);
     }
 
     // Disk sums ("/+/volume1"): each filesystem and each disk once, however many items name it.
@@ -778,6 +801,7 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
     if (driveTempMaxC_ >= 0.0) out.set(k("drives.temp_max"), driveTempMaxC_);
 
     double allNetRxBps = 0.0, allNetTxBps = 0.0;
+    double maxNetBps = 0.0, maxNetPct = 0.0;
     bool allNetUp = false, sawPhysNet = false;
     for (const auto &n : t.nets) {
         sub.set(pfx, "net.", n.dev.view(), ".");
@@ -790,6 +814,11 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
             allNetUp = allNetUp || isUp;
             allNetRxBps += n.rxBps;
             allNetTxBps += n.txBps;
+            const double nicBps = std::max(n.rxBps, n.txBps);
+            if (nicBps > maxNetBps) maxNetBps = nicBps;
+            const double linkBps = (n.speedBytes > 0.0) ? n.speedBytes : 125e6;  // fallback: 1 Gbps
+            const double pct = std::clamp((100.0 * nicBps) / linkBps, 0.0, 100.0);
+            if (pct > maxNetPct) maxNetPct = pct;
         }
         if (n.dev == autoNetDev_.view()) {
             // "auto" alias: the host's main physical interface, for cards that don't know its name.
@@ -804,9 +833,13 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
         out.set(sub("up"), allNetUp);
         out.set(sub("rx_bps"), allNetRxBps);
         out.set(sub("tx_bps"), allNetTxBps);
+        out.set(k("net.all_max_bps"), maxNetBps);
+        out.set(k("net.all_max_pct"), maxNetPct);
     }
 
     if (!t.gpus.empty()) {
+        bool hasGpuMax = false;
+        double gpuMaxPct = 0.0;
         for (const auto &g : t.gpus) {
             sub.set(pfx, "gpu.", g.idx.view(), ".");
             double memPct = -1.0;
@@ -823,6 +856,10 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 out.set(sub("mem_pct"), pct);
                 out.set(sub("mem_used_gb"), usedGb);
                 out.set(sub("mem_total_gb"), totalGb);
+            }
+            if (g.suspended == 0) {
+                if (g.utilPct >= 0.0) { gpuMaxPct = std::max(gpuMaxPct, g.utilPct); hasGpuMax = true; }
+                if (memPct >= 0.0) { gpuMaxPct = std::max(gpuMaxPct, memPct); hasGpuMax = true; }
             }
             if (g.powerW >= 0.0) {
                 out.set(sub("power_w"), g.powerW);
@@ -850,8 +887,15 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 }
             }
         }
+        if (hasGpuMax) out.set(k("gpu.max_pct"), std::clamp(gpuMaxPct, 0.0, 100.0));
     } else {
-        if (gpuUtilPct_ >= 0.0) out.set(k("gpu.util"), gpuUtilPct_);
+        bool hasGpuMax = false;
+        double gpuMaxPct = 0.0;
+        if (gpuUtilPct_ >= 0.0) {
+            out.set(k("gpu.util"), gpuUtilPct_);
+            gpuMaxPct = std::max(gpuMaxPct, gpuUtilPct_);
+            hasGpuMax = true;
+        }
         if (gpuTempC_ >= 0.0) out.set(k("gpu.temp"), gpuTempC_);
 
         if (gpuMemUsedBytes_ >= 0.0 && (gpuMemTotalBytes_ > 0.0 || gpuMemFreeBytes_ >= 0.0)) {
@@ -863,8 +907,11 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
                 out.set(k("gpu.mem_pct"), pct);
                 out.set(k("gpu.mem_used_gb"), usedGb);
                 out.set(k("gpu.mem_total_gb"), totalGb);
+                gpuMaxPct = std::max(gpuMaxPct, pct);
+                hasGpuMax = true;
             }
         }
+        if (hasGpuMax) out.set(k("gpu.max_pct"), std::clamp(gpuMaxPct, 0.0, 100.0));
     }
 }
 

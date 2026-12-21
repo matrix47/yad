@@ -88,6 +88,7 @@ private:
         TextBuf<16> dev;  // IFNAMSIZ
         double rxBytes = 0.0, txBytes = 0.0;
         double rxBps = 0.0, txBps = 0.0;  // set by endPoll
+        double speedBytes = -1.0;         // node_network_speed_bytes (link speed in B/s; <=0 unknown)
         bool hasRx = false, hasTx = false, up = false, hasUp = false;
     };
     struct HwmonChip {
