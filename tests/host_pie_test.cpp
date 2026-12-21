@@ -2,6 +2,7 @@
 // and HostPieCard rendering (title color for ok/problem/disconnected, 5 pie charts, empty 6th slot).
 
 #include "yad/config.hpp"
+#include "yad/exporter_poller.hpp"
 #include "yad/fb.hpp"
 #include "yad/providers.hpp"
 #include "yad/view.hpp"
@@ -65,6 +66,11 @@ static void testProviderMetrics() {
         "node_disk_written_bytes_total{device=\"nvme0n1\"} 0\n"
         "node_disk_read_bytes_total{device=\"loop0\"} 0\n"
         "node_disk_written_bytes_total{device=\"loop0\"} 0\n"
+        "node_disk_info{device=\"dm-0\",rotational=\"0\"} 1\n"
+        "node_disk_read_bytes_total{device=\"dm-0\"} 0\n"
+        "node_disk_written_bytes_total{device=\"dm-0\"} 0\n"
+        "node_disk_read_bytes_total{device=\"md127\"} 0\n"
+        "node_disk_written_bytes_total{device=\"md127\"} 0\n"
         "node_network_up{device=\"eth0\"} 1\n"
         "node_network_speed_bytes{device=\"eth0\"} 125000000\n"
         "node_network_receive_bytes_total{device=\"eth0\"} 0\n"
@@ -88,6 +94,8 @@ static void testProviderMetrics() {
     // - sda (HDD, max 300 MB/s): rd=90MB/s, wr=60MB/s -> 150 MB/s = 50%
     // - sda1 (partition, ignored even if huge)
     // - loop0 (virtual, ignored even if huge)
+    // - dm-0 (LUKS/LVM on nvme0n1: 400 MB/s against a 600 MB/s SSD hint would read 67%) and
+    //   md127 (RAID over member drives): stacked, ignored
     // - nvme0n1 (NVMe, max 4000 MB/s): rd=400MB/s -> 10%
     // - eth0 (125 MB/s link): rx=25 MB/s, tx=50 MB/s -> max=50 MB/s = 40%
     // - wlan0 (unknown speed -> fallback 125 MB/s): rx=10 MB/s -> 8%
@@ -106,6 +114,11 @@ static void testProviderMetrics() {
         "node_disk_written_bytes_total{device=\"nvme0n1\"} 0\n"
         "node_disk_read_bytes_total{device=\"loop0\"} 9000000000\n"
         "node_disk_written_bytes_total{device=\"loop0\"} 0\n"
+        "node_disk_info{device=\"dm-0\",rotational=\"0\"} 1\n"
+        "node_disk_read_bytes_total{device=\"dm-0\"} 800000000\n"
+        "node_disk_written_bytes_total{device=\"dm-0\"} 0\n"
+        "node_disk_read_bytes_total{device=\"md127\"} 9000000000\n"
+        "node_disk_written_bytes_total{device=\"md127\"} 0\n"
         "node_network_up{device=\"eth0\"} 1\n"
         "node_network_speed_bytes{device=\"eth0\"} 125000000\n"
         "node_network_receive_bytes_total{device=\"eth0\"} 50000000\n"
@@ -170,6 +183,52 @@ static void testSystemdIgnore() {
             std::printf("FAIL systemd_ok should be false when non-ignored unit also failed\n");
             ++g_failures;
         }
+    }
+}
+
+static bool hasCollector(const std::string &qs, const char *name) {
+    return qs.find(std::string("collect[]=") + name) != std::string::npos;
+}
+
+static void testHealthExporterCollectors() {
+    const char *json = R"({
+        "rows": [{
+            "height": 48,
+            "columns": [
+                { "width": 48, "card_type": "host_pie",
+                  "card_params": { "source_host": "box", "health_exporter": "local", "health_checks": "btrfs" } },
+                { "width": 48, "card_type": "host_pie",
+                  "card_params": { "source_host": "box2", "health_exporter": "nas", "health_checks": "mdadm" } }
+            ]
+        }]
+    })";
+    DashboardConfig cfg;
+    std::string err;
+    if (!DashboardConfig::loadFromJson(json, cfg, &err)) {
+        std::printf("FAIL config load: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+    // No local sensors: the first exporter ("nas") is the fallback that writes unprefixed keys,
+    // so health_exporter "local" asks it for btrfs; box itself is not asked for health checks.
+    const std::string nas = buildCollectSuffix(cfg, "nas", true, false);
+    const std::string box = buildCollectSuffix(cfg, "box", false, false);
+    if (!hasCollector(nas, "btrfs")) {
+        std::printf("FAIL health_exporter local: fallback exporter not asked for btrfs (%s)\n", nas.c_str());
+        ++g_failures;
+    }
+    if (!hasCollector(nas, "mdadm")) {
+        std::printf("FAIL health_exporter nas: not asked for mdadm (%s)\n", nas.c_str());
+        ++g_failures;
+    }
+    if (hasCollector(box, "btrfs") || !hasCollector(box, "cpu")) {
+        std::printf("FAIL box collectors: %s\n", box.c_str());
+        ++g_failures;
+    }
+    // With local sensors there is no fallback exporter: "local" names none of them.
+    if (hasCollector(buildCollectSuffix(cfg, "nas", false, true), "btrfs")) {
+        std::printf("FAIL health_exporter local with local sensors asked nas for btrfs\n");
+        ++g_failures;
     }
 }
 
@@ -295,6 +354,7 @@ static void testCardRendering() {
 int main() {
     testProviderMetrics();
     testSystemdIgnore();
+    testHealthExporterCollectors();
     testCardRendering();
     if (g_failures > 0) {
         std::printf("%d failure(s)\n", g_failures);

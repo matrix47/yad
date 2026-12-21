@@ -39,6 +39,17 @@ std::string_view columnHost(const ColumnConfig &col) {
     return trimView(p.contains("node_exporter") ? p.getText("node_exporter") : p.getText("source_host"));
 }
 
+// A card's reference to an exporter ("nas", or "" / "local" for the unprefixed keys) names this one.
+// Unprefixed keys come from the default exporter, or the fallback for a board without local sensors.
+bool exporterRefMatches(std::string_view ref,
+                        std::string_view exporterName,
+                        bool isDefaultFallback,
+                        bool hasLocalSys) {
+    const std::string_view name = trimView(exporterName);
+    if (!ref.empty() && !equalsNoCase(ref, "local")) return equalsNoCase(ref, name);
+    return isDefaultFallback || (!hasLocalSys && equalsNoCase(name, "default"));
+}
+
 // Runs for every card on a page switch: compares in place.
 bool columnTargetsExporter(const ColumnConfig &col,
                            std::string_view exporterName,
@@ -54,10 +65,7 @@ bool columnTargetsExporter(const ColumnConfig &col,
     if (haCard && !p.contains("node_exporter") && !p.contains("source_host") && p.getText("source").empty()) {
         return false;
     }
-    const std::string_view host = columnHost(col);
-    const std::string_view name = trimView(exporterName);
-    if (!host.empty() && !equalsNoCase(host, "local")) return equalsNoCase(host, name);
-    return isDefaultFallback || (!hasLocalSys && equalsNoCase(name, "default"));
+    return exporterRefMatches(columnHost(col), exporterName, isDefaultFallback, hasLocalSys);
 }
 
 // The exporter a cpu card reads its temperature from ("temp_exporter"), trimmed; "" for its own.
@@ -72,6 +80,15 @@ std::string_view columnHealthExporter(const ColumnConfig &col) {
     return trimView(col.cardParams.getText("health_exporter"));
 }
 
+// A host_pie card takes its health checks from this exporter by "health_exporter" ("local" included).
+bool columnHealthHere(const ColumnConfig &col,
+                      std::string_view exporterName,
+                      bool isDefaultFallback,
+                      bool hasLocalSys) {
+    const std::string_view healthEx = columnHealthExporter(col);
+    return !healthEx.empty() && exporterRefMatches(healthEx, exporterName, isDefaultFallback, hasLocalSys);
+}
+
 // A card polls this exporter: its own, or the one it takes its temperature / health checks from.
 bool columnUsesExporter(const ColumnConfig &col,
                         std::string_view exporterName,
@@ -80,10 +97,11 @@ bool columnUsesExporter(const ColumnConfig &col,
     const std::string_view name = trimView(exporterName);
     const std::string_view tempEx = columnTempExporter(col);
     if (!tempEx.empty() && equalsNoCase(tempEx, name)) return true;
-    const std::string_view healthEx = columnHealthExporter(col);
-    if (!healthEx.empty() && equalsNoCase(healthEx, name)) return true;
+    if (columnHealthHere(col, exporterName, isDefaultFallback, hasLocalSys)) return true;
     return columnTargetsExporter(col, exporterName, isDefaultFallback, hasLocalSys);
 }
+
+}  // namespace
 
 std::string buildCollectSuffix(const DashboardConfig &cfg,
                                const std::string &exporterName,
@@ -110,7 +128,7 @@ std::string buildCollectSuffix(const DashboardConfig &cfg,
                 const std::string_view tempEx = columnTempExporter(col);
                 const bool tempHere = !tempEx.empty() && equalsNoCase(tempEx, trimView(exporterName));
                 const std::string_view healthEx = columnHealthExporter(col);
-                const bool healthHere = !healthEx.empty() && equalsNoCase(healthEx, trimView(exporterName));
+                const bool healthHere = columnHealthHere(col, exporterName, isDefaultFallback, hasLocalSys);
                 auto applyHealthChecks = [&](const ParamMap &p) {
                     const std::string checks = trimLower(p.getString("health_checks", "systemd,btrfs,md,volt"));
                     forEachSplit(checks, ",+", [&](std::string_view item) {
@@ -221,6 +239,8 @@ std::string buildCollectSuffix(const DashboardConfig &cfg,
     if (needMd) add("mdadm");
     return qs;
 }
+
+namespace {
 
 // The disk spec of a card that sums disks ("disk": "/+/mnt/data", "source": "disk.a+b.used_pct"),
 // with the host prefix `pfx` removed; empty for any other card.

@@ -16,6 +16,12 @@
 
 namespace yad {
 
+// The "?collect[]=..." query for one exporter: the node_exporter collectors its cards need.
+std::string buildCollectSuffix(const DashboardConfig &cfg,
+                               const std::string &exporterName,
+                               bool isDefaultFallback,
+                               bool hasLocalSys);
+
 // One exporter's numbers; the texts stay valid until the next step().
 struct ExporterDiag {
     const char *name = "";

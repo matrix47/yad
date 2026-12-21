@@ -735,9 +735,12 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
     for (const auto &d : t.disks) {
         if (d.hasIo) {
             const std::string_view dev = d.dev.view();
+            // Virtual devices, and stacked ones (md RAID, device-mapper / LVM / LUKS) whose member
+            // drives are counted already: their nominal max would misjudge the drives beneath.
             const bool isVirtual = dev.substr(0, 4) == "loop" || dev.substr(0, 3) == "ram" ||
                                    dev.substr(0, 4) == "zram" || dev.substr(0, 2) == "sr" ||
-                                   dev.substr(0, 3) == "nbd";
+                                   dev.substr(0, 3) == "nbd" || dev.substr(0, 2) == "md" ||
+                                   dev.substr(0, 3) == "dm-" || dev.find('/') != std::string_view::npos;
             if (!isVirtual && diskOfPartition(dev) == dev) {
                 sawWholeDiskIo = true;
                 const double bps = d.rdBps + d.wrBps;
