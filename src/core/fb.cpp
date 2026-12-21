@@ -362,6 +362,82 @@ void Framebuffer::fillCircle(float cx, float cy, float radius, Color c) {
     }
 }
 
+void Framebuffer::fillPie(float cx, float cy, float radius, float frac, Color bg, Color fg) {
+    if (radius <= 0.0f || clip_.empty()) return;
+    const bool hasBg = bg.valid && bg.a > 0;
+    const bool hasFg = fg.valid && fg.a > 0;
+    if (!hasBg && !hasFg) return;
+
+    frac = std::clamp(frac, 0.0f, 1.0f);
+    if (frac <= 0.0f) {
+        if (hasBg) fillCircle(cx, cy, radius, bg);
+        return;
+    }
+    if (frac >= 1.0f) {
+        if (hasFg) fillCircle(cx, cy, radius, fg);
+        return;
+    }
+
+    const int x0 = std::max(clip_.x, static_cast<int>(std::floor(cx - radius - 1.0f)));
+    const int y0 = std::max(clip_.y, static_cast<int>(std::floor(cy - radius - 1.0f)));
+    const int x1 = std::min(clip_.x + clip_.w - 1, static_cast<int>(std::ceil(cx + radius + 1.0f)));
+    const int y1 = std::min(clip_.y + clip_.h - 1, static_cast<int>(std::ceil(cy + radius + 1.0f)));
+    if (x0 > x1 || y0 > y1) return;
+
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    const float sweep = frac * kTwoPi;
+    const float cosS = std::cos(sweep);
+    const float sinS = std::sin(sweep);
+    const bool reflex = frac > 0.5f;
+
+    const float inR = std::max(0.0f, radius - 0.5f);
+    const float outR = radius + 0.5f;
+    const float inR2 = inR * inR;
+    const float outR2 = outR * outR;
+
+    const float bgA = hasBg ? static_cast<float>(bg.a) : 0.0f;
+    const float fgA = hasFg ? static_cast<float>(fg.a) : 0.0f;
+
+    for (int y = y0; y <= y1; ++y) {
+        const float dy = (static_cast<float>(y) + 0.5f) - cy;
+        const float dy2 = dy * dy;
+        for (int x = x0; x <= x1; ++x) {
+            const float dx = (static_cast<float>(x) + 0.5f) - cx;
+            const float dist2 = dx * dx + dy2;
+            if (dist2 >= outR2) continue;
+
+            const float dist = std::sqrt(dist2);
+            const float cCov = (dist2 <= inR2) ? 1.0f : std::clamp(outR - dist, 0.0f, 1.0f);
+            // Exact signed distance to the two half-line rays starting at (cx, cy):
+            // ray 0 at 12 o'clock is (0, -1); ray 1 at `sweep` is (sinS, -cosS).
+            // Points behind a ray measure distance to the origin (not the infinite line),
+            // preventing a thin vertical leak down to 6 o'clock when frac is near 0 or 1.
+            const float s0 = dx;
+            const float s1 = -dx * cosS - dy * sinS;
+            const bool inside = reflex ? (s0 >= 0.0f || s1 >= 0.0f) : (s0 >= 0.0f && s1 >= 0.0f);
+            const float t0 = -dy;
+            const float t1 = dx * sinS - dy * cosS;
+            const float d0 = (t0 >= 0.0f) ? std::fabs(s0) : dist;
+            const float d1 = (t1 >= 0.0f) ? std::fabs(s1) : dist;
+            const float edgeDist = std::min(d0, d1);
+            const float wCov = std::clamp((inside ? edgeDist : -edgeDist) + 0.5f, 0.0f, 1.0f);
+
+            const float wBg = (1.0f - wCov) * bgA;
+            const float wFg = wCov * fgA;
+            const float wSum = wBg + wFg;
+            if (wSum <= 0.0f) continue;
+
+            const uint8_t a = static_cast<uint8_t>(std::clamp(wSum * cCov + 0.5f, 0.0f, 255.0f));
+            if (a == 0) continue;
+            const float inv = 1.0f / wSum;
+            const uint8_t r = static_cast<uint8_t>(std::clamp((bg.r * wBg + fg.r * wFg) * inv + 0.5f, 0.0f, 255.0f));
+            const uint8_t g = static_cast<uint8_t>(std::clamp((bg.g * wBg + fg.g * wFg) * inv + 0.5f, 0.0f, 255.0f));
+            const uint8_t b = static_cast<uint8_t>(std::clamp((bg.b * wBg + fg.b * wFg) * inv + 0.5f, 0.0f, 255.0f));
+            blendUnchecked(x, y, r, g, b, a);
+        }
+    }
+}
+
 static void computeTargetSpanSizes(const NinePatchSpan *spans, int count, int targetTotal, int *sizes) {
     int fixedTotal = 0;
     int stretchSrcTotal = 0;

@@ -63,6 +63,9 @@ public:
     void blendPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a);
     void fillRect(const Rect &r, Color c);
     void fillCircle(float cx, float cy, float radius, Color c);
+    // Filled pie chart centred at (cx, cy): background disc `bg`, clockwise wedge from 12 o'clock
+    // covering `frac` in [0, 1] drawn in `fg`. Anti-aliased on outer and wedge edges.
+    void fillPie(float cx, float cy, float radius, float frac, Color bg, Color fg);
     void drawNinePatch(const Rect &r, const NinePatchAsset &np);
     void drawIcon(int x, int y, const IconAsset &icon, Color tint);
     // Opaque copy of an RGB565 image (srcStride in pixels) with its top-left at (x, y), clipped.
