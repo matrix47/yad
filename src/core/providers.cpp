@@ -253,6 +253,8 @@ void NodeExporterParser::beginPoll(NodeExporterScratch *scratch) {
     btrfsErrors_ = 0.0;
     sawSystemdFailed_ = false;
     systemdFailed_ = 0.0;
+    sawSystemdUnitState_ = false;
+    systemdUnexpectedFailed_ = 0.0;
     sawMd_ = false;
     mdDegraded_ = mdFailed_ = mdActive_ = mdRequired_ = 0.0;
     bootTimeSec_ = -1.0;
@@ -512,6 +514,21 @@ void NodeExporterParser::processLine(std::string_view line) {
         if (extractLabel(labels, "state", state) && state == "failed") {
             sawSystemdFailed_ = true;
             systemdFailed_ = val;
+        }
+        return;
+    }
+
+    if (name == "node_systemd_unit_state") {
+        if (systemdIgnore_.empty()) return;
+        std::string_view state, unit;
+        if (extractLabel(labels, "state", state) && state == "failed" &&
+            extractLabel(labels, "name", unit)) {
+            sawSystemdUnitState_ = true;
+            if (val > 0.5) {
+                const bool ignored = std::any_of(systemdIgnore_.begin(), systemdIgnore_.end(),
+                                                 [&](const std::string &u) { return u == unit; });
+                if (!ignored) systemdUnexpectedFailed_ += 1.0;
+            }
         }
         return;
     }
@@ -785,7 +802,9 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
     if (sawBtrfs_) {
         out.set(k("health.btrfs_ok"), btrfsErrors_ < 0.5);
     }
-    if (sawSystemdFailed_) {
+    if (!systemdIgnore_.empty() && sawSystemdUnitState_) {
+        out.set(k("health.systemd_ok"), systemdUnexpectedFailed_ < 0.5);
+    } else if (sawSystemdFailed_) {
         out.set(k("health.systemd_ok"), systemdFailed_ < 0.5);
     }
     if (sawMd_) {

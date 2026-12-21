@@ -186,6 +186,7 @@ struct NodeExporterTarget {
     bool tlsVerify = true;
     double cpuFreqGhz = 0.0;    // shown with load when the host reports no CPU frequency (fixed-clock CPUs)
     double loadBaseline = 0.0;  // subtracted from load: idle hosts whose kernel threads always count as load
+    std::vector<std::string> systemdIgnore;  // failed systemd unit names treated as expected
 };
 
 // ColumnConfig, RowConfig and PageConfig are emitted field by field (in declaration order)

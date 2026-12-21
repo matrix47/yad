@@ -134,6 +134,8 @@ public:
     void setFallbackCpuFreqHz(double hz) { fallbackCpuFreqHz_ = hz; }
     // Load that is always there on an idle host (e.g. kernel threads asleep in D state), subtracted from load.
     void setLoadBaseline(double load) { loadBaseline_ = load; }
+    // Failed systemd unit names ignored when computing health.systemd_ok (uses node_systemd_unit_state).
+    void setSystemdIgnore(std::vector<std::string> units) { systemdIgnore_ = std::move(units); }
     // Disk sums the cards show for this host (see DiskSum): kept across polls.
     void setDiskSums(std::vector<DiskSum> sums) { diskSums_ = std::move(sums); }
     // Room for a host's history (network and disk counters), made now.
@@ -206,6 +208,9 @@ private:
     double btrfsErrors_ = 0.0;
     bool sawSystemdFailed_ = false;
     double systemdFailed_ = 0.0;
+    bool sawSystemdUnitState_ = false;
+    double systemdUnexpectedFailed_ = 0.0;
+    std::vector<std::string> systemdIgnore_;
     // Linux md RAID (node_md_*), summed over all arrays.
     bool sawMd_ = false;
     double mdDegraded_ = 0.0;

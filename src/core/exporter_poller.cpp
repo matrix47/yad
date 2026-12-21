@@ -301,6 +301,7 @@ void ExporterPoller::configure(IPlatform &platform,
         job->staged.useKeys((pfx.empty() || isDefaultFallback) ? keys : keySubset(keys, pfx));
         job->parser.setFallbackCpuFreqHz(t.cpuFreqGhz * 1e9);
         job->parser.setLoadBaseline(t.loadBaseline);
+        job->parser.setSystemdIgnore(t.systemdIgnore);
         job->diskSums = collectDiskSums(cfg, pfx, [&](const ColumnConfig &col) {
             return columnTargetsExporter(col, t.name, isDefaultFallback, hasLocalSys);
         });

@@ -318,6 +318,14 @@ static void parseNodeExporters(const json::Value &ne, std::vector<NodeExporterTa
         if (const json::Value b = obj.get("load_baseline"); b.isNumber() && b.number() > 0.0) {
             t.loadBaseline = b.number();
         }
+        if (const json::Value ig = obj.get("systemd_ignore"); ig.isArray()) {
+            ig.forEachItem([&](const json::Value &it) {
+                if (it.isString()) {
+                    std::string s = jsonUnescape(it);
+                    if (!s.empty()) t.systemdIgnore.push_back(std::move(s));
+                }
+            });
+        }
     };
 
     // Legacy object form: { "poll_ms": 2000, "urls": [...] }
