@@ -91,14 +91,14 @@ static void testProviderMetrics() {
     feed(p, m0, 100.0, s);
 
     // 2s later:
-    // - sda (HDD, max 300 MB/s): rd=90MB/s, wr=60MB/s -> 150 MB/s = 50%
+    // - sda (HDD, max 75 MB/s): rd=30MB/s, wr=15MB/s -> 45 MB/s = 60%
     // - sda1 (partition, ignored even if huge)
     // - loop0 (virtual, ignored even if huge)
-    // - dm-0 (LUKS/LVM on nvme0n1: 400 MB/s against a 600 MB/s SSD hint would read 67%) and
+    // - dm-0 (LUKS/LVM on nvme0n1: 400 MB/s against a 150 MB/s SSD hint would read 100%) and
     //   md127 (RAID over member drives): stacked, ignored
-    // - nvme0n1 (NVMe, max 4000 MB/s): rd=400MB/s -> 10%
+    // - nvme0n1 (NVMe, max 300 MB/s): rd=150MB/s -> 50% (the highest throughput, not the highest %)
     // - eth0 (125 MB/s link): rx=25 MB/s, tx=50 MB/s -> max=50 MB/s = 40%
-    // - wlan0 (unknown speed -> fallback 125 MB/s): rx=10 MB/s -> 8%
+    // - wlan0 (Wi-Fi -> 300 Mbit/s = 37.5 MB/s): rx=30 MB/s -> 80%, the max of all adapters
     // - docker0 (virtual, ignored even if huge)
     // - gpu 0 suspended (ignored), gpu 1 util=40%, mem=60% -> max=60%
     const char *m1 =
@@ -106,11 +106,11 @@ static void testProviderMetrics() {
         "node_cpu_seconds_total{cpu=\"0\",mode=\"idle\"} 101\n"
         "node_disk_info{device=\"sda\",rotational=\"1\"} 1\n"
         "node_disk_info{device=\"nvme0n1\",rotational=\"0\"} 1\n"
-        "node_disk_read_bytes_total{device=\"sda\"} 180000000\n"
-        "node_disk_written_bytes_total{device=\"sda\"} 120000000\n"
+        "node_disk_read_bytes_total{device=\"sda\"} 60000000\n"
+        "node_disk_written_bytes_total{device=\"sda\"} 30000000\n"
         "node_disk_read_bytes_total{device=\"sda1\"} 9000000000\n"
         "node_disk_written_bytes_total{device=\"sda1\"} 0\n"
-        "node_disk_read_bytes_total{device=\"nvme0n1\"} 800000000\n"
+        "node_disk_read_bytes_total{device=\"nvme0n1\"} 300000000\n"
         "node_disk_written_bytes_total{device=\"nvme0n1\"} 0\n"
         "node_disk_read_bytes_total{device=\"loop0\"} 9000000000\n"
         "node_disk_written_bytes_total{device=\"loop0\"} 0\n"
@@ -125,7 +125,7 @@ static void testProviderMetrics() {
         "node_network_transmit_bytes_total{device=\"eth0\"} 100000000\n"
         "node_network_up{device=\"wlan0\"} 1\n"
         "node_network_speed_bytes{device=\"wlan0\"} -1\n"
-        "node_network_receive_bytes_total{device=\"wlan0\"} 20000000\n"
+        "node_network_receive_bytes_total{device=\"wlan0\"} 60000000\n"
         "node_network_transmit_bytes_total{device=\"wlan0\"} 0\n"
         "node_network_up{device=\"docker0\"} 1\n"
         "node_network_receive_bytes_total{device=\"docker0\"} 9000000000\n"
@@ -138,10 +138,10 @@ static void testProviderMetrics() {
         "node_gpu_memory_total_bytes{gpu=\"1\"} 1000\n";
     feed(p, m1, 102.0, s);
 
-    expectNum(s, "nas.disk.all_max_bps", 400e6);
-    expectNum(s, "nas.disk.all_max_pct", 50.0);
+    expectNum(s, "nas.disk.all_max_bps", 150e6);
+    expectNum(s, "nas.disk.all_max_pct", 60.0);
     expectNum(s, "nas.net.all_max_bps", 50e6);
-    expectNum(s, "nas.net.all_max_pct", 40.0);
+    expectNum(s, "nas.net.all_max_pct", 80.0);
     expectNum(s, "nas.gpu.max_pct", 60.0);
 }
 

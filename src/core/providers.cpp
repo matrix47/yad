@@ -77,10 +77,12 @@ std::string_view diskOfPartition(std::string_view dev) {
     return dev.substr(0, end);
 }
 
+// Throughput (bytes/s) at which a drive counts as fully busy: what it sustains under a real
+// workload rather than its sequential peak.
 double diskMaxBpsHint(std::string_view dev, bool rotational) {
-    if (rotational) return 300e6;
-    if (dev.substr(0, 4) == "nvme") return 4000e6;
-    return 600e6;
+    if (rotational) return 75e6;                   // HDD
+    if (dev.substr(0, 4) == "nvme") return 300e6;  // NVMe SSD
+    return 150e6;                                  // SATA SSD, SD / eMMC, USB
 }
 
 static bool extractLabel(std::string_view labels, std::string_view key, std::string_view &outVal) {
@@ -838,7 +840,10 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
             allNetTxBps += n.txBps;
             const double nicBps = std::max(n.rxBps, n.txBps);
             if (nicBps > maxNetBps) maxNetBps = nicBps;
-            const double linkBps = (n.speedBytes > 0.0) ? n.speedBytes : 125e6;  // fallback: 1 Gbps
+            // Wi-Fi (wlan0, wlp3s0, ...): 300 Mbit/s is full activity whatever rate the driver
+            // reports; wired links use their negotiated speed, else 1 Gbps.
+            const bool isWifi = n.dev.view().substr(0, 2) == "wl";
+            const double linkBps = isWifi ? 37.5e6 : (n.speedBytes > 0.0) ? n.speedBytes : 125e6;
             const double pct = std::clamp((100.0 * nicBps) / linkBps, 0.0, 100.0);
             if (pct > maxNetPct) maxNetPct = pct;
         }
