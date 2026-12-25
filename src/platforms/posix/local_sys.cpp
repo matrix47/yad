@@ -208,14 +208,17 @@ public:
     LinuxLocalSysProvider() {
         cpuTempPath_ = findCpuTempPath();
         nvidiaPci_ = findNvidiaPciAddress();
-        if (!nvidiaPci_.empty()) nvidiaPowerPath_ = "/sys/bus/pci/devices/" + nvidiaPci_ + "/power/runtime_status";
+        if (!nvidiaPci_.empty()) {
+            nvidiaPowerPath_ = "/sys/bus/pci/devices/" + nvidiaPci_ + "/power/runtime_status";
+            nvidiaControlPath_ = "/sys/bus/pci/devices/" + nvidiaPci_ + "/power/control";
+        }
         lastNetTime_ = std::chrono::steady_clock::now();
         Snapshot warmup;
         sample(warmup);
     }
 
     ~LinuxLocalSysProvider() override {
-        if (nvmlReady_ && fnShutdown_) fnShutdown_();
+        closeNvml();
         if (nvmlHandle_) ::dlclose(nvmlHandle_);
     }
 
@@ -251,12 +254,25 @@ private:
         fnGetMem_ = reinterpret_cast<int (*)(void *, void *)>(::dlsym(nvmlHandle_, "nvmlDeviceGetMemoryInfo"));
         fnGetTemp_ = reinterpret_cast<int (*)(void *, int, unsigned int *)>(::dlsym(nvmlHandle_, "nvmlDeviceGetTemperature"));
 
-        if (fnInit_ && fnGetHandle_ && fnGetUtil_ && fnInit_() == 0) {
+        nvmlReady_ = fnInit_ && fnShutdown_ && fnGetHandle_ && fnGetUtil_ && openNvml();
+    }
+
+    bool openNvml() {
+        if (nvmlOpen_) return true;
+        nvmlDev_ = nullptr;
+        if (fnInit_() == 0) {
             // The device whose power state is watched, else the first one.
             const bool byPci = fnGetHandleByPci_ && !nvidiaPci_.empty() &&
                                fnGetHandleByPci_(nvidiaPci_.c_str(), &nvmlDev_) == 0 && nvmlDev_ != nullptr;
-            if (byPci || (fnGetHandle_(0, &nvmlDev_) == 0 && nvmlDev_ != nullptr)) nvmlReady_ = true;
+            nvmlOpen_ = byPci || (fnGetHandle_(0, &nvmlDev_) == 0 && nvmlDev_ != nullptr);
+            if (!nvmlOpen_) fnShutdown_();
         }
+        return nvmlOpen_;
+    }
+
+    void closeNvml() {
+        if (nvmlOpen_) fnShutdown_();
+        nvmlOpen_ = false;
     }
 
     void sampleCpu(Snapshot &out) {
@@ -396,6 +412,13 @@ private:
                std::strcmp(st, "resuming") == 0;
     }
 
+    // Whether the kernel may ever suspend it ("on", the usual setting on desktops: never).
+    bool nvidiaMaySuspend() const {
+        if (nvidiaControlPath_.empty()) return false;
+        char control[16];
+        return std::strcmp(readFirstLine(nvidiaControlPath_.c_str(), control), "auto") == 0;
+    }
+
     void sampleGpu(Snapshot &out) {
         // Before anything touches NVML: nvmlInit() alone wakes a suspended GPU.
         if (nvidiaSuspended()) {
@@ -416,9 +439,14 @@ private:
         if (nvmlReady_) {
             const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::steady_clock::now().time_since_epoch()).count());
-            if (gpuGate_.mayQuery(nowMs)) {
-                queryNvml();
+            const bool maySuspend = nvidiaMaySuspend();
+            if (!maySuspend || gpuGate_.mayQuery(nowMs)) {
+                if (openNvml()) queryNvml();
+                else lastGpu_ = GpuSample();
                 gpuGate_.onQueried(lastGpu_.utilPct, nowMs);
+                // Close NVML while the GPU is still awake: closing it later, or just exiting with
+                // it open, would wake a suspended GPU.
+                if (maySuspend && !gpuGate_.mayQuery(nowMs)) closeNvml();
             }
             out.set("gpu.present", true);
             if (lastGpu_.utilPct >= 0.0) out.set("gpu.util", lastGpu_.utilPct);
@@ -908,6 +936,7 @@ private:
 
     std::string nvidiaPci_;        // "0000:01:00.0"; empty without an NVIDIA GPU
     std::string nvidiaPowerPath_;  // its power/runtime_status
+    std::string nvidiaControlPath_;  // its power/control
     GpuPollGate gpuGate_;
     // What NVML last said (negative: not reported); shown while the gate is closed.
     struct GpuSample {
@@ -917,7 +946,8 @@ private:
 
     void *nvmlHandle_ = nullptr;
     bool nvmlAttempted_ = false;
-    bool nvmlReady_ = false;
+    bool nvmlReady_ = false;  // NVML works here (it opened once)
+    bool nvmlOpen_ = false;
     void *nvmlDev_ = nullptr;
     int (*fnInit_)() = nullptr;
     int (*fnShutdown_)() = nullptr;

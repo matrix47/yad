@@ -115,9 +115,10 @@ host prefix (`matrix.mem.detail`). Any other key shows its value as is.
 A laptop's NVIDIA GPU that Linux has powered down (runtime suspend) shows as `off`, from the
 `gpu.suspended` key; node_exporter hosts publish it from `node_gpu_suspended`. The local provider
 reads that state from sysfs and leaves NVML alone while the GPU sleeps, since any NVML call would wake
-it. Polling would also keep an idle GPU awake, so after 5 s at 5% load or less the local provider
-stops querying it for 40 s, then 80 s at a time; meanwhile the last values stay on screen, so new
-load on a GPU that never went to sleep can take that long to show.
+it. Polling would also keep an idle GPU awake, so if Linux may suspend it (`power/control` is `auto`),
+after 5 s at 5% load or less the local provider closes NVML and stops querying for 40 s, then 80 s at a
+time; meanwhile the last values stay on screen, so new load on a GPU that never went to sleep can take
+that long to show.
 
 The snapshot holds only numbers and bools. Home Assistant states come in as `ha.<entity>`: a number
 (`21.5`), a bool (`on`/`off`), or an empty value for `unavailable` and other text, which a
