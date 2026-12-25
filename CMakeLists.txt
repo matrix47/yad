@@ -288,4 +288,7 @@ if(YAD_BUILD_TESTS)
     add_executable(host_pie_test tests/host_pie_test.cpp)
     target_link_libraries(host_pie_test PRIVATE yad)
     add_test(NAME host_pie COMMAND host_pie_test)
+
+    add_executable(gpu_poll_gate_test tests/gpu_poll_gate_test.cpp)
+    add_test(NAME gpu_poll_gate COMMAND gpu_poll_gate_test)
 endif()

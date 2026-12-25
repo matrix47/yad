@@ -1,0 +1,45 @@
+{
+  "plugin": {
+    "id": "panel_cpu_gpu",
+    "name": "CPU + GPU panel strip"
+  },
+  "refresh_ms": 1000,
+  "theme": {
+    "background": "#0a0f16",
+    "foreground": "#e6edf3",
+    "muted": "#7d8fa3",
+    "accent": "#00a5db",
+    "font_family": "Terminus",
+    "font_size": 18,
+    "font_hinting": "none",
+    "outer_margin": 0,
+    "row_gap": 0,
+    "default_ninepatch": ":/dashboard/frames/compact.9.png"
+  },
+  "rows": [
+    {
+      "height": 56,
+      "gap": 0,
+      "columns": [
+        {
+          "width": "50%",
+          "card_type": "btop_bar",
+          "card_params": {
+            "source": "cpu.total",
+            "detail_source": "cpu.detail",
+            "label": "CPU"
+          }
+        },
+        {
+          "width": "50%",
+          "card_type": "btop_bar",
+          "card_params": {
+            "source": "gpu.util",
+            "detail_source": "gpu.detail",
+            "label": "GPU"
+          }
+        }
+      ]
+    }
+  ]
+}

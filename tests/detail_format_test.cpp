@@ -58,6 +58,16 @@ int main() {
     expect(s, "nogpu.gpu.detail", "N/A");
     expect(s, "nogpu.gpu.mem_detail", "N/A");
 
+    // a suspended GPU is "off", whatever stale or zero numbers come with it; awake it is not
+    s.set("rtd3.gpu.present", true);
+    s.set("rtd3.gpu.suspended", true);
+    s.set("rtd3.gpu.util", 0.0);
+    expect(s, "rtd3.gpu.detail", "off");
+    expect(s, "rtd3.gpu.mem_detail", "off");
+    expect(s, "rtd3.gpu.power_detail", "off");
+    s.set("rtd3.gpu.suspended", false);
+    expect(s, "rtd3.gpu.detail", "0%");
+
     // load and CPU clock
     s.set("load.1m", 0.594);
     expect(s, "load.detail", "0.59");
@@ -134,7 +144,9 @@ int main() {
     expectInputs("load.detail", {"load.1m", "cpu.freq_hz"});
     expectInputs("mem.detail", {"mem.used_gb", "mem.total_gb"});
     expectInputs("disk./volume1.detail", {"disk./volume1.used_gb", "disk./volume1.total_gb"});
-    expectInputs("gpu.0.power_detail", {"gpu.0.power_w", "gpu.0.power_limit_w"});
+    expectInputs("gpu.0.power_detail", {"gpu.0.power_w", "gpu.0.power_limit_w", "gpu.0.suspended"});
+    expectInputs("cpu.detail", {"cpu.total", "cpu.temp", "cpu.present"});
+    expectInputs("gpu.detail", {"gpu.util", "gpu.temp", "gpu.present", "gpu.suspended"});
     expectInputs("sys.uptime", {"sys.uptime_s"});
     expectInputs("health.md", {"health.md_active", "health.md_required"});
     if (detailInputs("health.md_ok") || detailInputs("cpu.total")) {

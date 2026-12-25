@@ -901,6 +901,7 @@ void NodeExporterParser::writeMetrics(std::string_view pfx, double cpuPct, Snaps
             if (g.fanPct >= 0.0) out.set(sub("fan_pct"), g.fanPct);
 
             if (g.idx == "0") {
+                out.set(k("gpu.suspended"), g.suspended != 0);
                 if (g.utilPct >= 0.0) out.set(k("gpu.util"), g.utilPct);
                 if (g.tempC >= 0.0) out.set(k("gpu.temp"), g.tempC);
                 if (g.memUsedBytes >= 0.0 && g.memTotalBytes > 0.0) {

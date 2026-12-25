@@ -85,6 +85,9 @@ The bar under a `btop_bar` card (`"show_bar": true`) shows the current value. `b
 card at once, e.g. `"theme": { "bar_style": "gradient", "bar_height": 4 }`; a card's own value wins.
 A `color` on the card replaces the thermal colours in every style.
 
+Text is `font_size` px, on the card or in `theme` (12, 14, 16, 18, 20 or 24; other values use the
+nearest).
+
 ## Host status sources
 
 Besides `cpu.*`, `load.*`, `mem.*`, `swap.*`, `gpu.*`, `net.*` and `disk.*`, node_exporter hosts publish:
@@ -106,8 +109,15 @@ Detail lines are not published as text: providers publish numbers and the card f
 (`include/yad/detail_format.hpp`). `detail_source` names it like a key: `cpu.detail` and
 `gpu[.<n>].detail` (`12% 54°C`), `load.detail` (`0.59 4.2G`, from `load.1m` and `cpu.freq_hz`),
 `mem.detail`, `swap.detail`, `disk[.<item>].detail` and `gpu[.<n>].mem_detail` (`3.2/16G`),
-`gpu[.<n>].power_detail` (`180/320W`), `sys.uptime`, `drives.temp_detail` and `health.md`, each with an optional
+`gpu[.<n>].power_detail` (`180/320W`; all three read `off` while the GPU is suspended), `sys.uptime`, `drives.temp_detail` and `health.md`, each with an optional
 host prefix (`matrix.mem.detail`). Any other key shows its value as is.
+
+A laptop's NVIDIA GPU that Linux has powered down (runtime suspend) shows as `off`, from the
+`gpu.suspended` key; node_exporter hosts publish it from `node_gpu_suspended`. The local provider
+reads that state from sysfs and leaves NVML alone while the GPU sleeps, since any NVML call would wake
+it. Polling would also keep an idle GPU awake, so after 5 s at 5% load or less the local provider
+stops querying it for 40 s, then 80 s at a time; meanwhile the last values stay on screen, so new
+load on a GPU that never went to sleep can take that long to show.
 
 The snapshot holds only numbers and bools. Home Assistant states come in as `ha.<entity>`: a number
 (`21.5`), a bool (`on`/`off`), or an empty value for `unavailable` and other text, which a
@@ -277,7 +287,8 @@ Sizing and settings are the Plasma applet's: in a **deskbar** or vertical panel 
 full panel width (every row of a deskbar, e.g. 6 rows × 42 px = 252 px) and is as tall as the
 configured height; in a horizontal panel it is the configured width. Properties (right click) sets the
 dashboard JSON, height, width, pixel scale and local sensors, saved in
-`~/.config/xfce4/panel/yad-dashboard-<id>.rc`. Click as on the touch screen, scroll to switch pages,
+`~/.config/xfce4/panel/yad-dashboard-<id>.rc`. For a small CPU + GPU strip set the config to
+`assets/configs/panel_cpu_gpu.json` and the height to 56. Click as on the touch screen, scroll to switch pages,
 or use the right-click menu. The JSON is reloaded when it changes.
 
 ## PipeWire errors (`pipewire_errors`)

@@ -94,6 +94,7 @@ bool prepareDetail(std::string_view key, DetailLine &out) {
             add(s.value);
             add("temp");
             add("present");
+            if (isGpuBase(s.base)) add("suspended");
             break;
         case Kind::Load:
             add("1m");
@@ -110,10 +111,12 @@ bool prepareDetail(std::string_view key, DetailLine &out) {
             add("mem_used_gb");
             add("mem_total_gb");
             add("present");
+            add("suspended");
             break;
         case Kind::Power:
             add("power_w");
             add("power_limit_w");
+            add("suspended");
             break;
         case Kind::Uptime: add("uptime_s"); break;
         case Kind::DriveTemp: add("temp_max"); break;
@@ -143,7 +146,7 @@ void formatCapacityGiB(char *buf, size_t n, double usedGb, double totalGb) {
     else std::snprintf(buf, n, "%.1f/%.1fG", usedGb, totalGb);
 }
 
-bool formatDetailValues(int lineKind, const SnapshotValue *const values[3], char *buf, size_t n) {
+bool formatDetailValues(int lineKind, const SnapshotValue *const values[DetailLine::kMaxInputs], char *buf, size_t n) {
     if (n == 0) return false;
     buf[0] = '\0';
     const Kind kind = static_cast<Kind>(lineKind);
@@ -155,11 +158,17 @@ bool formatDetailValues(int lineKind, const SnapshotValue *const values[3], char
     };
     // A provider that knows there is no such device says so with "<base>present" = false.
     auto absent = [&](int i) { return values[i] && !values[i]->asBool(true); };
+    // A GPU powered down to save energy: "<base>suspended" = true.
+    auto suspended = [&](int i) { return values[i] && values[i]->asBool(false); };
 
     switch (kind) {
         case Kind::PctTemp: {
             if (absent(2)) {
                 std::snprintf(buf, n, "N/A");
+                return true;
+            }
+            if (suspended(3)) {
+                std::snprintf(buf, n, "off");
                 return true;
             }
             double v = 0.0, t = 0.0;
@@ -208,12 +217,20 @@ bool formatDetailValues(int lineKind, const SnapshotValue *const values[3], char
                 std::snprintf(buf, n, "N/A");
                 return true;
             }
+            if (suspended(3)) {
+                std::snprintf(buf, n, "off");
+                return true;
+            }
             double used = 0.0, total = 0.0;
             if (!num(0, used) || !num(1, total) || total <= 0.0) return false;
             std::snprintf(buf, n, "%.1f/%.0fG", used, total);
             return true;
         }
         case Kind::Power: {
+            if (suspended(2)) {
+                std::snprintf(buf, n, "off");
+                return true;
+            }
             double w = 0.0, limit = 0.0;
             if (!num(0, w)) return false;
             if (num(1, limit) && limit > 0.0) std::snprintf(buf, n, "%.0f/%.0fW", w, limit);
@@ -250,7 +267,7 @@ bool formatDetail(const Snapshot &snap, std::string_view key, char *buf, size_t 
     if (n > 0) buf[0] = '\0';
     DetailLine line;
     if (!prepareDetail(key, line)) return false;
-    const SnapshotValue *values[3] = {nullptr, nullptr, nullptr};
+    const SnapshotValue *values[DetailLine::kMaxInputs] = {};
     for (int i = 0; i < line.count; ++i) values[i] = snap.find(line.key(i));
     return formatDetailValues(line.kind, values, buf, n);
 }

@@ -530,7 +530,8 @@ struct BtopBarCard : CardState {
     KeyId seqKey = -1;
     KeyId detailKey = -1;
     int detailKind = 0;  // a detail line (DetailLine::kind), formatted from detailInputs
-    KeyId detailInputs[3] = {-1, -1, -1};
+    KeyId detailInputs[DetailLine::kMaxInputs] = {-1, -1, -1, -1};
+    KeyId suspendedKey = -1;  // a GPU detail line's "suspended" input
     std::string_view unit;
     bool unitIsPct = true;
     double maxVal = 100.0;
@@ -548,6 +549,7 @@ struct BtopBarCard : CardState {
     double lastSeq = -1.0;
     bool hasSeq = false;
     int pct10 = 0;
+    bool off = false;  // the GPU shown is suspended
     TextBuf<48> text;
 };
 static_assert(std::is_trivially_destructible_v<BtopBarCard>);
@@ -599,6 +601,7 @@ void buildBtopBar(CardState &st, const CardBuildCtx &ctx) {
             if (tempElsewhere && line.tail[i] == "temp") in << tempExporter << "." << bare.head[i] << bare.tail[i];
             else in << line.head[i] << line.tail[i];
             c.detailInputs[i] = ctx.keys(in.view());
+            if (line.tail[i] == "suspended") c.suspendedKey = c.detailInputs[i];
         }
     } else {
         c.detailKey = ctx.keys(detailKey.view());
@@ -635,7 +638,9 @@ void prepareBtopBar(CardState &st, const CardPrepareCtx &ctx) {
     if (r.w < 16 || r.h < 14) return;
     auto &c = static_cast<BtopBarCard &>(st);
     const KeyReader &rd = ctx.rd;
-    const double raw = rd.num(c.valueKey, 0.0);
+    const SnapshotValue *suspended = rd.find(c.suspendedKey);
+    c.off = suspended && suspended->asBool(false);
+    const double raw = c.off ? 0.0 : rd.num(c.valueKey, 0.0);
     TextBuf<32> synthDetail;
     if (c.diskSum) {
         const double totalGb = rd.num(c.totalGbKey, 0.0);
@@ -644,7 +649,7 @@ void prepareBtopBar(CardState &st, const CardPrepareCtx &ctx) {
 
     // No value at all (provider not up yet, or its data was dropped as stale): show "--"
     // and an empty graph rather than a plausible-looking 0%.
-    if (c.valueKey >= 0 && !rd.has(c.valueKey) && synthDetail.empty()) {
+    if (c.valueKey >= 0 && !rd.has(c.valueKey) && synthDetail.empty() && !c.off) {
         c.pct10 = 0;
         c.text.set("--");
         c.history.clear();
@@ -656,8 +661,8 @@ void prepareBtopBar(CardState &st, const CardPrepareCtx &ctx) {
     const double pct = std::clamp((raw / c.maxVal) * 100.0, 0.0, 100.0);
     const int pct10 = std::clamp(static_cast<int>(pct * 10.0 + 0.5), 0, 1000);
     c.pct10 = pct10;
-    const SnapshotValue *inputs[3] = {rd.find(c.detailInputs[0]), rd.find(c.detailInputs[1]),
-                                      rd.find(c.detailInputs[2])};
+    const SnapshotValue *inputs[DetailLine::kMaxInputs];
+    for (int i = 0; i < DetailLine::kMaxInputs; ++i) inputs[i] = rd.find(c.detailInputs[i]);
     if (c.detailKind != 0 && formatDetailValues(c.detailKind, inputs, c.text.s, sizeof(c.text.s))) {
         // a detail line
     } else if (const SnapshotValue *dv = rd.find(c.detailKey)) {
@@ -701,7 +706,7 @@ void renderBtopBar(const CardState &st, const CardRenderCtx &ctx) {
         const int detailW = c.detailFont ? fb.measureText(*c.detailFont, detail) : 0;
         if (c.detailFont) {
             fb.drawText({r.right() - detailW, r.y, detailW + 1, headerH},
-                        *c.detailFont, detail, btopThermalColor10(pct10), AlignRight | AlignVCenter);
+                        *c.detailFont, detail, c.off ? theme.muted : btopThermalColor10(pct10), AlignRight | AlignVCenter);
         }
         if (c.labelFont) {
             const int availLabelW = std::max(0, r.right() - detailW - 4 - x);

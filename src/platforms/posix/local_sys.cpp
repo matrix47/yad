@@ -1,6 +1,8 @@
 #include "yad/posix_platform.hpp"
 #include "yad/providers.hpp"
 
+#include "gpu_poll_gate.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -170,6 +172,21 @@ std::string findCpuTempPath() {
     return {};
 }
 
+// The first NVIDIA display device ("0000:01:00.0"), "" without one. Reads only sysfs, which does not
+// wake a suspended GPU.
+std::string findNvidiaPciAddress() {
+    std::string found;
+    forEachDirEntry("/sys/bus/pci/devices", [&](const char *name) {
+        char path[PATH_MAX], line[32];
+        if (std::strcmp(readFirstLine(fmtPath(path, "/sys/bus/pci/devices/%s/vendor", name), line), "0x10de") != 0) return true;
+        readFirstLine(fmtPath(path, "/sys/bus/pci/devices/%s/class", name), line);
+        if (std::strncmp(line, "0x03", 4) != 0) return true;  // e.g. the GPU's audio function
+        if (found.empty() || found > name) found = name;
+        return true;
+    });
+    return found;
+}
+
 struct NvmlUtilization {
     unsigned int gpu;
     unsigned int memory;
@@ -190,6 +207,8 @@ class LinuxLocalSysProvider : public ILocalSysProvider {
 public:
     LinuxLocalSysProvider() {
         cpuTempPath_ = findCpuTempPath();
+        nvidiaPci_ = findNvidiaPciAddress();
+        if (!nvidiaPci_.empty()) nvidiaPowerPath_ = "/sys/bus/pci/devices/" + nvidiaPci_ + "/power/runtime_status";
         lastNetTime_ = std::chrono::steady_clock::now();
         Snapshot warmup;
         sample(warmup);
@@ -227,12 +246,16 @@ private:
         fnInit_ = reinterpret_cast<int (*)()>(::dlsym(nvmlHandle_, "nvmlInit_v2"));
         fnShutdown_ = reinterpret_cast<int (*)()>(::dlsym(nvmlHandle_, "nvmlShutdown"));
         fnGetHandle_ = reinterpret_cast<int (*)(unsigned int, void **)>(::dlsym(nvmlHandle_, "nvmlDeviceGetHandleByIndex_v2"));
+        fnGetHandleByPci_ = reinterpret_cast<int (*)(const char *, void **)>(::dlsym(nvmlHandle_, "nvmlDeviceGetHandleByPciBusId_v2"));
         fnGetUtil_ = reinterpret_cast<int (*)(void *, void *)>(::dlsym(nvmlHandle_, "nvmlDeviceGetUtilizationRates"));
         fnGetMem_ = reinterpret_cast<int (*)(void *, void *)>(::dlsym(nvmlHandle_, "nvmlDeviceGetMemoryInfo"));
         fnGetTemp_ = reinterpret_cast<int (*)(void *, int, unsigned int *)>(::dlsym(nvmlHandle_, "nvmlDeviceGetTemperature"));
 
         if (fnInit_ && fnGetHandle_ && fnGetUtil_ && fnInit_() == 0) {
-            if (fnGetHandle_(0, &nvmlDev_) == 0 && nvmlDev_ != nullptr) nvmlReady_ = true;
+            // The device whose power state is watched, else the first one.
+            const bool byPci = fnGetHandleByPci_ && !nvidiaPci_.empty() &&
+                               fnGetHandleByPci_(nvidiaPci_.c_str(), &nvmlDev_) == 0 && nvmlDev_ != nullptr;
+            if (byPci || (fnGetHandle_(0, &nvmlDev_) == 0 && nvmlDev_ != nullptr)) nvmlReady_ = true;
         }
     }
 
@@ -351,26 +374,60 @@ private:
         }
     }
 
+    void queryNvml() {
+        lastGpu_ = GpuSample();
+        NvmlUtilization util{0, 0};
+        if (fnGetUtil_(nvmlDev_, &util) == 0) lastGpu_.utilPct = double(util.gpu);
+        unsigned int t = 0;
+        if (fnGetTemp_ && fnGetTemp_(nvmlDev_, 0, &t) == 0) lastGpu_.tempC = double(t);
+        NvmlMemory mem{0, 0, 0};
+        if (fnGetMem_ && fnGetMem_(nvmlDev_, &mem) == 0 && mem.total > 0) {
+            lastGpu_.memUsed = double(mem.used);
+            lastGpu_.memTotal = double(mem.total);
+        }
+    }
+
+    // Whether the kernel has powered the NVIDIA GPU down (or is about to, or is waking it).
+    bool nvidiaSuspended() const {
+        if (nvidiaPowerPath_.empty()) return false;
+        char st[32];
+        readFirstLine(nvidiaPowerPath_.c_str(), st);
+        return std::strcmp(st, "suspended") == 0 || std::strcmp(st, "suspending") == 0 ||
+               std::strcmp(st, "resuming") == 0;
+    }
+
     void sampleGpu(Snapshot &out) {
+        // Before anything touches NVML: nvmlInit() alone wakes a suspended GPU.
+        if (nvidiaSuspended()) {
+            gpuGate_.onSuspended();
+            lastGpu_ = GpuSample();
+            out.set("gpu.present", true);
+            out.set("gpu.suspended", true);  // the detail lines show "off"
+            out.set("gpu.util", 0.0);
+            out.set("gpu.mem_pct", 0.0);
+            out.erase("gpu.temp");
+            out.erase("gpu.mem_used_gb");
+            out.erase("gpu.mem_total_gb");
+            return;
+        }
+        out.set("gpu.suspended", false);
+
         if (!nvmlAttempted_) initNvml();
         if (nvmlReady_) {
-            out.set("gpu.present", true);
-            NvmlUtilization util{0, 0};
-            if (fnGetUtil_(nvmlDev_, &util) == 0) out.set("gpu.util", double(util.gpu));
-            if (fnGetTemp_) {
-                unsigned int t = 0;
-                if (fnGetTemp_(nvmlDev_, 0, &t) == 0) out.set("gpu.temp", double(t));
+            const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count());
+            if (gpuGate_.mayQuery(nowMs)) {
+                queryNvml();
+                gpuGate_.onQueried(lastGpu_.utilPct, nowMs);
             }
-            if (fnGetMem_) {
-                NvmlMemory mem{0, 0, 0};
-                if (fnGetMem_(nvmlDev_, &mem) == 0 && mem.total > 0) {
-                    const double pct = (100.0 * mem.used) / double(mem.total);
-                    const double usedGb = mem.used / (1024.0 * 1024.0 * 1024.0);
-                    const double totalGb = mem.total / (1024.0 * 1024.0 * 1024.0);
-                    out.set("gpu.mem_pct", pct);
-                    out.set("gpu.mem_used_gb", usedGb);
-                    out.set("gpu.mem_total_gb", totalGb);
-                }
+            out.set("gpu.present", true);
+            if (lastGpu_.utilPct >= 0.0) out.set("gpu.util", lastGpu_.utilPct);
+            if (lastGpu_.tempC >= 0.0) out.set("gpu.temp", lastGpu_.tempC);
+            if (lastGpu_.memTotal > 0.0) {
+                constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                out.set("gpu.mem_pct", (100.0 * lastGpu_.memUsed) / lastGpu_.memTotal);
+                out.set("gpu.mem_used_gb", lastGpu_.memUsed / kGiB);
+                out.set("gpu.mem_total_gb", lastGpu_.memTotal / kGiB);
             }
             return;
         }
@@ -849,6 +906,15 @@ private:
     std::chrono::steady_clock::time_point lastDiskTime_;
     bool hasDiskSample_ = false;
 
+    std::string nvidiaPci_;        // "0000:01:00.0"; empty without an NVIDIA GPU
+    std::string nvidiaPowerPath_;  // its power/runtime_status
+    GpuPollGate gpuGate_;
+    // What NVML last said (negative: not reported); shown while the gate is closed.
+    struct GpuSample {
+        double utilPct = -1.0, tempC = -1.0, memUsed = -1.0, memTotal = -1.0;
+    };
+    GpuSample lastGpu_;
+
     void *nvmlHandle_ = nullptr;
     bool nvmlAttempted_ = false;
     bool nvmlReady_ = false;
@@ -856,6 +922,7 @@ private:
     int (*fnInit_)() = nullptr;
     int (*fnShutdown_)() = nullptr;
     int (*fnGetHandle_)(unsigned int, void **) = nullptr;
+    int (*fnGetHandleByPci_)(const char *, void **) = nullptr;
     int (*fnGetUtil_)(void *, void *) = nullptr;
     int (*fnGetMem_)(void *, void *) = nullptr;
     int (*fnGetTemp_)(void *, int, unsigned int *) = nullptr;
